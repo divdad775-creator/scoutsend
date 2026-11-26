@@ -186,7 +186,11 @@ describe("P0 — Deterministic Meeting Booking Link Injection", () => {
     assert.equal(out.body, original);
   });
 
-  test("returns meetingLinkInjected=false when bookingLink is null", () => {
+  test("returns meetingLinkInjected=false when bookingLink is null or a placeholder URL", () => {
+    assert.equal(validateBookingLink("https://calendly.com/your-username"), null);
+    assert.equal(validateBookingLink("https://calendly.com/your-link"), null);
+    assert.equal(validateBookingLink("https://example.com/book"), null);
+
     const out = ensureMeetingBookingLink("What times work for you next week?", null);
     assert.equal(out.meetingLinkInjected, false);
     assert.equal(out.body, "What times work for you next week?");

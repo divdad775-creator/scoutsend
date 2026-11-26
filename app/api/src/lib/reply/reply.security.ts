@@ -92,9 +92,17 @@ export function isHostnameApproved(rawUrl: string, allowedLinks: string[]): bool
     }
 }
 
+const PLACEHOLDER_BOOKING_PATTERNS: RegExp[] = [
+    /\/your[-_]?user(?:name)?\b/i,
+    /\/your[-_]?link\b/i,
+    /\/your[-_]?name\b/i,
+    /\b(?:example\.com|placeholder|changeme|todo)\b/i,
+];
+
 export function validateBookingLink(raw: string | null | undefined): string | null {
     if (!raw) return null;
     const trimmed = raw.trim();
     if (!isUrlSafe(trimmed)) return null;
+    if (PLACEHOLDER_BOOKING_PATTERNS.some((re) => re.test(trimmed))) return null;
     return trimmed;
 }
