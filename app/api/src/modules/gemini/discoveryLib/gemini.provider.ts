@@ -1,6 +1,8 @@
 import pLimit from "p-limit";
+import { z } from "zod";
 import { logger } from "../../../lib/logger";
-import { callGemini, extractJSON, MODELS } from "../gemini.client";
+import { callGateway } from "../../../lib/llm-gateway/llm-gateway";
+import { MODELS } from "../gemini.client";
 import { serperSearch } from "../../../lib/serper";
 import type { SerperResult } from "../../../lib/serper";
 import { circuitBreakerAllow } from "./circuit.breaker";
@@ -16,8 +18,6 @@ import {
     ATS_SITE_CLAUSE,
     ATS_QUERIES_PER_RUN,
     ATS_NON_CONFIRMED_CONFIDENCE_CAP,
-    SOURCE_WEIGHTS,
-    DEFAULT_SOURCE_WEIGHT,
 } from "./discovery.constants";
 import {
     buildTitleInferencePrompt,
@@ -31,8 +31,40 @@ import type { DiscoveredLead, AtsQueryIngredients, DiscoverySignalType } from ".
 const CB = "gemini";
 const geminiLimit = pLimit(Number(process.env.GEMINI_CONCURRENCY ?? 2));
 
-function callGeminiGated(options: Parameters<typeof callGemini>[0]) {
-    return geminiLimit(() => retryWithBackoff(() => callGemini(options), CB));
+const StringArraySchema = z.array(z.string());
+
+const AtsIngredientsSchema = z.object({
+    roleTitles: z.array(z.string()),
+    techTerms: z.array(z.string()).optional().default([]),
+    departmentTerms: z.array(z.string()).optional().default([]),
+});
+
+const RawLeadItemSchema = z.object({
+    sourceIndex: z.number().optional().default(0),
+    companyName: z.string(),
+    website: z.string().nullable().optional(),
+    linkedinUrl: z.string().nullable().optional(),
+    firstName: z.string().nullable().optional(),
+    lastName: z.string().nullable().optional(),
+    title: z.string().nullable().optional(),
+    email: z.string().nullable().optional(),
+    signalValue: z.string().default(""),
+    confidence: z.number().default(0),
+    explanation: z.string().default(""),
+});
+
+const RawLeadArraySchema = z.array(RawLeadItemSchema);
+
+const RawCompanyArraySchema = z.array(
+    z.object({
+        companyName: z.string(),
+        website: z.string().nullable().optional().default(null),
+        decisionMakerTitle: z.string().default(""),
+    }),
+);
+
+function callGatewayGated<T>(options: Parameters<typeof callGateway<T>>[0]) {
+    return geminiLimit(() => retryWithBackoff(() => callGateway<T>(options), CB));
 }
 
 export async function inferDecisionMakerTitles(icpDescription: string): Promise<string[]> {
@@ -43,16 +75,16 @@ export async function inferDecisionMakerTitles(icpDescription: string): Promise<
         return cached;
     }
 
-    const { text } = await callGeminiGated({
+    const proposal = await callGatewayGated({
         agentName: "multi-source-discovery.title-inference",
         model: MODELS.RESEARCH,
         ...buildTitleInferencePrompt(icpDescription),
+        responseMode: "text",
+        outputSchema: StringArraySchema,
         temperature: 0.1,
     });
 
-    const titles = extractJSON<string[]>(text);
-    const result = Array.isArray(titles) ? titles.filter((t): t is string => typeof t === "string") : [];
-
+    const result = proposal.payload.filter((t) => typeof t === "string" && t.trim().length > 0);
     if (result.length > 0) await cacheSet(cacheKey, result, CACHE_TTL_TITLE_INFERENCE_S);
     return result;
 }
@@ -70,26 +102,27 @@ export async function expandAtsQueryIngredients(params: {
         return cached;
     }
 
-    const { text } = await callGeminiGated({
-        agentName: "multi-source-discovery.ats-query-expansion",
-        model: MODELS.RESEARCH,
-        ...buildAtsIngredientsPrompt(icpDescription, targetIndustry),
-        temperature: 0.15,
-    });
-
     try {
-        const parsed = extractJSON<AtsQueryIngredients>(text);
-        if (parsed && Array.isArray(parsed.roleTitles) && parsed.roleTitles.length > 0) {
+        const proposal = await callGatewayGated({
+            agentName: "multi-source-discovery.ats-query-expansion",
+            model: MODELS.RESEARCH,
+            ...buildAtsIngredientsPrompt(icpDescription, targetIndustry),
+            responseMode: "text",
+            outputSchema: AtsIngredientsSchema,
+            temperature: 0.15,
+        });
+
+        if (proposal.payload.roleTitles.length > 0) {
             const result: AtsQueryIngredients = {
-                roleTitles: parsed.roleTitles.filter((t): t is string => typeof t === "string"),
-                techTerms: (parsed.techTerms ?? []).filter((t): t is string => typeof t === "string"),
-                departmentTerms: (parsed.departmentTerms ?? []).filter((t): t is string => typeof t === "string"),
+                roleTitles: proposal.payload.roleTitles,
+                techTerms: proposal.payload.techTerms,
+                departmentTerms: proposal.payload.departmentTerms,
             };
             await cacheSet(cacheKey, result, CACHE_TTL_ATS_INGREDIENTS_S);
             return result;
         }
     } catch (err) {
-        logger.warn({ err }, "[discovery/gemini] ATS query expansion JSON parse failed — falling back to empty ingredients");
+        logger.warn({ err }, "[discovery/gemini] ATS query expansion failed — falling back to empty ingredients");
     }
 
     return { roleTitles: [], techTerms: [], departmentTerms: [] };
@@ -141,33 +174,20 @@ export async function extractLeadsFromSerperResults(params: {
         return [];
     }
 
-    type RawItem = {
-        sourceIndex: number;
-        companyName: string;
-        website?: string | null;
-        linkedinUrl?: string | null;
-        firstName?: string | null;
-        lastName?: string | null;
-        title?: string | null;
-        email?: string | null;
-        signalValue: string;
-        confidence: number;
-        explanation: string;
-    };
-
-    const { text } = await callGeminiGated({
+    const proposal = await callGatewayGated({
         agentName: "multi-source-discovery.extractor",
         model: MODELS.RESEARCH,
         ...buildLeadExtractorPrompt(icpDescription, signalType, results),
+        responseMode: "text",
+        outputSchema: RawLeadArraySchema,
         temperature: 0.2,
     });
 
-    const extracted = extractJSON<RawItem[]>(text);
     const sw = sourceWeight(source);
 
-    return extracted
-        .filter(e => e.confidence >= MIN_DISCOVERY_CONFIDENCE && e.companyName?.trim())
-        .map(e => {
+    return proposal.payload
+        .filter((e) => e.confidence >= MIN_DISCOVERY_CONFIDENCE && e.companyName?.trim())
+        .map((e) => {
             const sourceIdx = typeof e.sourceIndex === "number" ? e.sourceIndex - 1 : -1;
             const sourceUrl = sourceIdx >= 0 && sourceIdx < results.length
                 ? (results[sourceIdx]?.link ?? "")
@@ -211,18 +231,17 @@ export async function runGeminiCompanyFallback(params: {
 
     logger.info({ industry, region }, "[discovery/gemini] Apollo returned 0 results — running Gemini company fallback");
 
-    const { text } = await callGeminiGated({
-        agentName: "multi-source-discovery.gemini-fallback",
-        model: MODELS.RESEARCH,
-        ...buildGeminiFallbackPrompt(icpDescription, industry, region),
-        temperature: 0.3,
-    });
-
-    type RawCompany = { companyName: string; website: string | null; decisionMakerTitle: string };
-    let companies: RawCompany[] = [];
+    let companies: z.infer<typeof RawCompanyArraySchema> = [];
     try {
-        const parsed = extractJSON<RawCompany[]>(text);
-        companies = Array.isArray(parsed) ? parsed.filter(c => c.companyName?.trim()) : [];
+        const proposal = await callGatewayGated({
+            agentName: "multi-source-discovery.gemini-fallback",
+            model: MODELS.RESEARCH,
+            ...buildGeminiFallbackPrompt(icpDescription, industry, region),
+            responseMode: "text",
+            outputSchema: RawCompanyArraySchema,
+            temperature: 0.3,
+        });
+        companies = proposal.payload.filter((c) => c.companyName?.trim());
     } catch (err) {
         logger.warn({ err }, "[discovery/gemini] Fallback JSON parse failed");
         return [];
@@ -232,7 +251,7 @@ export async function runGeminiCompanyFallback(params: {
     const fallbackLimit = pLimit(FALLBACK_CONCURRENCY);
 
     const results = await Promise.allSettled(
-        companies.slice(0, GEMINI_FALLBACK_COMPANY_COUNT).map(company =>
+        companies.slice(0, GEMINI_FALLBACK_COMPANY_COUNT).map((company) =>
             fallbackLimit(async () => {
                 if (!(await circuitBreakerAllow("serper"))) return;
 
@@ -257,11 +276,11 @@ export async function runGeminiCompanyFallback(params: {
                         "[discovery/gemini] No contact data found for fallback company — discarding phantom lead",
                     );
                 }
-            })
+            }),
         ),
     );
 
-    const rejected = results.filter(r => r.status === "rejected").length;
+    const rejected = results.filter((r) => r.status === "rejected").length;
     if (rejected > 0) {
         logger.warn({ rejected, total: companies.length }, "[discovery/gemini] Some fallback Serper searches threw");
     }

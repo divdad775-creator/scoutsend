@@ -15,6 +15,8 @@ import assert from "node:assert/strict";
 import { FREE_EMAIL_HOSTS } from "../../lib/constants";
 import { buildOutboxBullMqJobId } from "../../lib/send/outbox-relay.sweeper";
 import { ReplyIntentSchema } from "../gemini/classify-reply.agent";
+import { ensureMeetingBookingLink } from "../../lib/reply/reply.drafter";
+import { validateBookingLink } from "../../lib/reply/reply.security";
 
 after(() => {
   setImmediate(() => process.exit(0));
@@ -163,5 +165,30 @@ describe("P0 — Classifier Enum Normalization & Outbox Determinism", () => {
       replyJobId,
       buildOutboxBullMqJobId("REPLY_INTENT_CLASSIFIED", "reply:cmwse9g0u00003o1zluwd5w3i"),
     );
+  });
+});
+
+describe("P0 — Deterministic Meeting Booking Link Injection", () => {
+  test("appends bookingLink when LLM draft omits it and sets meetingLinkInjected=true", () => {
+    const link = validateBookingLink("https://calendly.com/optiaiseo/15min");
+    assert.equal(link, "https://calendly.com/optiaiseo/15min");
+
+    const out = ensureMeetingBookingLink("Happy to jump on a quick call this week.", link);
+    assert.equal(out.meetingLinkInjected, true);
+    assert.ok(out.body.includes("https://calendly.com/optiaiseo/15min"));
+  });
+
+  test("does not duplicate bookingLink when LLM already included it", () => {
+    const link = "https://calendly.com/optiaiseo/15min";
+    const original = `Excited to connect. Grab a slot here: ${link}`;
+    const out = ensureMeetingBookingLink(original, link);
+    assert.equal(out.meetingLinkInjected, true);
+    assert.equal(out.body, original);
+  });
+
+  test("returns meetingLinkInjected=false when bookingLink is null", () => {
+    const out = ensureMeetingBookingLink("What times work for you next week?", null);
+    assert.equal(out.meetingLinkInjected, false);
+    assert.equal(out.body, "What times work for you next week?");
   });
 });

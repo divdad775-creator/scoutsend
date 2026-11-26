@@ -17,6 +17,7 @@ import {
 } from "../gemini/worker-runtime";
 import { logLeadJourneyEvent } from "../../lib/leads/lead-journey.service";
 import type { ProviderDeliveryEvent } from "./delivery.controller";
+import { classifyBounceEvidence } from "./bounce-classifier";
 
 const DELIVERY_STATE_TO_JOURNEY_EVENT: Partial<
     Record<DeliveryState, LeadJourneyEventType>
@@ -32,23 +33,6 @@ export interface DeliveryWebhookJobData {
     dedupKey: string;
 }
 
-const SOFT_BOUNCE_TYPES = new Set([
-    "Transient",
-    "transient",
-    "soft",
-    "Soft",
-]);
-
-const SOFT_BOUNCE_TEXT_PATTERNS = [
-    /temporarily/i,
-    /try again/i,
-    /too many connections/i,
-    /message deferred/i,
-    /over quota/i,
-    /insufficient system storage/i,
-    /4\d\d/,
-];
-
 const TERMINAL_STATES: DeliveryState[] = [
     "BOUNCED",
     "SPAM",
@@ -59,34 +43,6 @@ const ALLOWED_RATE_FIELDS = new Set([
     "bounceRate",
     "complaintRate",
 ]);
-
-function isSoftBounce(payload: ProviderDeliveryEvent): boolean {
-    if (
-        payload.bounceType &&
-        SOFT_BOUNCE_TYPES.has(payload.bounceType)
-    ) {
-        return true;
-    }
-
-    if (
-        payload.bounceSubType &&
-        SOFT_BOUNCE_TYPES.has(payload.bounceSubType)
-    ) {
-        return true;
-    }
-
-    const code = String(payload.statusCode ?? "");
-
-    if (code.startsWith("4")) {
-        return true;
-    }
-
-    const diagnostic = payload.diagnosticCode ?? "";
-
-    return SOFT_BOUNCE_TEXT_PATTERNS.some((re) =>
-        re.test(diagnostic)
-    );
-}
 
 async function updateMailboxDeliverabilityMetrics(
     mailboxId: string,
@@ -182,6 +138,11 @@ async function processDeliveryEvent(
         ? new Date(payload.timestamp)
         : new Date();
 
+    const bounceKind =
+        newState === "BOUNCED"
+            ? classifyBounceEvidence(payload)
+            : null;
+
     const updated = await prisma.outreachMessage.updateMany({
         where: {
             externalMessageId: payload.externalMessageId,
@@ -223,7 +184,7 @@ async function processDeliveryEvent(
     if (!needsMessageDetails) {
         if (
             newState === "BOUNCED" &&
-            isSoftBounce(payload)
+            bounceKind !== "HARD"
         ) {
             await prisma.outreachMessage.updateMany({
                 where: {
@@ -241,7 +202,7 @@ async function processDeliveryEvent(
                         payload.externalMessageId,
                     bounceType: payload.bounceType,
                 },
-                "[delivery-worker] Soft bounce — state set to FAILED, suppression skipped",
+                "[delivery-worker] Non-permanent or unclassified bounce — state set to FAILED, suppression skipped",
             );
         }
 
@@ -304,7 +265,7 @@ async function processDeliveryEvent(
 
     if (
         newState === "BOUNCED" &&
-        isSoftBounce(payload)
+        bounceKind !== "HARD"
     ) {
         await prisma.outreachMessage.updateMany({
             where: {
@@ -322,14 +283,14 @@ async function processDeliveryEvent(
                     payload.externalMessageId,
                 bounceType: payload.bounceType,
             },
-            "[delivery-worker] Soft bounce — state set to FAILED, suppression skipped",
+            "[delivery-worker] Non-permanent or unclassified bounce — state set to FAILED, suppression skipped",
         );
 
         return;
     }
 
     if (
-        (newState === "BOUNCED" ||
+        ((newState === "BOUNCED" && bounceKind === "HARD") ||
             newState === "SPAM") &&
         payload.recipientEmail
     ) {

@@ -153,6 +153,23 @@ function validateDraftOutput(raw: Record<string, unknown>): DraftReply | null {
     return parsed.data;
 }
 
+export function ensureMeetingBookingLink(
+    body: string,
+    bookingLink: string | null,
+): { body: string; meetingLinkInjected: boolean } {
+    if (!bookingLink) {
+        return { body, meetingLinkInjected: false };
+    }
+    if (body.includes(bookingLink)) {
+        return { body, meetingLinkInjected: true };
+    }
+    const finalBody = `${body.trimEnd()}\n\nYou can grab a time here: ${bookingLink}`;
+    return {
+        body: finalBody,
+        meetingLinkInjected: finalBody.includes(bookingLink),
+    };
+}
+
 function draftPassesDeterministicChecks(draft: DraftReply): { ok: boolean; reason?: string } {
     if (containsForceReviewSignal(draft.body)) {
         return { ok: false, reason: "draft matched force-review policy pattern" };
@@ -207,7 +224,6 @@ async function generateReplyInternal(params: {
         bookingLink = validateBookingLink(
             rawLink ?? fallbackBookingUrl ?? process.env.CALENDLY_URL ?? process.env.BOOKING_URL,
         );
-        meetingLinkInjected = bookingLink !== null;
     }
 
     const agentName = mode === "meeting" ? PROMPT_VERSIONS.MEETING_DRAFTER : PROMPT_VERSIONS.DRAFTER;
@@ -235,7 +251,7 @@ async function generateReplyInternal(params: {
                                 threadHistory,
                             ),
                             tools: [buildDraftTool(mode)],
-                            metadata: { messageId, mode, meetingLinkInjected, bookingLink },
+                            metadata: { messageId, mode, hasBookingLink: bookingLink !== null },
                             temperature,
                         }),
                     tenantId,
@@ -246,10 +262,17 @@ async function generateReplyInternal(params: {
 
     recordMetric(`reply.${agentName}.latency_ms`, Date.now() - start, { messageId, mode });
 
-    const draft = validateDraftOutput(rawResult);
-    if (!draft) {
+    const validatedDraft = validateDraftOutput(rawResult);
+    if (!validatedDraft) {
         logger.error({ messageId, mode }, "[reply.drafter] Draft failed schema validation");
         throw new Error(`Draft schema validation failed for messageId=${messageId}`);
+    }
+
+    let draft: DraftReply = validatedDraft;
+    if (mode === "meeting") {
+        const linked = ensureMeetingBookingLink(validatedDraft.body, bookingLink);
+        draft = { subject: validatedDraft.subject, body: linked.body };
+        meetingLinkInjected = linked.meetingLinkInjected;
     }
 
     const check = draftPassesDeterministicChecks(draft);

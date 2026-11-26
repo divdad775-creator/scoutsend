@@ -22,7 +22,7 @@ import {
 } from "../gemini/reply.agent";
 import {
   generateObjectionAwareDraftFromContext,
-} from "../gemini/objection-handler.agent";
+} from "./objection-handler.service";
 import {
   advanceLeadPipeline,
   markLeadMeetingBooked,

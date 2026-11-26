@@ -7,7 +7,7 @@ import { logger } from "../../../lib/logger";
 import { parseJobData } from "../../../lib/job-validation";
 import { processReplyAI } from "../../replies/replies.services";
 import { runFollowUpAgent } from "../followup.agent";
-import { runObjectionHandlerForCampaign } from "../objection-handler.agent";
+import { runObjectionHandlerForCampaign } from "../../replies/objection-handler.service";
 import { runLookalikeAgent } from "../../../../../../agents/lookAlike/lookalike.agent";
 import { runIcpRefinementAgent } from "../icp.refinementAgent";
 import { ingestLeadSignal } from "../signal-ingestion.agent";
@@ -70,7 +70,17 @@ async function processJob(job: import("bullmq").Job) {
     case "run-lookalike": {
       const { campaignId, triggeredBy, clientUrls, competitorTechUids } = parseJobData(runLookalikeSchema, job);
       log.info({ campaignId }, "[realtime.worker] run-lookalike start");
-      await runLookalikeAgent({ campaignId, userId: triggeredBy, clientUrls, competitorTechUids });
+      let effectiveUrls = Array.isArray(clientUrls) ? clientUrls.filter(Boolean) : [];
+      if (effectiveUrls.length === 0) {
+        const { resolveLookalikeSeeds } = await import("../../lookalike/seed-resolver");
+        const resolved = await resolveLookalikeSeeds(campaignId);
+        effectiveUrls = resolved.urls;
+      }
+      if (effectiveUrls.length === 0) {
+        log.warn({ campaignId }, "[realtime.worker] run-lookalike skipped — no seed URLs resolved");
+        return { campaignId, skipped: true };
+      }
+      await runLookalikeAgent({ campaignId, userId: triggeredBy, clientUrls: effectiveUrls, competitorTechUids });
       return { campaignId };
     }
 

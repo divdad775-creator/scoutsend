@@ -1,4 +1,6 @@
-import { callGeminiWithTools, MODELS, SchemaType, ToolDefinition } from "./gemini.client";
+import { z } from "zod";
+import { callGateway } from "../../lib/llm-gateway/llm-gateway";
+import { MODELS, SchemaType, type ToolDefinition } from "./gemini.client";
 import { logger } from "../../lib/logger";
 
 export interface CompetitorPainPoint {
@@ -12,6 +14,22 @@ export interface CompetitorSentimentResult {
     tool: string;
     painPoints: CompetitorPainPoint[];
 }
+
+const CompetitorSentimentOutputSchema = z.object({
+    results: z.array(
+        z.object({
+            tool: z.string(),
+            painPoints: z.array(
+                z.object({
+                    painPoint: z.string(),
+                    sentiment: z.enum(["negative", "mixed"]),
+                    source: z.enum(["G2", "Reddit", "Capterra", "Twitter", "Gemini"]),
+                    severity: z.enum(["high", "medium"]),
+                }),
+            ),
+        }),
+    ),
+});
 
 const SENTIMENT_TOOL: ToolDefinition = {
     declaration: {
@@ -67,18 +85,6 @@ const SENTIMENT_TOOL: ToolDefinition = {
     handler: async (args) => args,
 };
 
-function isValidResult(raw: unknown): raw is { results: CompetitorSentimentResult[] } {
-    if (typeof raw !== "object" || raw === null) return false;
-    const obj = raw as Record<string, unknown>;
-    if (!Array.isArray(obj.results)) return false;
-    return obj.results.every(
-        (r): r is CompetitorSentimentResult =>
-            typeof r === "object" && r !== null &&
-            typeof (r as Record<string, unknown>).tool === "string" &&
-            Array.isArray((r as Record<string, unknown>).painPoints),
-    );
-}
-
 export async function fetchCompetitorSentiments(
     tools: string[],
 ): Promise<CompetitorSentimentResult[]> {
@@ -86,7 +92,7 @@ export async function fetchCompetitorSentiments(
 
     const toolList = tools.map((t) => `- ${t}`).join("\n");
 
-    const { result } = await callGeminiWithTools<unknown>({
+    const proposal = await callGateway({
         agentName: "competitor-sentiment.agent",
         model: MODELS.GENERATE,
         systemPrompt: `You are a competitive intelligence analyst specialising in B2B SaaS sales and marketing tools. Your knowledge covers public reviews on G2, Capterra, Reddit (r/sales, r/SaaS, r/marketing), and Twitter/X.
@@ -105,19 +111,16 @@ Focus on pain points in these categories (pick the most prominent):
 
 Only return pain points that are genuinely representative of user sentiment — do not fabricate.`,
         userPrompt: `Return market pain points for these competitor tools:\n${toolList}`,
+        responseMode: "tool",
+        outputSchema: CompetitorSentimentOutputSchema,
         tools: [SENTIMENT_TOOL],
         temperature: 0.3,
     });
 
-    if (!isValidResult(result)) {
-        logger.error({ result }, "[competitor-sentiment.agent] Invalid response shape");
-        throw new Error("Competitor sentiment agent returned an unexpected shape");
-    }
-
     logger.info(
-        { tools, totalPainPoints: result.results.reduce((n, r) => n + r.painPoints.length, 0) },
+        { tools, totalPainPoints: proposal.payload.results.reduce((n, r) => n + r.painPoints.length, 0) },
         "[competitor-sentiment.agent] Sentiments fetched",
     );
 
-    return result.results;
+    return proposal.payload.results;
 }
