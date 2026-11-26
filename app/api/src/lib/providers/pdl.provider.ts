@@ -29,7 +29,7 @@ function inferSeniority(title?: string): string | undefined {
   if (!title) return undefined;
   const t = title.toLowerCase();
   if (t.includes("owner") || t.includes("founder") || t.includes("co-founder") || t.includes("cofounder")) return "Founder";
-  if (t.includes("chief") || t.includes("cxo") || t.startsWith("c") && t.endsWith("o") || t.includes("ceo") || t.includes("cto") || t.includes("cfo") || t.includes("cmo") || t.includes("cro") || t.includes("cpo")) return "C-Level";
+  if (/(^|\W)(chief|cxo|ceo|cto|cfo|cmo|cro|cpo|coo|ciso|cio)(\W|$)/i.test(t)) return "C-Level";
   if (t.includes("vp ") || t.includes(" vp") || t === "vp" || t.includes("vice president")) return "VP";
   if (t.includes("director")) return "Director";
   if (t.includes("manager") || t.includes("head") || t.includes("lead")) return "Manager";
@@ -95,7 +95,7 @@ export class PDLProvider implements EnrichmentProvider {
         email: typeof email === "string" ? email : undefined,
         title: data.job_title ?? undefined,
         seniority: inferSeniority(data.job_title),
-        department: data.job_company_industry ?? undefined,
+        department: data.job_title_role ?? data.job_title_sub_role ?? undefined,
         linkedinUrl: data.linkedin_url ?? undefined,
         phone: data.mobile_phone ?? undefined,
         source: "pdl",

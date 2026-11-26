@@ -89,6 +89,7 @@ export class ApolloProvider implements EnrichmentProvider {
         reveal_personal_emails: false,
       };
       if (params.email) body.email = params.email;
+      if (params.linkedinUrl) body.linkedin_url = params.linkedinUrl;
       if (params.firstName) body.first_name = params.firstName;
       if (params.lastName) body.last_name = params.lastName;
       if (params.domain) body.domain = params.domain;

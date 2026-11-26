@@ -5,6 +5,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "@/app/api/src/lib/prisma";
 import { logger } from "@/app/api/src/lib/logger";
 import { isRateLimited, getClientIp } from "@/app/api/src/lib/rateLimit";
+import { upsertCompany, extractDomain } from "@/app/api/src/lib/company/company.upsert";
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -87,8 +88,19 @@ async function resolveTargetCampaign(
     orgId?: string
 ): Promise<{ id: string; createdById: string; name: string } | null> {
     if (campaignId) {
-        return prisma.campaign.findUnique({
-            where: { id: campaignId, deletedAt: null },
+        return prisma.campaign.findFirst({
+            where: {
+                id: campaignId,
+                deletedAt: null,
+                ...(orgId
+                    ? {
+                          OR: [
+                              { orgId },
+                              { createdBy: { orgMemberships: { some: { orgId } } } },
+                          ],
+                      }
+                    : {}),
+            },
             select: { id: true, createdById: true, name: true },
         });
     }
@@ -98,8 +110,14 @@ async function resolveTargetCampaign(
             status: { in: ["QUEUED", "SENDING", "GENERATING"] },
             inboundEnabled: true,
             deletedAt: null,
-            ...(orgId ? { createdBy: { orgMemberships: { some: { orgId } } } } : {}),
-
+            ...(orgId
+                ? {
+                      OR: [
+                          { orgId },
+                          { createdBy: { orgMemberships: { some: { orgId } } } },
+                      ],
+                  }
+                : {}),
         },
         orderBy: { updatedAt: "desc" },
         select: { id: true, createdById: true, name: true },
@@ -110,33 +128,42 @@ async function upsertInboundLead(
     payload: InboundLeadPayload,
     campaign: { id: string; createdById: string }
 ): Promise<{ leadId: string; created: boolean }> {
+    const normalizedEmail = payload.email.trim().toLowerCase();
     const existing = await prisma.lead.findUnique({
-        where: { campaignId_email: { campaignId: campaign.id, email: payload.email } },
+        where: { campaignId_email: { campaignId: campaign.id, email: normalizedEmail } },
         select: { id: true },
     });
     if (existing) return { leadId: existing.id, created: false };
 
-    const domain = payload.email.split("@")[1] ?? "";
+    const domain = extractDomain(payload.website) ?? normalizedEmail.split("@")[1] ?? "";
     const suppressed = await prisma.suppression.findFirst({
-        where: { userId: campaign.createdById, OR: [{ email: payload.email }, { domain }] },
+        where: { userId: campaign.createdById, OR: [{ email: normalizedEmail }, ...(domain ? [{ domain }] : [])] },
         select: { id: true },
     });
     if (suppressed) {
-        logger.info({ email: payload.email, campaignId: campaign.id }, "[inbound-lead] Skipped — suppressed");
+        logger.info({ email: normalizedEmail, campaignId: campaign.id }, "[inbound-lead] Skipped — suppressed");
         return { leadId: "", created: false };
     }
+
+    const companyId = await upsertCompany({
+        name: payload.companyName,
+        website: payload.website,
+    }).catch(() => null);
 
     const lead = await prisma.lead.create({
         data: {
             firstName: payload.firstName,
             lastName: payload.lastName ?? null,
-            email: payload.email,
+            email: normalizedEmail,
             companyName: payload.companyName,
+            companyId,
             title: payload.title ?? null,
             website: payload.website ?? null,
+            domain: domain || null,
             linkedinUrl: payload.linkedinUrl ?? null,
             campaignId: campaign.id,
-            emailStatus: "FOUND",
+            emailStatus: "NOT_ATTEMPTED",
+            emailSource: "USER_PROVIDED",
             emailVerified: false,
             source: payload.source ?? "inbound-webhook",
             enrichmentData: {

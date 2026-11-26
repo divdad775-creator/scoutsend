@@ -5,7 +5,7 @@ import { QUEUE_POLICY } from "../queue-policy";
 import { wireWorkerEvents, withHeartbeat } from "../worker-runtime";
 import { logger } from "../../../lib/logger";
 import { parseJobData } from "../../../lib/job-validation";
-import { runResearchAgent } from "../gemini.agent";
+import { runProspectResearchAgent } from "../gemini.agent";
 
 const policy = QUEUE_POLICY.leadResearch;
 
@@ -20,7 +20,7 @@ async function processJob(job: Job) {
     case "run-research": {
       const { campaignId } = parseJobData(runResearchSchema, job);
       log.info({ campaignId }, "[research.worker] run-research start");
-      await withHeartbeat(job, () => runResearchAgent(campaignId), policy.lockDuration);
+      await withHeartbeat(job, () => runProspectResearchAgent(campaignId), policy.lockDuration);
       return { campaignId };
     }
 

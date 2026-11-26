@@ -111,6 +111,7 @@ export function CsvImportModal({ campaigns, defaultCampaignId, onClose, onImport
         try {
             const res = await fetch(`/api/import/csv/${campaignId}/detect`, {
                 method: "POST",
+                credentials: "include",
                 headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
                 body: formData,
             });
@@ -152,6 +153,7 @@ export function CsvImportModal({ campaigns, defaultCampaignId, onClose, onImport
                 `/api/import/csv/${campaignId}?mappings=${mappingsParam}`,
                 {
                     method: "POST",
+                    credentials: "include",
                     headers: {
                         ...(token ? { Authorization: `Bearer ${token}` } : {}),
                         "X-CSV-Mappings": mappingsJson,

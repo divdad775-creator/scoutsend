@@ -17,7 +17,11 @@ import { CampaignBadge, DomainBadge } from "../components/dashboard/badges";
 export default function DesignSystemPage() {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [inputValue, setInputValue] = useState("");
-    const [isLight, setIsLight] = useState(false);
+    const [isLight, setIsLight] = useState(true);
+
+    React.useEffect(() => {
+        setIsLight(document.documentElement.classList.contains("light"));
+    }, []);
 
     const toggleTheme = () => {
         const nextLight = !isLight;

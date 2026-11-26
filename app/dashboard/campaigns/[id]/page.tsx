@@ -59,6 +59,7 @@ interface Campaign {
     senderDomain: string | null;
     senderMailboxId: string | null;
     linkedInAccountId: string | null;
+    outreachApprovalMode: string | null;
     pauseReason: string | null;
     lastFailureMessage: string | null;
     leads: { id: string }[];
@@ -153,15 +154,16 @@ const PAUSE_REASON_LABELS: Record<string, string> = {
 
 const FAILURE_RECOVERY_STEPS: Record<string, { label: string; action: string; href: string | null }> = {
     DNS_RECORD_MISSING: { label: "DNS records missing or invalid", action: "Fix SPF, DKIM, and DMARC records in your domain settings, then re-verify before relaunching.", href: "/dashboard/domains" },
-    CREDENTIALS_EXPIRED: { label: "Mailbox credentials expired", action: "Re-authenticate your sending mailbox in Settings → Mailboxes, then relaunch.", href: "/dashboard/mailboxes" },
-    LINKEDIN_AUTH_FAILED: { label: "LinkedIn session expired", action: "Re-connect your LinkedIn account in Settings → LinkedIn, then relaunch.", href: "/dashboard/linkedin" },
+    CREDENTIALS_EXPIRED: { label: "Mailbox credentials expired", action: "Re-authenticate your sending mailbox in Mailboxes, then relaunch.", href: "/dashboard/mailboxes" },
+    LINKEDIN_AUTH_FAILED: { label: "LinkedIn session expired", action: "Re-connect your LinkedIn account in Channels → LinkedIn Accounts, then relaunch.", href: "/dashboard/linkedin-accounts" },
     API_LIMIT_REACHED: { label: "API rate limit hit", action: "The AI agent hit a rate limit. Wait a few minutes, then relaunch — it will retry automatically.", href: null },
     NO_SENDER_CONFIGURED: { label: "No sender configured", action: "Assign a Sender Domain and Sender Mailbox in campaign settings before relaunching.", href: null },
+    SENDER_UNHEALTHY: { label: "Sender connection needs attention", action: "Check your sending mailbox connection in Mailboxes — it may need re-authentication.", href: "/dashboard/mailboxes" },
     COMPLIANCE_BLOCKED: { label: "Email copy blocked by compliance", action: "Review your ICP description and messaging guidelines in campaign settings, then relaunch to regenerate copy.", href: null },
     PIPELINE_TIMEOUT: { label: "Pipeline timed out", action: "The AI agent timed out after 30 minutes. Relaunch — it will resume from where it stopped.", href: null },
     NO_LEADS: { label: "No leads in campaign", action: "Add at least one lead to the campaign before launching.", href: null },
     NO_SEQUENCE: { label: "No email sequence steps", action: "Add at least one email sequence step in the Sequence tab before launching.", href: null },
-    UNKNOWN_ERROR: { label: "Unexpected pipeline error", action: "Check AI Traces for details. If the issue persists, contact support.", href: "/dashboard/traces" },
+    UNKNOWN_ERROR: { label: "Unexpected pipeline error", action: "Check AI Traces in Settings for details. If the issue persists, contact support.", href: "/dashboard/settings/ai-traces" },
 };
 
 function formatRelativeTime(iso: string): string {
@@ -183,18 +185,73 @@ function FailedCampaignBanner({
     message,
     errorCode: passedErrorCode,
     onEdit,
+    onSelectTab,
+    onConfigureSender,
+    onDismiss,
 }: {
     message: string | null;
     errorCode?: string | null;
     onEdit: () => void;
+    onSelectTab?: (tab: Tab) => void;
+    onConfigureSender?: () => void;
+    onDismiss?: () => void;
 }) {
     const [dismissed, setDismissed] = useState(false);
     if (dismissed) return null;
 
-    const codeMatch = message?.match(/^\[([A-Z_]+)\]/);
+    const codeMatch = message?.match(/^\[([A-Z_]+)\]\s*(.*)$/);
     const code = passedErrorCode ?? codeMatch?.[1] ?? "UNKNOWN_ERROR";
+    const detailText = codeMatch?.[2]?.trim() || message?.replace(/^\[[A-Z_]+\]\s*/, "")?.trim() || null;
     const recovery = FAILURE_RECOVERY_STEPS[code] ?? FAILURE_RECOVERY_STEPS["UNKNOWN_ERROR"];
     const ctaHref = recovery.href;
+
+    let ctaButton: React.ReactNode;
+    if (code === "NO_SEQUENCE" && onSelectTab) {
+        ctaButton = (
+            <button
+                onClick={() => onSelectTab("sequence")}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+            >
+                Configure Sequence
+            </button>
+        );
+    } else if (code === "NO_LEADS" && onSelectTab) {
+        ctaButton = (
+            <button
+                onClick={() => onSelectTab("discovery")}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+            >
+                Discover Leads
+            </button>
+        );
+    } else if (code === "NO_SENDER_CONFIGURED" && onConfigureSender) {
+        ctaButton = (
+            <button
+                onClick={onConfigureSender}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+            >
+                Configure Sender
+            </button>
+        );
+    } else if (ctaHref) {
+        ctaButton = (
+            <Link
+                href={ctaHref}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+            >
+                {code === "DNS_RECORD_MISSING" ? "Review Domain DNS" : "Fix Now"}
+            </Link>
+        );
+    } else {
+        ctaButton = (
+            <button
+                onClick={onEdit}
+                className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+            >
+                Open Settings
+            </button>
+        );
+    }
 
     return (
         <div className="flex-shrink-0 px-5 py-3 bg-[var(--red-glow)] border-b border-[var(--border-red)]" role="alert" aria-live="polite">
@@ -209,26 +266,17 @@ function FailedCampaignBanner({
                         <span className="text-[9px] font-bold tracking-widest uppercase px-1.5 py-0.5 rounded bg-[var(--red)]/15 text-[var(--red-text)] border border-[var(--red)]/20 font-mono">{code}</span>
                         <p className="text-xs font-semibold text-[var(--red-text)]">{recovery.label}</p>
                     </div>
-                    <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-relaxed">{recovery.action}</p>
+                    <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-relaxed">
+                        {detailText && detailText !== recovery.label ? `${detailText} — ${recovery.action}` : recovery.action}
+                    </p>
                 </div>
                 <div className="flex items-center gap-2 flex-shrink-0">
-                    {ctaHref ? (
-                        <a
-                            href={ctaHref}
-                            className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
-                        >
-                            Fix Now
-                        </a>
-                    ) : (
-                        <button
-                            onClick={onEdit}
-                            className="text-[10px] font-semibold px-2.5 py-1 rounded-lg border border-[var(--border-red)] text-[var(--red-text)] hover:bg-[var(--red)]/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
-                        >
-                            Open Settings
-                        </button>
-                    )}
+                    {ctaButton}
                     <button
-                        onClick={() => setDismissed(true)}
+                        onClick={() => {
+                            setDismissed(true);
+                            onDismiss?.();
+                        }}
                         aria-label="Dismiss banner"
                         className="w-5 h-5 flex items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors focus-visible:outline-none"
                     >
@@ -346,6 +394,7 @@ function CampaignDetailPageInner() {
     const [isPausing, setIsPausing] = useState(false);
     const [isActioning, setIsActioning] = useState(false);
     const [isDiscovering, setIsDiscovering] = useState(false);
+    const [isToppingUp, setIsToppingUp] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
     const [narrativeOpen, setNarrativeOpen] = useState(false);
     const [liveEvents, setLiveEvents] = useState<CampaignSSEEvent[]>([]);
@@ -563,17 +612,40 @@ function CampaignDetailPageInner() {
                 const preflight = await preflightRes.json().catch(() => null);
                 if (preflight && !preflight.ready) {
                     const issues: string[] = [];
-                    if (!preflight.checks?.leads?.valid) issues.push(`No leads (${preflight.checks?.leads?.count ?? 0} found)`);
-                    if (!preflight.checks?.sequence?.valid) issues.push(`No sequence steps configured`);
-                    if (!preflight.checks?.sender?.configured) issues.push(`No sender configured`);
-                    else if (!preflight.checks?.sender?.valid) issues.push(`Sender is not healthy`);
+                    let errorCode = "UNKNOWN_ERROR";
+                    if (!preflight.checks?.sender?.configured) {
+                        issues.push("No sender configured");
+                        errorCode = "NO_SENDER_CONFIGURED";
+                    } else if (!preflight.checks?.sender?.valid) {
+                        issues.push("Sender is not healthy");
+                        if (errorCode === "UNKNOWN_ERROR") errorCode = "SENDER_UNHEALTHY";
+                    }
+                    if (!preflight.checks?.sequence?.valid) {
+                        const seqErr = preflight.checks?.sequence?.error || "No sequence steps configured";
+                        issues.push(seqErr);
+                        if (errorCode === "UNKNOWN_ERROR") errorCode = "NO_SEQUENCE";
+                    }
+                    if (!preflight.checks?.leads?.valid) {
+                        issues.push(`No leads (${preflight.checks?.leads?.count ?? 0} found)`);
+                        if (errorCode === "UNKNOWN_ERROR") errorCode = "NO_LEADS";
+                    }
                     if (preflight.checks?.sender?.configured && !preflight.checks?.dns?.valid) {
                         const missing = [!preflight.checks.dns.spf && "SPF", !preflight.checks.dns.dkim && "DKIM", !preflight.checks.dns.dmarc && "DMARC"].filter(Boolean).join(", ");
                         issues.push(`DNS records missing or invalid (${missing})`);
+                        if (errorCode === "UNKNOWN_ERROR") errorCode = "DNS_RECORD_MISSING";
                     }
                     const errorMsg = issues.join(" · ");
-                    setActionError(errorMsg);
-                    setGuidedModal({ open: true, error: `[NO_SENDER_CONFIGURED] ${errorMsg}` });
+                    const taggedError = `[${errorCode}] ${errorMsg}`;
+                    setActionError(taggedError);
+
+                    // Open SenderRequiredModal ONLY when sender itself is unconfigured or unhealthy
+                    if (!preflight.checks?.sender?.configured || !preflight.checks?.sender?.valid) {
+                        setGuidedModal({ open: true, error: taggedError });
+                    } else if (!preflight.checks?.sequence?.valid) {
+                        setActiveTab("sequence");
+                    } else if (!preflight.checks?.leads?.valid) {
+                        setActiveTab("discovery");
+                    }
                     return;
                 }
             }
@@ -588,7 +660,6 @@ function CampaignDetailPageInner() {
             if (mounted.current) {
                 const errorMsg = err instanceof Error ? err.message : "Failed to start campaign.";
                 setActionError(errorMsg);
-                setGuidedModal({ open: true, error: errorMsg });
             }
         } finally {
             if (mounted.current) setIsActioning(false);
@@ -632,6 +703,26 @@ function CampaignDetailPageInner() {
             }
         } finally {
             if (mounted.current) setIsDiscovering(false);
+        }
+    }
+
+    async function handleTopUp() {
+        if (!campaign || isToppingUp || isActioning || isPausing) return;
+        setActionError(null);
+        setIsToppingUp(true);
+        try {
+            const res = await apiRequest(`/api/campaigns/${campaign.id}/top-up`, { method: "POST" });
+            if (!res.ok) {
+                const body = await res.json().catch(() => null);
+                throw new Error(body?.error ?? `Request failed (${res.status})`);
+            }
+            await fetchCampaign();
+        } catch (err) {
+            if (mounted.current) {
+                setActionError(err instanceof Error ? err.message : "Failed to start lead top-up.");
+            }
+        } finally {
+            if (mounted.current) setIsToppingUp(false);
         }
     }
 
@@ -691,9 +782,10 @@ function CampaignDetailPageInner() {
     const canRun = campaign.status === "DRAFT" || campaign.status === "FAILED";
     const canResume = campaign.status === "PAUSED" && !campaign.pauseReason;
     const canDiscover = canRun && leadsCount === 0;
+    const canTopUp = campaign.status === "QUEUED" || campaign.status === "SENDING" || campaign.status === "PAUSED";
     const currentStageIndex = PIPELINE_STAGES.findIndex((s) => s.status === campaign.status);
     const showStepper = currentStageIndex !== -1;
-    const isBusy = isActioning || isPausing || isDiscovering;
+    const isBusy = isActioning || isPausing || isDiscovering || isToppingUp;
 
     type PrimaryAction = {
         label: string;
@@ -766,6 +858,33 @@ function CampaignDetailPageInner() {
                             {isDiscovering ? "Discovering…" : "Discover Leads"}
                         </button>
 
+                        {canTopUp && (
+                            <button
+                                id="btn-top-up-leads"
+                                onClick={handleTopUp}
+                                disabled={isToppingUp || isBusy}
+                                title="Find more leads for this campaign"
+                                aria-label="Top up leads"
+                                className={[
+                                    "inline-flex items-center gap-2 text-xs font-medium px-3 py-2 rounded-lg transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400",
+                                    "text-emerald-400 hover:bg-emerald-400/10",
+                                    (isToppingUp || isBusy) ? "opacity-40 cursor-not-allowed" : "",
+                                ].join(" ")}
+                            >
+                                {isToppingUp ? (
+                                    <svg className="animate-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
+                                ) : (
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                                        <circle cx="9" cy="7" r="4" />
+                                        <line x1="19" y1="8" x2="19" y2="14" />
+                                        <line x1="22" y1="11" x2="16" y2="11" />
+                                    </svg>
+                                )}
+                                {isToppingUp ? "Topping Up…" : "Top-Up Leads"}
+                            </button>
+                        )}
+
                         {primaryAction && (
                             <button
                                 onClick={primaryAction.onClick}
@@ -818,6 +937,16 @@ function CampaignDetailPageInner() {
                 }
             />
 
+            {actionError && (
+                <FailedCampaignBanner
+                    key={actionError}
+                    message={actionError}
+                    onEdit={() => router.push(`/dashboard/campaigns/${id}/edit`)}
+                    onSelectTab={setActiveTab}
+                    onConfigureSender={() => setGuidedModal({ open: true, error: actionError })}
+                    onDismiss={() => setActionError(null)}
+                />
+            )}
             {campaign.status === "PAUSED" && campaign.pauseReason && (
                 <PauseHealthBanner
                     reason={campaign.pauseReason}
@@ -826,11 +955,13 @@ function CampaignDetailPageInner() {
                     resuming={isActioning}
                 />
             )}
-            {campaign.status === "FAILED" && (
+            {campaign.status === "FAILED" && !actionError && (
                 <FailedCampaignBanner
                     message={campaign.lastFailureMessage}
                     errorCode={((campaign as any).queueJobs?.[0]?.result as any)?.errorClass}
                     onEdit={() => router.push(`/dashboard/campaigns/${id}/edit`)}
+                    onSelectTab={setActiveTab}
+                    onConfigureSender={() => setGuidedModal({ open: true, error: "[NO_SENDER_CONFIGURED] Assign a sender mailbox" })}
                 />
             )}
 
@@ -853,6 +984,25 @@ function CampaignDetailPageInner() {
                             <>
                                 <span>&middot;</span>
                                 <span>{campaign.dailySendLimit}/day limit</span>
+                            </>
+                        )}
+                        
+                        {campaign.outreachApprovalMode && (
+                            <>
+                                <span>&middot;</span>
+                                <span className={`font-medium ${
+                                    campaign.outreachApprovalMode === "AUTO"
+                                        ? "text-emerald-400"
+                                        : campaign.outreachApprovalMode === "REVIEW_ALL"
+                                        ? "text-amber-400"
+                                        : "text-[var(--text-secondary)]"
+                                }`}>
+                                    {campaign.outreachApprovalMode === "AUTO"
+                                        ? "Auto-approve"
+                                        : campaign.outreachApprovalMode === "REVIEW_ALL"
+                                        ? "Review all"
+                                        : "Review borderline"}
+                                </span>
                             </>
                         )}
                         

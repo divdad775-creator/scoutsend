@@ -1,30 +1,43 @@
-import { randomUUID } from "crypto";
 import { ApprovalStatus, DeliveryState, ReplyIntent, EmailStatus, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { renderEmailTemplate, TemplateStyle, buildListUnsubscribeHeaders } from "../../lib/emailTemplate";
-import { logLeadJourneyEvent } from "../../lib/leads/lead-journey.service";
-import { getBrandSettingsOrDefault } from "../brandSettings/brandsettings.service";
-import { extractJSON } from "../gemini/gemini.client";
 import { logger } from "../../lib/logger";
-import { createMailProvider, MailboxCredentials, SendResult, OutlookCredentials } from "../../lib/mail";
-import { redis } from "../../lib/ioredis";
-import { decryptMailboxCredentials, encryptJson } from "../../lib/mail/crypto";
-import { DOMAIN_HEALTH_THRESHOLDS, AUDIT_EVENTS } from "../../lib/constants";
-import { emitCampaignEvent } from "../../lib/campaign-events";
-import { effectiveCurrentSent, reserveDailyCapacity } from "../../lib/daily-quota";
 import {
+  hasFreshEmailVerificationProof,
+  normalizeEmailCandidate,
+  parseNeverBounceResult,
+  parseZeroBounceStatus,
+  type EmailVerificationProvider,
+  type EmailVerificationStatus,
+} from "../../lib/email-verification";
+import { redis } from "../../lib/ioredis";
+import { DOMAIN_HEALTH_THRESHOLDS } from "../../lib/constants";
+import { emitCampaignEvent } from "../../lib/campaign-events";
+import {
+  authorizeAndCreateSendIntent,
   buildSendIdempotencyKey,
-  createOrRecoverSendIntent,
-} from "../../lib/send/send-intent.service";
+  checkCampaignQuota,
+  checkDomainQuota,
+  checkMailboxQuota,
+  sweepOutboxEvents,
+} from "../../lib/send";
+import { evaluateCampaignConvergence } from "../../lib/send/campaign-convergence.engine";
+import { transitionState, type TransitionAuthority } from "../../lib/state/transition-state";
 import { verifySenderDomainDns } from "../senderDomain/senderDomain.services";
 import { verifyMailboxDns } from "../senderMailbox/senderMailbox.services";
-import { CacheService } from "../../lib/cache";
-import { recalculateDomainHealth, recalculateMailboxHealth } from "../Deliverybilityevents/deliverbility.service";
-import { logAudit } from "../audit/audit.service";
 import { checkBounceCircuitBreaker } from "./campaign-health.agent";
+import {
+  auditMessage as auditMessageService,
+  checkUnsubscribeFooterPresent,
+} from "../../lib/compliance/compliance.service";
 import dns from "dns/promises";
 
+const DEFAULT_UNSUBSCRIBE_FOOTER =
+  "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
 
+const SYSTEM_SEND_AUTHORITY: TransitionAuthority = {
+  actorType: "SYSTEM",
+  actorId: "autopilot-send-agent",
+};
 
 const WARMUP_BOUNCE_HOLD = 0.03;
 const WARMUP_COMPLAINT_HOLD = 0.001;
@@ -34,75 +47,6 @@ const COMPLAINT_PENALTY_DAYS_PER_EXCESS = 7;
 
 const DEGRADED_EXTRA_PENALTY_DAYS = 7;
 
-
-interface ParsedBody {
-  greeting?: string;
-  opening?: string;
-  body?: string;
-  ctaText?: string;
-  closing?: string;
-}
-
-const GREETING_RE = /^(?:Hi|Hello|Hey|Dear)\b.{0,60}[,.]?\s*$/im;
-const CLOSING_RE = /^(?:Best|Regards|Sincerely|Cheers|Thanks|Thank you|Kind regards|Warm regards)[,.]?\s*$/im;
-
-function parseBody(raw: string) {
-  let greeting = "";
-  let opening = "";
-  let body = raw ? raw.trim() : "";
-  let ctaText = "";
-  let closing = "";
-
-  try {
-    const parsed = extractJSON<ParsedBody>(raw);
-    if (parsed && typeof parsed === "object" && parsed.body) {
-      greeting = parsed.greeting ?? "";
-      opening = parsed.opening ?? "";
-      body = parsed.body;
-      ctaText = parsed.ctaText ?? "";
-      closing = parsed.closing ?? "";
-    }
-  } catch (err) {
-    logger.warn({ err }, "[send.agent] parseBody JSON extraction failed, falling back to regex");
-  }
-
-  if (!body) body = raw;
-
-  const inlineGreetingMatch = body.match(/^(?:Hi|Hello|Hey|Dear)\b[^\n,.]*[,.]?/i);
-  if (inlineGreetingMatch) {
-    if (!greeting) {
-      greeting = inlineGreetingMatch[0].trim();
-    }
-    body = body.slice(inlineGreetingMatch[0].length).trim();
-  }
-
-  if (!greeting && !opening) {
-    const lines = body.split("\n").map((l) => l.trim()).filter(Boolean);
-    if (lines.length > 0 && GREETING_RE.test(lines[0])) {
-      greeting = lines[0];
-      body = lines.slice(1).join("\n\n");
-    }
-  }
-
-  const lines = body.split("\n").map((l) => l.trim()).filter(Boolean);
-  if (lines.length > 0) {
-    const lastLine = lines[lines.length - 1];
-    if (CLOSING_RE.test(lastLine)) {
-      if (!closing) closing = lastLine;
-      body = lines.slice(0, -1).join("\n\n");
-    }
-  }
-
-  if (!closing) closing = "Best,";
-
-  return {
-    greeting,
-    opening,
-    body,
-    ctaText,
-    closing,
-  };
-}
 
 interface LeadVariableContext {
   firstName?: string | null;
@@ -123,12 +67,6 @@ function replaceTemplateVars(template: string, ctx: LeadVariableContext): string
     .replace(/\{\{\s*(?:company_name|companyName|company)\s*\}\}/gi, companyName)
     .replace(/\{\{\s*(?:website|url)\s*\}\}/gi, website)
     .replace(/\s+([,.!?])/g, "$1");
-}
-
-function formatMessageIdHeader(rawId: string | null | undefined): string | undefined {
-  if (!rawId) return undefined;
-  const cleaned = rawId.trim().replace(/^<+|>+$/g, "");
-  return cleaned ? `<${cleaned}>` : undefined;
 }
 
 const SPAM_TRIGGER_PATTERNS: RegExp[] = [
@@ -186,9 +124,6 @@ async function hasMxRecord(domain: string, cache: Map<string, boolean>): Promise
   }
 }
 
-const MAX_RETRIES = 3;
-const PAUSE_CHECK_INTERVAL = 25;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const WARMUP_DAYS = 28;
 const MIN_WARMUP_SEND = 5;
 
@@ -200,11 +135,11 @@ const BLOCKED_EMAIL_STATUSES: EmailStatus[] = [
   EmailStatus.SUPPRESSED,
 ];
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function computeStaggerMs(jitterRange?: { minMs: number; rangeMs: number }): number {
+  const minMs = jitterRange?.minMs ?? SEND_JITTER_MIN_MS;
+  const rangeMs = jitterRange?.rangeMs ?? SEND_JITTER_RANGE_MS;
+  return Math.max(0, Math.floor(minMs + Math.random() * rangeMs));
 }
-
-const jitterMs = () => Math.floor(SEND_JITTER_MIN_MS + Math.random() * SEND_JITTER_RANGE_MS);
 
 const ROTATION_COOLDOWN_SEC = 6 * 60 * 60;
 const MIN_ROTATION_BATCH = 5;
@@ -444,8 +379,6 @@ interface MessageWithLead {
   };
 }
 
-type CandidatePoolItem = MessageWithLead;
-
 const SIGNAL_WEIGHTS: Record<string, number> = {
   FUNDING_SIGNAL: 1.0,
   HIRING_SIGNAL: 0.8,
@@ -499,7 +432,7 @@ interface SendWindowCampaign {
   timezone: string | null;
 }
 
-function isWithinSendWindow(campaign: SendWindowCampaign): boolean {
+function isWithinSendWindow(campaign: SendWindowCampaign, now: Date = new Date()): boolean {
   const windowStart = campaign.sendWindowStart ?? DEFAULT_SEND_WINDOW_START;
   const windowEnd = campaign.sendWindowEnd ?? DEFAULT_SEND_WINDOW_END;
   const windowDays =
@@ -512,19 +445,20 @@ function isWithinSendWindow(campaign: SendWindowCampaign): boolean {
         hour: "numeric",
         weekday: "short",
         hour12: false,
-      }).formatToParts(new Date());
+      }).formatToParts(now);
 
       const hourStr = localParts.find((p) => p.type === "hour")?.value ?? "0";
       const weekdayStr = localParts.find((p) => p.type === "weekday")?.value ?? "";
-      const localHour = parseInt(hourStr, 10);
+      const rawHour = parseInt(hourStr, 10);
+      const localHour = rawHour === 24 ? 0 : rawHour;
 
       const weekdayMap: Record<string, number> = {
         Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
       };
-      const localJsDay = weekdayMap[weekdayStr] ?? new Date().getUTCDay();
+      const localJsDay = weekdayMap[weekdayStr] ?? now.getUTCDay();
       const schemaBit = jsDayToSchemaBit(localJsDay);
 
-      if (!windowDays.includes(schemaBit)) return false;
+      if (!windowDays.includes(schemaBit) && !windowDays.includes(localJsDay)) return false;
       if (localHour < windowStart || localHour >= windowEnd) return false;
       return true;
     } catch {
@@ -536,11 +470,42 @@ function isWithinSendWindow(campaign: SendWindowCampaign): boolean {
     }
   }
 
-  const now = new Date();
-  const schemaBit = jsDayToSchemaBit(now.getUTCDay());
-  if (!windowDays.includes(schemaBit)) return false;
+  const utcJsDay = now.getUTCDay();
+  const schemaBit = jsDayToSchemaBit(utcJsDay);
+  if (!windowDays.includes(schemaBit) && !windowDays.includes(utcJsDay)) return false;
   if (now.getUTCHours() < SAFE_UTC_WINDOW_START || now.getUTCHours() >= SAFE_UTC_WINDOW_END) return false;
   return true;
+}
+
+function getRemainingSendWindowMs(campaign: SendWindowCampaign, now: Date = new Date()): number {
+  const windowEnd = campaign.sendWindowEnd ?? DEFAULT_SEND_WINDOW_END;
+
+  if (campaign.timezone) {
+    try {
+      const localParts = new Intl.DateTimeFormat("en-US", {
+        timeZone: campaign.timezone,
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+        hour12: false,
+      }).formatToParts(now);
+
+      const rawHour = parseInt(localParts.find((p) => p.type === "hour")?.value ?? "0", 10);
+      const localHour = rawHour === 24 ? 0 : rawHour;
+      const localMinute = parseInt(localParts.find((p) => p.type === "minute")?.value ?? "0", 10);
+      const localSecond = parseInt(localParts.find((p) => p.type === "second")?.value ?? "0", 10);
+
+      const elapsedMs = ((localHour * 60 + localMinute) * 60 + localSecond) * 1000;
+      const windowEndMs = windowEnd * 3600_000;
+      return Math.max(0, windowEndMs - elapsedMs);
+    } catch {
+      return 0;
+    }
+  }
+
+  const elapsedUtcMs =
+    ((now.getUTCHours() * 60 + now.getUTCMinutes()) * 60 + now.getUTCSeconds()) * 1000;
+  return Math.max(0, SAFE_UTC_WINDOW_END * 3600_000 - elapsedUtcMs);
 }
 
 const LOCATION_TIMEZONE_MAP: Array<{ pattern: RegExp; timezone: string }> = [
@@ -758,121 +723,105 @@ async function validateMailboxForFailover(
   }
 }
 
-type FailureCategory = "permanent" | "reputation_block" | "retryable";
-
-function classifyFailure(errorMsg: string): FailureCategory {
-  const normalized = errorMsg.toLowerCase();
-  if (
-    normalized.includes("5.7.1") ||
-    normalized.includes("spamhaus") ||
-    normalized.includes("ip blocked") ||
-    normalized.includes("blacklisted") ||
-    normalized.includes("client host blocked") ||
-    normalized.includes("rate limit") ||
-    normalized.includes("too many requests") ||
-    normalized.includes("reputation")
-  ) {
-    return "reputation_block";
-  }
-  if (
-    normalized.includes("5.1.1") ||
-    normalized.includes("550 5.1.") ||
-    normalized.includes("mailbox not found") ||
-    normalized.includes("user unknown") ||
-    normalized.includes("recipient rejected") ||
-    normalized.includes("address rejected") ||
-    normalized.includes("invalid recipient") ||
-    normalized.includes("does not exist") ||
-    normalized.includes("recipient address rejected") ||
-    normalized.includes("no such user") ||
-    normalized.includes("bad recipient")
-  ) {
-    return "permanent";
-  }
-  return "retryable";
+interface SendEmailVerificationResult {
+  status: EmailVerificationStatus;
+  provider: EmailVerificationProvider | null;
 }
 
-function isTransientMailboxError(errorMsg?: string | null): boolean {
-  if (!errorMsg) return false;
-  const n = errorMsg.toLowerCase();
-  return (
-    n.includes("429") ||
-    n.includes("451") ||
-    n.includes("535") ||
-    n.includes("554") ||
-    n.includes("5.7.") ||
-    n.includes("4.7.") ||
-    n.includes("invalid_grant") ||
-    n.includes("unauthorized") ||
-    n.includes("authentication failed") ||
-    n.includes("rate limit") ||
-    n.includes("quota exceeded") ||
-    n.includes("econnreset") ||
-    n.includes("etimedout") ||
-    n.includes("eauth") ||
-    n.includes("token expired") ||
-    n.includes("provider unavailable")
-  );
-}
+async function verifyEmailAddress(email: string): Promise<SendEmailVerificationResult> {
+  const normalizedEmail = normalizeEmailCandidate(email);
+  if (!normalizedEmail) return { status: "INVALID", provider: null };
 
-async function coolOffMailbox(mailboxId: string): Promise<void> {
-  const failKey = `mailbox:failcount:${mailboxId}`;
-  const coolKey = `mailbox:cooloff:${mailboxId}`;
-  const failCount = await redis.incr(failKey);
-  if (failCount === 1) {
-    await redis.expire(failKey, 3600);
-  }
-  const backoffSec = Math.min(900 * Math.pow(2, Math.max(0, failCount - 1)), 7200);
-  await redis.set(coolKey, "1", "EX", backoffSec);
-  logger.warn(
-    { mailboxId, failCount, backoffSec },
-    "[send.agent] Mailbox hit transient failure — cool-off circuit breaker activated"
-  );
-}
-
-async function verifyEmailAddress(email: string): Promise<"VALID" | "INVALID" | "UNKNOWN"> {
   if (process.env.ZEROBOUNCE_API_KEY) {
     try {
       const res = await fetch(
-        `https://api.zerobounce.net/v2/validate?api_key=${process.env.ZEROBOUNCE_API_KEY}&email=${encodeURIComponent(email)}&ip_address=`,
-        { signal: AbortSignal.timeout(10000) }
+        `https://api.zerobounce.net/v2/validate?api_key=${process.env.ZEROBOUNCE_API_KEY}&email=${encodeURIComponent(normalizedEmail)}&ip_address=`,
+        { signal: AbortSignal.timeout(10000) },
       );
+
       if (res.ok) {
-        const data = (await res.json()) as { status?: string };
-        const status = data.status?.toLowerCase();
-        if (status === "invalid" || status === "spamtrap" || status === "abuse" || status === "do_not_mail") {
-          return "INVALID";
+        const data = (await res.json()) as { status?: unknown };
+        const status = parseZeroBounceStatus(data.status);
+        if (status !== "UNKNOWN") {
+          return { status, provider: "ZEROBOUNCE" };
         }
-        return "VALID";
+      } else {
+        logger.warn(
+          { httpStatus: res.status },
+          "[send.agent] ZeroBounce returned a non-success response",
+        );
       }
     } catch (err) {
-      logger.warn({ err, email }, "[send.agent] ZeroBounce real-time verification failed");
+      logger.warn({ err }, "[send.agent] ZeroBounce real-time verification failed");
     }
   }
 
   if (process.env.NEVERBOUNCE_API_KEY) {
     try {
       const res = await fetch(
-        `https://api.neverbounce.com/v4/single/check?key=${process.env.NEVERBOUNCE_API_KEY}&email=${encodeURIComponent(email)}`,
-        { signal: AbortSignal.timeout(10000) }
+        `https://api.neverbounce.com/v4/single/check?key=${process.env.NEVERBOUNCE_API_KEY}&email=${encodeURIComponent(normalizedEmail)}`,
+        { signal: AbortSignal.timeout(10000) },
       );
+
       if (res.ok) {
-        const data = (await res.json()) as { result?: string };
-        const result = data.result?.toLowerCase();
-        if (result === "invalid" || result === "disposable") {
-          return "INVALID";
+        const data = (await res.json()) as { result?: unknown };
+        const status = parseNeverBounceResult(data.result);
+        if (status !== "UNKNOWN") {
+          return { status, provider: "NEVERBOUNCE" };
         }
-        return "VALID";
+      } else {
+        logger.warn(
+          { httpStatus: res.status },
+          "[send.agent] NeverBounce returned a non-success response",
+        );
       }
     } catch (err) {
-      logger.warn({ err, email }, "[send.agent] NeverBounce real-time verification failed");
+      logger.warn({ err }, "[send.agent] NeverBounce real-time verification failed");
     }
   }
 
-  return "UNKNOWN";
+  return { status: "UNKNOWN", provider: null };
 }
 
-export async function runSendAgent(campaignId: string): Promise<void> {
+export interface SendAgentDeps {
+  now?: Date;
+  checkMx?: (domain: string, cache: Map<string, boolean>) => Promise<boolean>;
+  verifyEmail?: (email: string) => Promise<"VALID" | "INVALID" | "UNKNOWN">;
+  jitterRange?: { minMs: number; rangeMs: number };
+  sweepOutbox?: () => Promise<unknown>;
+  followUpOnly?: boolean;
+  allowCompletedSequence?: boolean;
+}
+
+export interface SendAgentResult {
+  authorized: number;
+  deferred: number;
+  suppressed: number;
+  skipped: number;
+  failed: number;
+}
+
+export async function runSendAgent(
+  campaignId: string,
+  deps?: SendAgentDeps,
+): Promise<SendAgentResult> {
+  const now = deps?.now ?? new Date();
+  const checkMxFn = deps?.checkMx ?? hasMxRecord;
+  const legacyVerifyEmail = deps?.verifyEmail;
+  const verifyEmailFn: (email: string) => Promise<SendEmailVerificationResult> =
+    legacyVerifyEmail
+      ? async (email) => ({ status: await legacyVerifyEmail(email), provider: null })
+      : verifyEmailAddress;
+  const sweepOutboxFn = deps?.sweepOutbox ?? (() => sweepOutboxEvents());
+
+  const summary: SendAgentResult = {
+    authorized: 0,
+    deferred: 0,
+    suppressed: 0,
+    skipped: 0,
+    failed: 0,
+  };
+
   const campaign = await prisma.campaign.findUnique({
     where: { id: campaignId },
     include: {
@@ -884,11 +833,20 @@ export async function runSendAgent(campaignId: string): Promise<void> {
   });
 
   if (!campaign) throw new Error("Campaign not found");
-
-  let poolMailboxes = campaign.senderMailboxes;
-  if (poolMailboxes.length === 0 && campaign.senderMailbox) {
-    poolMailboxes = [campaign.senderMailbox];
+  if (!campaign.orgId) {
+    throw new Error(`Campaign ${campaignId} is missing required orgId`);
   }
+
+  const dedupMailboxes = new Map<string, typeof campaign.senderMailboxes[number]>();
+  for (const mb of [
+    ...campaign.senderMailboxes,
+    ...(campaign.senderMailbox ? [campaign.senderMailbox] : []),
+  ]) {
+    if (mb && !dedupMailboxes.has(mb.id)) {
+      dedupMailboxes.set(mb.id, mb);
+    }
+  }
+  let poolMailboxes = Array.from(dedupMailboxes.values());
 
   const domain = campaign.senderDomain;
 
@@ -911,11 +869,15 @@ export async function runSendAgent(campaignId: string): Promise<void> {
     );
   }
 
-  if (!["QUEUED", "SENDING", "PAUSED"].includes(campaign.status)) {
+  if (!["QUEUED", "SENDING", "PAUSED", "COMPLETED"].includes(campaign.status)) {
     throw new Error(`Invalid campaign state: ${campaign.status}`);
   }
 
-  if (campaign.status === "PAUSED") return;
+  if (campaign.status === "PAUSED") return summary;
+
+  const isCompletedCampaign = campaign.status === "COMPLETED";
+  const onlyFollowUps =
+    Boolean(deps?.followUpOnly) || (isCompletedCampaign && !deps?.allowCompletedSequence);
 
   type CachedMailboxState = {
     health: Awaited<ReturnType<typeof enforceMailboxHealth>>;
@@ -925,7 +887,7 @@ export async function runSendAgent(campaignId: string): Promise<void> {
   const mailboxStateCache = new Map<string, CachedMailboxState>();
   const mailboxDomainCache = new Map<string, Awaited<ReturnType<typeof prisma.senderDomain.findFirst>>>();
 
-  const getMailboxState = async (meta: typeof poolMailboxes[0]): Promise<CachedMailboxState> => {
+  const getMailboxState = async (meta: typeof poolMailboxes[number]): Promise<CachedMailboxState> => {
     const cached = mailboxStateCache.get(meta.id);
     if (cached) return cached;
 
@@ -949,32 +911,68 @@ export async function runSendAgent(campaignId: string): Promise<void> {
       return state;
     }
 
-    const effectiveHealth = health.newHealth ?? meta.health;
-    const warmupLimit = getWarmupLimit({
-      dailyLimit: meta.dailyLimit,
-      warmupEnabled: meta.warmupEnabled,
-      createdAt: meta.createdAt,
-      bounceRate: meta.bounceRate,
-      complaintRate: meta.complaintRate,
-      health: effectiveHealth,
+    const mailboxDomainStr = meta.emailAddress.split("@")[1]?.toLowerCase() ?? "";
+    let mailboxDomain = mailboxDomainStr ? mailboxDomainCache.get(mailboxDomainStr) ?? null : null;
+    if (mailboxDomainStr && mailboxDomain === null && !mailboxDomainCache.has(mailboxDomainStr)) {
+      mailboxDomain = await prisma.senderDomain.findFirst({
+        where: { domain: mailboxDomainStr, orgId: campaign.orgId },
+      });
+      mailboxDomainCache.set(mailboxDomainStr, mailboxDomain);
+    }
+
+    if (mailboxDomain) {
+      const domHealth = await enforceDomainHealth(mailboxDomain.id);
+      if (!domHealth.canSend) {
+        const state = {
+          health: { canSend: false, effectiveRateMultiplier: 0, newHealth: meta.health },
+          limits: { warmupLimit: 0, effectiveDailyLimit: 0, remainingToday: 0 },
+        };
+        mailboxStateCache.set(meta.id, state);
+        return state;
+      }
+    }
+
+    const [txMailboxQuota, txDomainQuota] = await prisma.$transaction(async (tx) => {
+      const mq = await checkMailboxQuota({ mailboxId: meta.id, tx, now });
+      const dq = await checkDomainQuota({
+        domainId: campaign.senderDomainId ?? mailboxDomain?.id ?? null,
+        emailAddress: meta.emailAddress,
+        orgId: campaign.orgId,
+        tx,
+        now,
+      });
+      return [mq, dq] as const;
     });
+
     const absoluteMax = Math.max(
       1,
-      parseInt(process.env.SEND_ABSOLUTE_MAX_PER_MAILBOX ?? "500", 10)
+      parseInt(process.env.SEND_ABSOLUTE_MAX_PER_MAILBOX ?? "500", 10),
     );
-    const dailyLimit = Math.max(0, Math.min(absoluteMax, meta.dailyLimit));
+    const clampedMailboxLimit = Math.min(txMailboxQuota.limit, absoluteMax);
     if (meta.dailyLimit > absoluteMax) {
       logger.warn(
         { mailboxId: meta.id, configuredLimit: meta.dailyLimit, clampedTo: absoluteMax },
         "[send.agent] Mailbox dailyLimit exceeds SEND_ABSOLUTE_MAX_PER_MAILBOX ceiling — clamped"
       );
     }
-    const effectiveDailyLimit = Math.floor(warmupLimit * health.effectiveRateMultiplier);
-    const effectiveSent = await effectiveCurrentSent(prisma, "SenderMailbox", meta.id);
-    const remainingToday = Math.max(0, Math.min(effectiveDailyLimit, dailyLimit) - effectiveSent);
-    const state = {
+
+    const mailboxRemaining = txMailboxQuota.allowed
+      ? Math.max(0, clampedMailboxLimit - txMailboxQuota.currentUsed - txMailboxQuota.activeReserved)
+      : 0;
+    const domainRemaining = !txDomainQuota.applicable
+      ? Number.POSITIVE_INFINITY
+      : txDomainQuota.allowed
+        ? Math.max(0, txDomainQuota.limit - txDomainQuota.currentUsed - txDomainQuota.activeReserved)
+        : 0;
+    const remainingToday = Math.max(0, Math.min(mailboxRemaining, domainRemaining));
+
+    const state: CachedMailboxState = {
       health,
-      limits: { warmupLimit, effectiveDailyLimit, remainingToday },
+      limits: {
+        warmupLimit: txMailboxQuota.warmupLimit ?? clampedMailboxLimit,
+        effectiveDailyLimit: clampedMailboxLimit,
+        remainingToday,
+      },
     };
     mailboxStateCache.set(meta.id, state);
     return state;
@@ -1014,6 +1012,7 @@ export async function runSendAgent(campaignId: string): Promise<void> {
     if (canRotate) {
       const alternativeMailboxes = await prisma.senderMailbox.findMany({
         where: {
+          orgId: campaign.orgId,
           createdById: campaign.createdById,
           health: { notIn: ["BLOCKED"] },
           id: { not: legacyMailbox.id },
@@ -1040,7 +1039,7 @@ export async function runSendAgent(campaignId: string): Promise<void> {
         const alternativeDomain = await prisma.senderDomain.findFirst({
           where: {
             domain: alternativeDomainStr,
-            createdById: campaign.createdById,
+            orgId: campaign.orgId,
             health: { notIn: ["BLOCKED"] },
           },
         });
@@ -1090,15 +1089,43 @@ export async function runSendAgent(campaignId: string): Promise<void> {
   }
 
   if (activePool.length === 0) {
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { status: "PAUSED", previousStatus: campaign.status },
-    });
-    logger.warn(
-      { campaignId },
-      "[send.agent] No healthy sender mailbox with capacity available — campaign paused"
+    const hasHealthyMailbox = poolMailboxes.some(
+      (mb) => mailboxStateCache.get(mb.id)?.health.canSend,
     );
-    return;
+    if (hasHealthyMailbox) {
+      logger.info(
+        { campaignId },
+        "[send.agent] Healthy mailboxes exhausted today's daily/reserved quota — skipping batch without pausing",
+      );
+      return summary;
+    }
+
+    if (!isCompletedCampaign) {
+      const pauseTransition = await transitionState(prisma, {
+        model: "Campaign",
+        entityId: campaignId,
+        expectedState: campaign.status,
+        expectedVersion: campaign.version,
+        nextState: "PAUSED",
+        authority: SYSTEM_SEND_AUTHORITY,
+      });
+      if (pauseTransition.success) {
+        await prisma.campaign.update({
+          where: { id: campaignId },
+          data: { previousStatus: campaign.status },
+        });
+      }
+      logger.warn(
+        { campaignId },
+        "[send.agent] No healthy sender mailbox available — campaign paused"
+      );
+    } else {
+      logger.warn(
+        { campaignId },
+        "[send.agent] No healthy sender mailbox available for completed campaign follow-up"
+      );
+    }
+    return summary;
   }
 
   if (campaign.timezone) {
@@ -1116,41 +1143,154 @@ export async function runSendAgent(campaignId: string): Promise<void> {
           metadata: { campaignId, issue: "invalid_timezone", value: campaign.timezone },
         },
       }).catch(() => null);
-      return;
+      return summary;
     }
   }
 
-  if (!isWithinSendWindow(campaign)) {
+  if (!isWithinSendWindow(campaign, now)) {
     logger.info({ campaignId }, "[send.agent] Outside campaign send window, skipping batch");
-    return;
+    return summary;
   }
 
-  const totalCampaignCapacityToday = activePool.reduce((sum, item) => sum + item.remainingToday, 0);
-  const rawBatchSize = Math.min(campaign.dailySendLimit, totalCampaignCapacityToday);
+  const remainingWindowMs = getRemainingSendWindowMs(campaign, now);
+  if (remainingWindowMs <= 0) {
+    logger.info({ campaignId }, "[send.agent] Send window exhausted, skipping batch");
+    return summary;
+  }
 
-  if (rawBatchSize === 0) {
+  const campaignQuota = await prisma.$transaction((tx) =>
+    checkCampaignQuota({ campaignId, tx, now }),
+  );
+  const campaignRemainingToday = campaignQuota.allowed
+    ? Math.max(0, campaignQuota.limit - campaignQuota.currentUsed - campaignQuota.activeReserved)
+    : 0;
+
+  const totalCampaignCapacityToday = activePool.reduce((sum, item) => sum + item.remainingToday, 0);
+  const rawBatchSize = Math.min(
+    campaign.dailySendLimit,
+    totalCampaignCapacityToday,
+    campaignRemainingToday,
+  );
+
+  if (rawBatchSize <= 0) {
     logger.info({ campaignId }, "[send.agent] Daily limit reached, skipping batch");
-    return;
+    return summary;
   }
 
   const CANDIDATE_POOL_MULTIPLIER = 3;
 
-  const approvedMessageWhere = {
+  // Heal human-approved messages that were previously blocked solely due to missing
+  // unsubscribe footer before footer attachment was wired into initial generation & manual approval.
+  const footerBlockedApproved = await prisma.outreachMessage.findMany({
+    where: {
+      lead: { campaignId, deletedAt: null },
+      approvalStatus: ApprovalStatus.APPROVED,
+      deliveryState: { in: [DeliveryState.QUEUED, DeliveryState.SENDING] },
+      complianceStatus: "BLOCKED",
+    },
+    select: {
+      id: true,
+      subject: true,
+      body: true,
+      deliveryState: true,
+      enrichmentData: true,
+      lead: { select: { email: true, enrichmentData: true } },
+    },
+  });
+
+  if (footerBlockedApproved.length > 0) {
+    const brandSettings = await prisma.brandSettings.findUnique({
+      where: { userId: campaign.createdById },
+      select: { unsubscribeText: true },
+    });
+    const unsubscribeFooter =
+      brandSettings?.unsubscribeText?.trim() || DEFAULT_UNSUBSCRIBE_FOOTER;
+
+    for (const msg of footerBlockedApproved) {
+      const ed =
+        typeof msg.enrichmentData === "object" &&
+        msg.enrichmentData !== null &&
+        !Array.isArray(msg.enrichmentData)
+          ? ({ ...(msg.enrichmentData as Record<string, unknown>) })
+          : {};
+      const violations = Array.isArray(ed.complianceViolations)
+        ? (ed.complianceViolations as unknown[]).filter((v): v is string => typeof v === "string")
+        : [];
+      const onlyFooterViolation =
+        violations.length > 0 &&
+        violations.every(
+          (code) =>
+            code === "missing_unsubscribe" ||
+            code === "unsubscribe_footer_not_verbatim",
+        );
+      if (!onlyFooterViolation) continue;
+
+      const healedBody =
+        checkUnsubscribeFooterPresent(msg.body, unsubscribeFooter) === null
+          ? msg.body
+          : `${msg.body.trimEnd()}\n\n${unsubscribeFooter}`;
+
+      const leadEd =
+        typeof msg.lead.enrichmentData === "object" &&
+        msg.lead.enrichmentData !== null &&
+        !Array.isArray(msg.lead.enrichmentData)
+          ? (msg.lead.enrichmentData as Record<string, unknown>)
+          : {};
+      const leadCountry =
+        typeof leadEd.country === "string"
+          ? leadEd.country
+          : typeof leadEd.countryCode === "string"
+            ? leadEd.countryCode
+            : null;
+      const consentBasis =
+        typeof leadEd.consentBasis === "string" ? leadEd.consentBasis : null;
+
+      const audit = auditMessageService(
+        msg.subject,
+        healedBody,
+        leadCountry,
+        consentBasis,
+        unsubscribeFooter,
+      );
+      if (!audit.blocked) {
+        delete ed.complianceViolations;
+        delete ed.complianceBlockedAt;
+        await prisma.outreachMessage.update({
+          where: { id: msg.id },
+          data: {
+            body: healedBody,
+            deliveryState: DeliveryState.QUEUED,
+            claimToken: null,
+            complianceStatus: audit.violations.length > 0 ? "WARNED" : "PASSED",
+            enrichmentData: ed as Prisma.InputJsonValue,
+          },
+        });
+      }
+    }
+  }
+
+  const approvedMessageWhere: Prisma.OutreachMessageWhereInput = {
+    ...(onlyFollowUps ? { isFollowUp: true } : {}),
     lead: {
       campaignId,
+      deletedAt: null,
       emailStatus: { notIn: BLOCKED_EMAIL_STATUSES },
-      recommendedAction: { not: "DISQUALIFY" },
       ...(campaign.catchAllPolicy === "SKIP" && { emailCatchAll: false }),
-      OR: [
-        { replies: { none: {} } },
-        { replies: { every: { intent: ReplyIntent.OUT_OF_OFFICE } } },
+      AND: [
+        { OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }] },
+        {
+          OR: [
+            { replies: { none: {} } },
+            { replies: { every: { intent: ReplyIntent.OUT_OF_OFFICE } } },
+          ],
+        },
       ],
     },
     approvalStatus: ApprovalStatus.APPROVED,
     deliveryState: DeliveryState.QUEUED,
-    OR: [
-      { nextRetryAt: null },
-      { nextRetryAt: { lte: new Date() } },
+    AND: [
+      { OR: [{ complianceStatus: null }, { complianceStatus: { not: "BLOCKED" } }] },
+      { OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }] },
     ],
   };
 
@@ -1176,17 +1316,26 @@ export async function runSendAgent(campaignId: string): Promise<void> {
     select: {
       id: true,
       createdAt: true,
-      body: true,
       subject: true,
+      body: true,
       isFollowUp: true,
+      followUpStep: true,
+      version: true,
       leadId: true,
       lead: {
         select: {
           email: true,
           firstName: true,
+          lastName: true,
           companyName: true,
           website: true,
           qualificationScore: true,
+          emailVerified: true,
+          emailVerifiedAddress: true,
+          emailVerifiedAt: true,
+          emailVerificationProvider: true,
+          emailValidationStatus: true,
+          emailCatchAll: true,
           signals: {
             select: { signalType: true, confidence: true, createdAt: true },
           },
@@ -1197,679 +1346,553 @@ export async function runSendAgent(campaignId: string): Promise<void> {
     take: rawBatchSize * CANDIDATE_POOL_MULTIPLIER,
   });
 
-  const candidatePool = rawCandidatePool.filter((msg) => {
+  const candidatePool: typeof rawCandidatePool = [];
+  for (const msg of rawCandidatePool) {
     const leadEmail = msg.lead.email?.toLowerCase() ?? "";
     const leadDomain = leadEmail.includes("@") ? leadEmail.split("@")[1] : "";
     if (suppressedEmails.has(leadEmail) || (leadDomain && suppressedDomains.has(leadDomain))) {
-      prisma.outreachMessage.update({
-        where: { id: msg.id },
-        data: { deliveryState: DeliveryState.SUPPRESSED, claimToken: null },
+      await transitionState(prisma, {
+        model: "OutreachMessage",
+        entityId: msg.id,
+        expectedState: "QUEUED",
+        expectedVersion: msg.version,
+        nextState: "SUPPRESSED",
+        authority: SYSTEM_SEND_AUTHORITY,
       }).catch(() => null);
-      return false;
+      summary.suppressed++;
+      continue;
     }
-    return true;
-  }) as CandidatePoolItem[];
+    candidatePool.push(msg);
+  }
 
   if (candidatePool.length === 0) {
     const remaining = await prisma.outreachMessage.count({ where: approvedMessageWhere });
 
     if (remaining === 0) {
-      const leadCount = await prisma.lead.count({ where: { campaignId, deletedAt: null } });
-
-      if (leadCount === 0) {
-        logger.warn({ campaignId }, "[send.agent] No leads found — research stage may not have run");
-        await prisma.campaign.update({ where: { id: campaignId }, data: { status: "FAILED" } });
-      } else {
-        const pendingLinkedInSteps = await prisma.leadStepStatus.count({
+      const [leadCount, intentCount, pendingOutreachCount, pendingLinkedInSteps] = await Promise.all([
+        prisma.lead.count({ where: { campaignId, deletedAt: null } }),
+        prisma.sendIntent.count({ where: { campaignId, targetType: "OUTREACH_MESSAGE" } }),
+        prisma.outreachMessage.count({
+          where: {
+            lead: { campaignId, deletedAt: null },
+            deliveryState: { in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"] },
+          },
+        }),
+        prisma.leadStepStatus.count({
           where: {
             lead: { campaignId },
             status: { in: ["PENDING", "SCHEDULED", "EXECUTING"] },
           },
-        });
-        if (pendingLinkedInSteps === 0) {
-          await prisma.campaign.update({ where: { id: campaignId }, data: { status: "COMPLETED" } });
+        }),
+      ]);
+
+      if (leadCount === 0 && intentCount === 0 && !isCompletedCampaign) {
+        logger.warn({ campaignId }, "[send.agent] No leads found — marking campaign FAILED");
+        if (campaign.status === "QUEUED") {
+          const toSending = await transitionState(prisma, {
+            model: "Campaign",
+            entityId: campaignId,
+            expectedState: "QUEUED",
+            expectedVersion: campaign.version,
+            nextState: "SENDING",
+            authority: SYSTEM_SEND_AUTHORITY,
+          });
+          if (toSending.success) {
+            await transitionState(prisma, {
+              model: "Campaign",
+              entityId: campaignId,
+              expectedState: "SENDING",
+              expectedVersion: toSending.newVersion,
+              nextState: "FAILED",
+              authority: SYSTEM_SEND_AUTHORITY,
+            });
+          }
+        } else if (campaign.status === "SENDING") {
+          await transitionState(prisma, {
+            model: "Campaign",
+            entityId: campaignId,
+            expectedState: "SENDING",
+            expectedVersion: campaign.version,
+            nextState: "FAILED",
+            authority: SYSTEM_SEND_AUTHORITY,
+          });
         }
+      } else if (pendingOutreachCount === 0 && pendingLinkedInSteps === 0) {
+        await evaluateCampaignConvergence(campaignId, { tenantOrgId: campaign.orgId });
       }
     }
 
-    return;
+    return summary;
   }
 
-  const scored = candidatePool
-    .map((msg) => ({ id: msg.id, score: scoreMessageForSend(msg) }))
+  const scoredMessages = candidatePool
+    .map((msg) => ({ msg, score: scoreMessageForSend(msg) }))
     .sort((a, b) => b.score - a.score)
-    .slice(0, rawBatchSize);
-
-  const selectedIds = scored.map((m) => m.id);
-  const claimToken = `worker_${Date.now()}_${randomUUID()}`;
-
-  const claimed = await prisma.$queryRaw<{ id: string }[]>(
-    Prisma.sql`
-      UPDATE "OutreachMessage"
-      SET "deliveryState" = ${DeliveryState.SENDING}::"DeliveryState",
-          "claimToken"    = ${claimToken}
-      WHERE id IN (
-        SELECT id FROM "OutreachMessage"
-        WHERE id = ANY(ARRAY[${Prisma.join(selectedIds)}])
-          AND "deliveryState" = ${DeliveryState.QUEUED}::"DeliveryState"
-        FOR UPDATE SKIP LOCKED
-      )
-      RETURNING id
-    `
-  );
-
-  const claimedIds = new Set(claimed.map((r) => r.id));
-
-  await prisma.campaign.update({
-    where: { id: campaignId },
-    data: { status: "SENDING" },
-  });
-
-  const messages = await prisma.outreachMessage.findMany({
-    where: { id: { in: [...claimedIds] }, deliveryState: DeliveryState.SENDING, claimToken },
-    include: {
-      lead: {
-        select: { email: true, firstName: true, companyName: true, website: true },
-      },
-      parentMessage: {
-        select: { externalMessageId: true },
-      },
-    },
-  });
-
-  if (messages.length === 0) {
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { status: "QUEUED" },
-    });
-    return;
-  }
-
-  const repliedLeadIds = messages
-    .filter((m) => m.isFollowUp)
-    .map((m) => m.leadId);
-
-  const repliedLeadSet = new Set<string>();
-  if (repliedLeadIds.length > 0) {
-    const replies = await prisma.reply.findMany({
-      where: { leadId: { in: repliedLeadIds } },
-      select: { leadId: true },
-    });
-    for (const r of replies) repliedLeadSet.add(r.leadId);
-  }
-
-  const brand = await getBrandSettingsOrDefault(campaign.createdBy.id);
+    .slice(0, rawBatchSize)
+    .map((entry) => entry.msg);
 
   const mxCache = new Map<string, boolean>();
+  let campaignVersion = campaign.version;
+  let campaignStatus = campaign.status;
+  let cumulativeOffsetMs = 0;
 
-  let sent = 0;
-  let failed = 0;
-  let consecutiveHardBounces = 0;
-  const sentMailboxIds = new Set<string>();
+  for (let i = 0; i < scoredMessages.length; i++) {
+    const message = scoredMessages[i];
 
-  for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
-
-    if (i % PAUSE_CHECK_INTERVAL === 0) {
-      const latest = await prisma.campaign.findUnique({ where: { id: campaignId }, select: { status: true } });
-      if (latest?.status === "PAUSED") {
-        const remainingIds = messages.slice(i).map((m) => m.id);
-        await prisma.outreachMessage.updateMany({
-          where: { id: { in: remainingIds }, deliveryState: DeliveryState.SENDING },
-          data: { deliveryState: DeliveryState.QUEUED, claimToken: null },
-        });
-        logger.info(
-          { campaignId, requeued: remainingIds.length },
-          "[send.agent] Campaign paused mid-batch — messages requeued"
-        );
-        return;
-      }
-
-      const circuitResult = await checkBounceCircuitBreaker(campaignId);
-      if (circuitResult === "blocked") {
-        const remainingIds = messages.slice(i).map((m) => m.id);
-        await prisma.outreachMessage.updateMany({
-          where: { id: { in: remainingIds }, deliveryState: DeliveryState.SENDING },
-          data: { deliveryState: DeliveryState.QUEUED, claimToken: null },
-        });
-        logger.warn(
-          { campaignId, requeued: remainingIds.length },
-          "[send.agent] Bounce circuit breaker triggered — campaign paused, messages requeued"
-        );
-        return;
-      }
-    }
-
-    const email = message.lead.email;
-
-    if (!email || !EMAIL_REGEX.test(email)) {
-      await prisma.outreachMessage.update({
-        where: { id: message.id },
-        data: { deliveryState: DeliveryState.SUPPRESSED, claimToken: null },
-      });
-      continue;
-    }
-
-    const dedupKey = `lead:contacted-today:${campaign.createdById}:${email.toLowerCase()}`;
-    const dedupLockKey = `lead:contacted-today-lock:${campaign.createdById}:${email.toLowerCase()}`;
-    const dedupLockToken = `${message.id}:${randomUUID()}`;
-    const acquiredDedupLock = await redis.set(dedupLockKey, dedupLockToken, "EX", 600, "NX");
-    if (!acquiredDedupLock) {
-      await prisma.outreachMessage.update({
-        where: { id: message.id },
-        data: { deliveryState: DeliveryState.QUEUED, claimToken: null, nextRetryAt: new Date(Date.now() + 24 * 60 * 60 * 1000) },
-      });
-      continue;
-    }
-
-    const alreadyContacted = await redis.get(dedupKey);
-    if (alreadyContacted) {
-      await redis.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-        1,
-        dedupLockKey,
-        dedupLockToken,
+    const latestCampaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      select: { status: true, version: true },
+    });
+    if (!latestCampaign || latestCampaign.status === "PAUSED" || latestCampaign.status === "CANCELED") {
+      logger.info(
+        { campaignId, status: latestCampaign?.status ?? "MISSING" },
+        "[send.agent] Campaign paused or canceled — halting scheduling loop"
       );
+      break;
+    }
+    campaignVersion = latestCampaign.version;
+    campaignStatus = latestCampaign.status;
+
+    const circuitResult = await checkBounceCircuitBreaker(campaignId);
+    if (circuitResult === "blocked") {
+      logger.warn(
+        { campaignId },
+        "[send.agent] Bounce circuit breaker triggered — halting scheduling loop"
+      );
+      break;
+    }
+
+    const storedEmail = message.lead.email;
+    const email = normalizeEmailCandidate(storedEmail);
+
+    if (!email) {
+      await transitionState(prisma, {
+        model: "OutreachMessage",
+        entityId: message.id,
+        expectedState: "QUEUED",
+        expectedVersion: message.version,
+        nextState: "SUPPRESSED",
+        authority: SYSTEM_SEND_AUTHORITY,
+      }).catch(() => null);
+
       await prisma.outreachMessage.update({
         where: { id: message.id },
-        data: { deliveryState: DeliveryState.QUEUED, claimToken: null, nextRetryAt: new Date(Date.now() + 24 * 60 * 60 * 1000) },
+        data: { lastError: "Recipient email is missing, invalid, or masked" },
       });
+
+      summary.suppressed++;
       continue;
     }
 
-    const verificationResult = await verifyEmailAddress(email ?? "");
-    if (verificationResult === "INVALID") {
+    const dedupKey = `lead:contacted-today:${campaign.createdById}:${email}`;
+    const alreadyContacted = await redis.get(dedupKey);
+
+    if (alreadyContacted) {
       await prisma.outreachMessage.update({
         where: { id: message.id },
-        data: {
-          deliveryState: DeliveryState.FAILED,
-          lastError: "Email verification failed: INVALID",
-          claimToken: null,
-        },
+        data: { nextRetryAt: new Date(now.getTime() + 24 * 60 * 60 * 1000) },
       });
-      failed++;
+      summary.deferred++;
       continue;
+    }
+
+    const isCatchAllCandidate =
+      message.lead.emailCatchAll || message.lead.emailValidationStatus === "CATCH_ALL";
+
+    const hasFreshProof = hasFreshEmailVerificationProof({
+      email,
+      emailVerified: message.lead.emailVerified,
+      emailVerifiedAddress: message.lead.emailVerifiedAddress,
+      emailVerifiedAt: message.lead.emailVerifiedAt,
+      emailVerificationProvider: message.lead.emailVerificationProvider,
+      emailValidationStatus: message.lead.emailValidationStatus,
+    }, now);
+
+    if (!hasFreshProof && !isCatchAllCandidate) {
+      const verification = await verifyEmailFn(email);
+
+      // An injected legacy VALID result is not provider-backed proof.
+      // INVALID remains a blocking result even without provider metadata.
+      const verificationStatus: EmailVerificationStatus =
+        verification.status === "INVALID"
+          ? "INVALID"
+          : verification.provider
+            ? verification.status
+            : "UNKNOWN";
+
+      if (verificationStatus === "INVALID") {
+        const invalidated = await prisma.lead.updateMany({
+          where: { id: message.leadId, email: storedEmail! },
+          data: {
+            emailStatus: EmailStatus.INVALID,
+            emailValidationStatus: "INVALID",
+            emailVerified: false,
+            emailVerifiedAddress: null,
+            emailVerifiedAt: null,
+            emailVerificationProvider: null,
+            emailCatchAll: false,
+          },
+        });
+
+        if (invalidated.count !== 1) {
+          await prisma.outreachMessage.update({
+            where: { id: message.id },
+            data: {
+              nextRetryAt: new Date(now.getTime() + 15 * 60 * 1000),
+              lastError: "Recipient email changed during verification; retry required",
+            },
+          });
+          summary.deferred++;
+          continue;
+        }
+
+        await transitionState(prisma, {
+          model: "OutreachMessage",
+          entityId: message.id,
+          expectedState: "QUEUED",
+          expectedVersion: message.version,
+          nextState: "SUPPRESSED",
+          authority: SYSTEM_SEND_AUTHORITY,
+        }).catch(() => null);
+
+        await prisma.outreachMessage.update({
+          where: { id: message.id },
+          data: { lastError: "Email verification failed: INVALID" },
+        });
+
+        summary.failed++;
+        continue;
+      }
+
+      if (verificationStatus === "CATCH_ALL") {
+        const markedCatchAll = await prisma.lead.updateMany({
+          where: { id: message.leadId, email: storedEmail! },
+          data: {
+            emailStatus: EmailStatus.FOUND,
+            emailValidationStatus: "CATCH_ALL",
+            emailVerified: false,
+            emailVerifiedAddress: null,
+            emailVerifiedAt: null,
+            emailVerificationProvider: null,
+            emailCatchAll: true,
+          },
+        });
+
+        if (markedCatchAll.count !== 1) {
+          await prisma.outreachMessage.update({
+            where: { id: message.id },
+            data: {
+              nextRetryAt: new Date(now.getTime() + 15 * 60 * 1000),
+              lastError: "Recipient email changed during verification; retry required",
+            },
+          });
+          summary.deferred++;
+          continue;
+        }
+      } else if (verificationStatus !== "VALID") {
+        const pending = await prisma.lead.updateMany({
+          where: { id: message.leadId, email: storedEmail! },
+          data: {
+            emailStatus: EmailStatus.PENDING_VERIFICATION,
+            emailValidationStatus: verificationStatus,
+            emailVerified: false,
+            emailVerifiedAddress: null,
+            emailVerifiedAt: null,
+            emailVerificationProvider: null,
+            emailCatchAll: false,
+          },
+        });
+
+        await prisma.outreachMessage.update({
+          where: { id: message.id },
+          data: {
+            nextRetryAt: new Date(now.getTime() + 15 * 60 * 1000),
+            lastError: pending.count === 1
+              ? `Email verification deferred: ${verificationStatus}`
+              : "Recipient email changed during verification; retry required",
+          },
+        });
+
+        summary.deferred++;
+        continue;
+      } else {
+        const persistedProof = await prisma.lead.updateMany({
+          where: { id: message.leadId, email: storedEmail! },
+          data: {
+            emailStatus: EmailStatus.FOUND,
+            emailValidationStatus: "VALID",
+            emailVerified: true,
+            emailVerifiedAddress: email,
+            emailVerifiedAt: now,
+            emailVerificationProvider: verification.provider!,
+            emailCatchAll: false,
+          },
+        });
+
+        if (persistedProof.count !== 1) {
+          await prisma.outreachMessage.update({
+            where: { id: message.id },
+            data: {
+              nextRetryAt: new Date(now.getTime() + 15 * 60 * 1000),
+              lastError: "Recipient email changed during verification; retry required",
+            },
+          });
+          summary.deferred++;
+          continue;
+        }
+      }
     }
 
     const recipientDomain = email.split("@")[1]?.toLowerCase() ?? "";
     if (recipientDomain) {
-      const mxExists = await hasMxRecord(recipientDomain, mxCache);
+      const mxExists = await checkMxFn(recipientDomain, mxCache);
+
       if (!mxExists) {
-        logger.warn({ messageId: message.id, email, recipientDomain }, "[send.agent] No MX record for recipient domain — marking INVALID");
+        logger.warn(
+          { messageId: message.id, email, recipientDomain },
+          "[send.agent] No MX record for recipient domain — marking INVALID",
+        );
+
+        await transitionState(prisma, {
+          model: "OutreachMessage",
+          entityId: message.id,
+          expectedState: "QUEUED",
+          expectedVersion: message.version,
+          nextState: "SUPPRESSED",
+          authority: SYSTEM_SEND_AUTHORITY,
+        }).catch(() => null);
+
         await prisma.$transaction([
-          prisma.outreachMessage.update({
-            where: { id: message.id },
-            data: { deliveryState: DeliveryState.FAILED, lastError: "No MX record for recipient domain", claimToken: null },
-          }),
           prisma.lead.update({
             where: { id: message.leadId },
-            data: { emailStatus: EmailStatus.INVALID },
+            data: {
+              emailStatus: EmailStatus.INVALID,
+              emailValidationStatus: "INVALID",
+              emailVerified: false,
+              emailVerifiedAddress: null,
+              emailVerifiedAt: null,
+              emailVerificationProvider: null,
+              emailCatchAll: false,
+            },
+          }),
+          prisma.outreachMessage.update({
+            where: { id: message.id },
+            data: { lastError: "No MX record for recipient domain" },
           }),
         ]);
-        failed++;
+
+        summary.failed++;
         continue;
       }
     }
 
-    let chosenMailbox: (typeof activePool)[0]["mailbox"] | null = null;
-    let mailboxDomain: Awaited<ReturnType<typeof prisma.senderDomain.findFirst>> | null = null;
-    let result: SendResult | null = null;
+    const leadCtx: LeadVariableContext = {
+      firstName: message.lead.firstName,
+      lastName: message.lead.lastName,
+      companyName: message.lead.companyName,
+      website: message.lead.website,
+    };
+    const substitutedSubject = replaceTemplateVars(message.subject, leadCtx);
+    const substitutedBody = replaceTemplateVars(message.body, leadCtx);
 
-    const maxAttempts = Math.min(3, activePool.length);
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const availableSenders = activePool.filter((item) => item.remainingToday > 0);
+    const spamScore = scoreSpamRisk(`${substitutedSubject} ${substitutedBody}`);
+    if (spamScore >= 3) {
+      logger.warn(
+        { messageId: message.id, spamScore },
+        "[send.agent] Message flagged by spam keyword scorer — leaving queued for revision",
+      );
+      await prisma.outreachMessage.update({
+        where: { id: message.id },
+        data: { lastError: `Spam risk score ${spamScore}/20 — content needs revision` },
+      });
+      summary.skipped++;
+      continue;
+    }
 
-      if (availableSenders.length === 0) {
+    if (summary.authorized > 0) {
+      cumulativeOffsetMs += computeStaggerMs(deps?.jitterRange);
+      if (cumulativeOffsetMs >= remainingWindowMs) {
+        logger.info(
+          { campaignId, scheduled: summary.authorized, cumulativeOffsetMs, remainingWindowMs },
+          "[send.agent] Reached send window boundary while staggering — remaining messages deferred"
+        );
+        summary.deferred += scoredMessages.length - i;
         break;
       }
+    }
+
+    const scheduledFor = new Date(now.getTime() + cumulativeOffsetMs);
+    const operationId = `send:${campaignId}:${message.id}`;
+    const idempotencyKey = buildSendIdempotencyKey(
+      message.leadId,
+      message.followUpStep ?? 1,
+      message.id,
+    );
+
+    let authorizedThisMessage = false;
+    let stopBatchOnCampaignQuota = false;
+
+    const maxMailboxAttempts = activePool.length;
+    for (let attempt = 0; attempt < maxMailboxAttempts; attempt++) {
+      const availableSenders = activePool.filter((item) => item.remainingToday > 0);
+      if (availableSenders.length === 0) break;
 
       const target = pickWeightedRandomMailbox(availableSenders);
-
-      const reserved = await reserveDailyCapacity(
-        prisma,
-        "SenderMailbox",
-        target.mailbox.id,
-        1,
-        target.effectiveDailyLimit
-      );
-
-      if (!reserved) {
-        target.remainingToday = 0;
-        continue;
-      }
-
-      target.remainingToday--;
-      const activeMailbox = target.mailbox;
-      chosenMailbox = activeMailbox;
-
-      const mailboxDomainStr = activeMailbox.emailAddress.split("@")[1];
-      mailboxDomain = mailboxDomainCache.get(mailboxDomainStr) ?? null;
-      if (mailboxDomain === null) {
-        mailboxDomain = await prisma.senderDomain.findFirst({
-          where: { domain: mailboxDomainStr, createdById: campaign.createdById },
-        });
-        mailboxDomainCache.set(mailboxDomainStr, mailboxDomain);
-      }
-
-      const fromAddress = `${brand.senderName} <${activeMailbox.emailAddress}>`;
-
-      let provider: ReturnType<typeof createMailProvider> | null = null;
-      let providerInitError: string | null = null;
-
-      try {
-        const rawCreds = decryptMailboxCredentials<MailboxCredentials>(activeMailbox.credentials, `mailbox:${activeMailbox.id}`);
-        provider = createMailProvider(rawCreds, {
-          outlook: {
-            mailboxId: activeMailbox.id,
-            redis,
-            onTokenRotation: async (newRefreshToken: string) => {
-              if (rawCreds.type === "OUTLOOK" && newRefreshToken !== rawCreds.refreshToken) {
-                const rotated = { ...rawCreds, refreshToken: newRefreshToken };
-                await prisma.senderMailbox.update({
-                  where: { id: activeMailbox.id },
-                  data: { credentials: encryptJson(rotated) },
-                });
-              }
-            },
-          },
-        });
-      } catch (err) {
-        providerInitError = err instanceof Error ? err.message : "unknown error";
-      }
-
-      const leadCtx: LeadVariableContext = {
-        firstName: message.lead.firstName,
-        lastName: (message.lead as { lastName?: string | null }).lastName,
-        companyName: message.lead.companyName,
-        website: message.lead.website,
-      };
-
-      const substitutedSubject = replaceTemplateVars(message.subject, leadCtx);
-      const substitutedBody = replaceTemplateVars(message.body, leadCtx);
-
-      const spamScore = scoreSpamRisk(substitutedSubject + " " + substitutedBody);
-      if (spamScore >= 3) {
-        logger.warn(
-          { messageId: message.id, spamScore },
-          "[send.agent] Message flagged by spam keyword scorer — skipping dispatch",
-        );
-        await prisma.outreachMessage.update({
-          where: { id: message.id },
-          data: { deliveryState: DeliveryState.QUEUED, claimToken: null, lastError: `Spam risk score ${spamScore}/20 — content needs revision` },
-        });
-        result = null;
-        break;
-      }
-
-      const content = parseBody(substitutedBody);
-      const { html, text } = renderEmailTemplate(
-        brand,
-        {
-          subject: substitutedSubject,
-          greeting: content.greeting,
-          opening: content.opening,
-          body: content.body,
-          ctaText: content.ctaText,
-          closing: content.closing,
-          ctaUrl: message.lead.website ?? undefined,
-          messageId: message.id,
-        },
-        {
-          style: (campaign.templateStyle as TemplateStyle | undefined) ?? "BRANDED",
-          customTrackingDomain: (mailboxDomain as { customTrackingDomain?: string | null })?.customTrackingDomain ?? undefined,
-        },
-      );
-
-      const sendIntentKey = buildSendIdempotencyKey(message.leadId, message.followUpStep ?? 1, message.id);
-      const sendIntentResult = await createOrRecoverSendIntent({
-        operationId: `send:${campaignId}:${message.id}`,
-        leadId: message.leadId,
+      const authResult = await authorizeAndCreateSendIntent({
+        operationId,
+        organizationId: campaign.orgId,
+        targetType: "OUTREACH_MESSAGE",
         outreachMessageId: message.id,
+        leadId: message.leadId,
+        campaignId,
+        mailboxId: target.mailbox.id,
+        idempotencyKey,
         sequenceStep: message.followUpStep ?? 1,
-        idempotencyKey: sendIntentKey,
-        provider: chosenMailbox.providerType ?? undefined,
+        expectedMessageVersion: message.version,
+        scheduledFor,
+        actorType: "SYSTEM",
+        actorId: "autopilot-send-agent",
+        allowCompletedCampaign: Boolean(message.isFollowUp || deps?.allowCompletedSequence),
       });
 
-      if (sendIntentResult.alreadyAccepted) {
-        logger.warn({ messageId: message.id, sendIntentKey }, "[send.agent] Skipping duplicate send — SendIntent already ACCEPTED");
-        result = null;
-        break;
-      }
-
-      if (sendIntentResult.requiresReconciliation) {
-        logger.warn({ messageId: message.id, sendIntentKey }, "[send.agent] Skipping send — SendIntent requires reconciliation");
-        result = null;
-        break;
-      }
-
-      if (providerInitError || !provider) {
-        result = { success: false, error: providerInitError ?? "Provider unavailable" };
-      } else {
-        try {
-          const parentExternalId = formatMessageIdHeader(message.parentMessage?.externalMessageId);
-          const mailHeaders = buildListUnsubscribeHeaders(message.id) ?? {};
-
+      if (authResult.success) {
+        authorizedThisMessage = true;
+        if (!authResult.alreadyExisted) {
+          target.remainingToday = Math.max(0, target.remainingToday - 1);
+          await redis.set(dedupKey, message.id, "EX", CROSS_CAMPAIGN_DEDUP_TTL, "NX");
+          summary.authorized++;
           emitCampaignEvent({
             campaignId,
             type: "lead",
             jobName: "send-batch",
-            label: "Sending Emails",
+            label: "Scheduling Emails",
             email,
             leadStatus: "sending",
-            detail: `Sending to ${email}…`,
+            detail: `Scheduled for ${email}`,
           });
-
-          result = await provider.sendEmail({
-            to: email,
-            from: fromAddress,
-            subject: substitutedSubject,
-            html,
-            text,
-            ...(parentExternalId && {
-              inReplyTo: parentExternalId,
-              references: parentExternalId,
-            }),
-            headers: mailHeaders,
-          });
-        } catch (err) {
-          result = { success: false, error: err instanceof Error ? err.message : "unknown error" };
+        } else {
+          summary.skipped++;
         }
+        break;
       }
 
-      if (!result.success && isTransientMailboxError(result.error)) {
-        await coolOffMailbox(activeMailbox.id);
+      if (
+        authResult.reason.startsWith("MAILBOX_QUOTA_EXCEEDED") ||
+        authResult.reason.startsWith("DOMAIN_QUOTA_EXCEEDED") ||
+        authResult.reason.startsWith("MAILBOX_") ||
+        authResult.reason.startsWith("DISPATCH_KILL_SWITCH_ACTIVE")
+      ) {
         target.remainingToday = 0;
-        mailboxStateCache.delete(activeMailbox.id);
-        logger.warn(
-          { campaignId, mailboxId: activeMailbox.id, error: result.error },
-          "[send.agent] Transient mailbox rejection — cooling off and failing over to secondary mailbox"
-        );
-        chosenMailbox = null;
         continue;
       }
 
+      if (authResult.reason.startsWith("CAMPAIGN_QUOTA_EXCEEDED")) {
+        stopBatchOnCampaignQuota = true;
+        break;
+      }
+
+      if (authResult.reason === "LEAD_EMAIL_VERIFICATION_REQUIRED") {
+        await prisma.outreachMessage.update({
+          where: { id: message.id },
+          data: {
+            nextRetryAt: new Date(now.getTime() + 15 * 60 * 1000),
+            lastError: authResult.reason,
+          },
+        });
+        summary.deferred++;
+        break;
+      }
+
+      if (authResult.reason === "LEAD_EMAIL_CATCH_ALL_HELD") {
+        await prisma.outreachMessage.update({
+          where: { id: message.id },
+          data: {
+            nextRetryAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+            lastError: authResult.reason,
+          },
+        });
+        summary.deferred++;
+        break;
+      }
+
+      if (authResult.reason === "LEAD_EMAIL_CATCH_ALL_SKIPPED") {
+        await transitionState(prisma, {
+          model: "OutreachMessage",
+          entityId: message.id,
+          expectedState: "QUEUED",
+          expectedVersion: message.version,
+          nextState: "SUPPRESSED",
+          authority: SYSTEM_SEND_AUTHORITY,
+        }).catch(() => null);
+
+        await prisma.outreachMessage.update({
+          where: { id: message.id },
+          data: { lastError: authResult.reason },
+        });
+
+        summary.suppressed++;
+        break;
+      }
+
+      logger.warn(
+        { campaignId, messageId: message.id, reason: authResult.reason },
+        "[send.agent] Authorization skipped message",
+      );
+      summary.skipped++;
       break;
     }
 
-    if (!chosenMailbox || !result) {
-      if (!chosenMailbox) {
-        const sendIntentKey = buildSendIdempotencyKey(message.leadId, message.followUpStep ?? 1, message.id);
-        // CAS-predicated write: guards on status = 'DISPATCHING' so a concurrent reconciler
-        // that already transitioned to RECONCILING/terminal is not overwritten.
-        const _unknownCas = await prisma.$executeRaw`
-          UPDATE "SendIntent"
-          SET    "status"       = 'UNKNOWN',
-                 "errorMessage" = ${"All mailbox attempts exhausted — transient failures"},
-                 "updatedAt"    = NOW() AT TIME ZONE 'utc'
-          WHERE  "idempotencyKey" = ${sendIntentKey}
-            AND  "status"         = 'DISPATCHING'
-        `.catch((): number => 0);
-        if (_unknownCas === 0) {
-          logger.warn({ sendIntentKey }, "[send.agent] SendIntent UNKNOWN: 0 rows updated — already settled by another actor");
-        }
-
-        const remainingIds = messages.slice(i).map((m) => m.id);
-        await prisma.outreachMessage.updateMany({
-          where: { id: { in: remainingIds }, deliveryState: DeliveryState.SENDING },
-          data: { deliveryState: DeliveryState.QUEUED, claimToken: null },
-        });
-        logger.info(
-          { campaignId, skipped: remainingIds.length },
-          "[send.agent] Reserved capacity exhausted mid-batch — remaining messages requeued"
-        );
-        break;
-      }
-      continue;
+    if (stopBatchOnCampaignQuota) {
+      summary.deferred += scoredMessages.length - i;
+      break;
     }
 
-    if (result.success) {
-      const sendIntentKey = buildSendIdempotencyKey(message.leadId, message.followUpStep ?? 1, message.id);
-      // CAS-predicated write: guards on status = 'DISPATCHING'.
-      const _acceptedCas = await prisma.$executeRaw`
-        UPDATE "SendIntent"
-        SET    "status"            = 'ACCEPTED',
-               "providerMessageId" = ${result.externalId ?? ""},
-               "updatedAt"         = NOW() AT TIME ZONE 'utc'
-        WHERE  "idempotencyKey" = ${sendIntentKey}
-          AND  "status"         = 'DISPATCHING'
-      `.catch((err: unknown) => {
-        logger.warn({ err, messageId: message.id }, "[send.agent] Failed to record SendIntent ACCEPTED");
-        return 0 as number;
-      });
-      if (_acceptedCas === 0) {
-        logger.warn({ sendIntentKey, messageId: message.id }, "[send.agent] SendIntent ACCEPTED: 0 rows updated — already settled by another actor");
-      }
-
-      await prisma.outreachMessage.update({
-        where: { id: message.id },
-        data: {
-          deliveryState: DeliveryState.SENT,
-          sentAt: new Date(),
-          externalMessageId: result.externalId,
-          claimToken: null,
-          senderMailboxId: chosenMailbox.id,
-        },
-      });
-      sent++;
-      consecutiveHardBounces = 0;
-      sentMailboxIds.add(chosenMailbox.id);
-
-      await logLeadJourneyEvent({
-        leadId: message.leadId,
-        eventType: "EMAIL_SENT",
-        channel: "EMAIL",
-        outreachMessageId: message.id,
-        metadata: { isFollowUp: message.isFollowUp, followUpStep: message.followUpStep ?? undefined },
-      });
-
-      await redis.set(dedupKey, "1", "EX", CROSS_CAMPAIGN_DEDUP_TTL);
-      await redis.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-        1,
-        dedupLockKey,
-        dedupLockToken,
-      );
-
-      emitCampaignEvent({
-        campaignId,
-        type: "lead",
-        jobName: "send-batch",
-        label: "Sending Emails",
-        email,
-        leadStatus: "sent",
-        detail: `Sent → ${email}`,
-        progress: Math.round(((i + 1) / messages.length) * 100),
-      });
-
-      await prisma.senderMailbox.update({
-        where: { id: chosenMailbox.id },
-        data: { totalSent: { increment: 1 } },
-      });
-
-      logAudit({
-        userId: campaign.createdById,
-        action: AUDIT_EVENTS.EMAIL_SENT,
-        entityType: "OutreachMessage",
-        entityId: message.id,
-        metadata: {
-          leadId: message.leadId,
-          email,
-          externalId: result.externalId,
-          mailboxId: chosenMailbox.id,
-          campaignId,
-        },
-      }).catch(() => { });
-
-
-      if (mailboxDomain) {
-        await prisma.senderDomain.update({
-          where: { id: mailboxDomain.id },
-          data: { totalSent: { increment: 1 } },
-        }).catch(() => null);
-      }
-
-      if (sent % 3 === 0 || i === messages.length - 1) {
-        emitCampaignEvent({
-          campaignId,
-          type: "progress",
-          jobName: "send-batch",
-          label: "Sending Emails",
-          progress: Math.round(((i + 1) / messages.length) * 100),
-          detail: `Sent ${sent}/${messages.length}`,
-        });
-      }
-    } else {
-      const errorMsg = result.error ?? "unknown error";
-      const failureType = classifyFailure(errorMsg);
-      const isPermanent = failureType === "permanent";
-      const isRepBlock = failureType === "reputation_block";
-      const newCount = isPermanent ? MAX_RETRIES : (message.retryCount ?? 0) + 1;
-
-      const sendIntentKey = buildSendIdempotencyKey(message.leadId, message.followUpStep ?? 1, message.id);
-      // CAS-predicated write: guards on status = 'DISPATCHING'.
-      const _failedCas = await prisma.$executeRaw`
-        UPDATE "SendIntent"
-        SET    "status"       = 'FAILED',
-               "errorMessage" = ${errorMsg},
-               "updatedAt"    = NOW() AT TIME ZONE 'utc'
-        WHERE  "idempotencyKey" = ${sendIntentKey}
-          AND  "status"         = 'DISPATCHING'
-      `.catch((err: unknown) => {
-        logger.warn({ err, messageId: message.id }, "[send.agent] Failed to record SendIntent FAILED");
-        return 0 as number;
-      });
-      if (_failedCas === 0) {
-        logger.warn({ sendIntentKey, messageId: message.id }, "[send.agent] SendIntent FAILED: 0 rows updated — already settled by another actor");
-      }
-
-      if (isPermanent) {
-        consecutiveHardBounces++;
-        if (consecutiveHardBounces >= 3) {
-          const remainingIds = messages.slice(i + 1).map((m) => m.id);
-          if (remainingIds.length > 0) {
-            await prisma.outreachMessage.updateMany({
-              where: { id: { in: remainingIds }, deliveryState: DeliveryState.SENDING },
-              data: { deliveryState: DeliveryState.QUEUED, claimToken: null },
-            });
-          }
-          await prisma.campaign.update({
-            where: { id: campaignId },
-            data: { status: "PAUSED" },
-          });
-          logger.warn(
-            { campaignId, consecutiveHardBounces },
-            "[send.agent] Campaign paused by circuit breaker — 3 consecutive hard bounces",
-          );
-          return;
-        }
-      }
-
-      emitCampaignEvent({
-        campaignId,
-        type: "lead",
-        jobName: "send-batch",
-        label: "Sending Emails",
-        email,
-        leadStatus: "failed",
-        detail: `Failed → ${email}: ${errorMsg.slice(0, 80)}`,
-      });
-
-      await prisma.outreachMessage.update({
-        where: { id: message.id },
-        data: {
-          deliveryState: newCount >= MAX_RETRIES ? DeliveryState.FAILED : DeliveryState.QUEUED,
-          retryCount: newCount,
-          lastError: errorMsg,
-          claimToken: null,
-          nextRetryAt:
-            newCount < MAX_RETRIES
-              ? new Date(Date.now() + Math.pow(2, newCount) * 60_000)
-              : null,
-          senderMailboxId: chosenMailbox.id,
-        },
-      });
-      failed++;
-
-      await prisma.senderMailbox.update({
-        where: { id: chosenMailbox.id },
-        data: { currentSent: { decrement: 1 } },
-      });
-
-      const cachedState = mailboxStateCache.get(chosenMailbox.id);
-      if (cachedState) cachedState.limits.remainingToday++;
-
-      if (mailboxDomain) {
-        await prisma.senderDomain.update({
-          where: { id: mailboxDomain.id },
-          data: { currentSent: { decrement: 1 } },
-        }).catch(() => null);
-      }
-
-      await redis.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-        1,
-        dedupLockKey,
-        dedupLockToken,
-      );
-    }
-
-    if (i < messages.length - 1) {
-      await sleep(jitterMs());
+    if (!authorizedThisMessage && activePool.every((item) => item.remainingToday <= 0)) {
+      summary.deferred += scoredMessages.length - i;
+      break;
     }
   }
 
-  const [remainingQueued, remainingSending] = await Promise.all([
-    prisma.outreachMessage.count({ where: approvedMessageWhere }),
-    prisma.outreachMessage.count({
-      where: {
-        lead: { campaignId },
-        deliveryState: DeliveryState.SENDING,
-      },
-    }),
-  ]);
+  if (summary.authorized > 0) {
+    if (campaignStatus === "QUEUED") {
+      await transitionState(prisma, {
+        model: "Campaign",
+        entityId: campaignId,
+        expectedState: "QUEUED",
+        expectedVersion: campaignVersion,
+        nextState: "SENDING",
+        authority: SYSTEM_SEND_AUTHORITY,
+      }).catch((err) => {
+        logger.warn({ campaignId, err }, "[send.agent] Campaign QUEUED -> SENDING transition skipped");
+      });
+    }
 
-  if (remainingQueued === 0 && remainingSending === 0) {
-    await prisma.$executeRaw(
-      Prisma.sql`
-        UPDATE "Campaign"
-        SET status = 'COMPLETED'
-        WHERE id = ${campaignId}
-          AND NOT EXISTS (
-            SELECT 1 FROM "OutreachMessage" om
-            JOIN "Lead" l ON l.id = om."leadId"
-            WHERE l."campaignId" = ${campaignId}
-              AND om."deliveryState" IN ('QUEUED', 'SENDING')
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM "LeadStepStatus" lss
-            JOIN "Lead" l ON l.id = lss."leadId"
-            WHERE l."campaignId" = ${campaignId}
-              AND lss.status IN ('PENDING', 'SCHEDULED', 'EXECUTING')
-          )
-      `
-    );
-  } else {
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: { status: "QUEUED" },
+    await sweepOutboxFn().catch((err) => {
+      logger.warn({ campaignId, err }, "[send.agent] Outbox relay sweep deferred to background poller");
     });
   }
 
   logger.info(
     {
       campaignId,
-      sent,
-      failed,
+      authorized: summary.authorized,
+      deferred: summary.deferred,
+      suppressed: summary.suppressed,
+      skipped: summary.skipped,
+      failed: summary.failed,
       totalCampaignCapacityToday,
       rawBatchSize,
     },
-    "[send.agent] batch complete"
+    "[send.agent] Scheduling batch complete",
   );
+
   emitCampaignEvent({
     campaignId,
     type: "completed",
     jobName: "send-batch",
-    label: "Sending Emails",
-    detail: `${sent} sent, ${failed} failed`,
+    label: "Scheduling Emails",
+    detail: `${summary.authorized} scheduled, ${summary.deferred} deferred, ${summary.failed} failed`,
   });
+
+  return summary;
 }

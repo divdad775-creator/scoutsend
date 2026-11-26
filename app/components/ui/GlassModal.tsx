@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 type GlassModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -37,28 +37,24 @@ export function GlassModal({
 }: GlassModalProps) {
     const dialogRef = useRef<HTMLDialogElement>(null);
     const [visible, setVisible] = useState(false);
+    const generatedId = useId();
+    const resolvedLabelId = labelId || (title ? generatedId : undefined);
 
     useEffect(() => {
         const dialog = dialogRef.current;
         if (!dialog) return;
         if (isOpen) {
-            dialog.showModal();
+            if (!dialog.open) dialog.showModal();
             // Tiny RAF so the `visible` flip always fires after mount
             requestAnimationFrame(() => setVisible(true));
         } else {
             setVisible(false);
-            const timer = setTimeout(() => dialog.close(), 150);
+            const timer = setTimeout(() => {
+                if (dialog.open) dialog.close();
+            }, 150);
             return () => clearTimeout(timer);
         }
     }, [isOpen]);
-
-    useEffect(() => {
-        function handleKeyDown(e: KeyboardEvent) {
-            if (e.key === "Escape") onClose();
-        }
-        if (isOpen) window.addEventListener("keydown", handleKeyDown);
-        return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [isOpen, onClose]);
 
     function handleCancel(e: React.SyntheticEvent) {
         e.preventDefault();
@@ -69,7 +65,7 @@ export function GlassModal({
         <dialog
             ref={dialogRef}
             onCancel={handleCancel}
-            aria-labelledby={labelId}
+            aria-labelledby={resolvedLabelId}
             aria-modal="true"
             className="modal-panel"
             style={{ zIndex: 9999 }}
@@ -93,7 +89,6 @@ export function GlassModal({
                 className={[
                     "fixed inset-0 flex items-center justify-center p-4 pointer-events-none",
                 ].join(" ")}
-                aria-hidden="true"
             >
                 <div
                     className={[
@@ -108,16 +103,13 @@ export function GlassModal({
                         transitionDuration: visible ? "300ms" : "150ms",
                         transitionTimingFunction: visible ? "var(--ease-expo)" : "var(--ease-smooth)",
                     }}
-                    role="dialog"
-                    aria-modal="true"
-                    aria-labelledby={labelId}
                     onClick={(e) => e.stopPropagation()}
                 >
                     {title && (
                         <div
                             className={[
                                 "flex items-center justify-between px-6 py-4 border-b border-[var(--glass-border)]",
-                                danger ? "border-b-[var(--border-red)]" : "",
+                                danger ? "border-b-[var(--danger-border)]" : "",
                             ].join(" ")}
                         >
                             {/* Header accent gradient line */}
@@ -133,7 +125,7 @@ export function GlassModal({
                             />
 
                             <h2
-                                id={labelId}
+                                id={resolvedLabelId}
                                 className="text-base font-bold font-display text-[var(--text-primary)] tracking-tight"
                             >
                                 {title}

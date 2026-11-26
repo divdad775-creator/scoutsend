@@ -38,6 +38,7 @@ async function processJob(job: import("bullmq").Job) {
       const { leadId, userId } = parseJobData(enrichWaterfallSchema, job);
       log.info({ leadId, userId }, "[emailEnrichment.worker] enrich-waterfall start");
       await runEnrichmentWaterfall(leadId, userId);
+      await runEmailEnrichmentAgent(leadId);
       return { leadId };
     }
 

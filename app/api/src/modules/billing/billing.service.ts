@@ -1,4 +1,5 @@
 import { PlanTier, SubscriptionStatus } from "@prisma/client";
+import Stripe from "stripe";
 import { prisma } from "../../lib/prisma";
 import { logger } from "../../lib/logger";
 
@@ -88,4 +89,106 @@ export async function upsertSubscriptionFromStripe(event: StripeSubscriptionEven
     });
 
     logger.info({ orgId, planTier, status }, "[billing] Subscription synced from Stripe");
+}
+
+function getStripeClient(): Stripe | null {
+    const key = process.env.STRIPE_SECRET_KEY;
+    if (!key) return null;
+    return new Stripe(key, { apiVersion: "2024-12-18.acacia" as any });
+}
+
+export async function createCheckoutSession(
+    orgId: string,
+    userId: string,
+    tier: "STARTER" | "GROWTH",
+    successUrl: string,
+    cancelUrl: string
+): Promise<{ url: string | null }> {
+    const stripe = getStripeClient();
+    if (!stripe) {
+        throw new Error("Stripe secret key is not configured on the server.");
+    }
+
+    const [org, user] = await Promise.all([
+        prisma.organization.findUnique({
+            where: { id: orgId },
+            include: { subscription: true },
+        }),
+        prisma.user.findUnique({
+            where: { id: userId },
+            select: { email: true, firstName: true },
+        }),
+    ]);
+
+    if (!org) throw new Error("Organization not found.");
+
+    let customerId = org.subscription?.stripeCustomerId;
+    if (!customerId) {
+        const customer = await stripe.customers.create({
+            email: user?.email,
+            name: org.name,
+            metadata: { orgId },
+        });
+        customerId = customer.id;
+    }
+
+    const priceAmount = tier === "GROWTH" ? 14900 : 4900;
+    const seatLimit = tier === "GROWTH" ? "30" : "10";
+    const campaignLimit = tier === "GROWTH" ? "100" : "20";
+
+    const session = await stripe.checkout.sessions.create({
+        customer: customerId,
+        mode: "subscription",
+        line_items: [
+            {
+                price_data: {
+                    currency: "usd",
+                    product_data: {
+                        name: `ScoutSend ${tier} Plan`,
+                        description: `ScoutSend ${tier} outbound sales intelligence subscription`,
+                    },
+                    unit_amount: priceAmount,
+                    recurring: { interval: "month" },
+                },
+                quantity: 1,
+            },
+        ],
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+        metadata: {
+            org_id: orgId,
+            user_id: userId,
+            plan_tier: tier,
+            seat_limit: seatLimit,
+            campaign_limit: campaignLimit,
+        },
+        subscription_data: {
+            metadata: {
+                org_id: orgId,
+                user_id: userId,
+                plan_tier: tier,
+                seat_limit: seatLimit,
+                campaign_limit: campaignLimit,
+            },
+        },
+    });
+
+    return { url: session.url };
+}
+
+export async function createPortalSession(orgId: string, returnUrl: string): Promise<{ url: string }> {
+    const stripe = getStripeClient();
+    if (!stripe) throw new Error("Stripe secret key is not configured on the server.");
+
+    const sub = await prisma.subscription.findUnique({ where: { orgId } });
+    if (!sub?.stripeCustomerId) {
+        throw new Error("No active Stripe customer found for this organization.");
+    }
+
+    const portal = await stripe.billingPortal.sessions.create({
+        customer: sub.stripeCustomerId,
+        return_url: returnUrl,
+    });
+
+    return { url: portal.url };
 }

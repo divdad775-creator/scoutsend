@@ -1,9 +1,10 @@
+import { createHash } from "crypto";
 import { prisma } from "../../lib/prisma";
 import { createLinkedInProvider } from "../../lib/linkedIn";
 import { callGemini, extractJSON, MODELS } from "./gemini.client";
 import { logger } from "../../lib/logger";
 import { normaliseCompanyName } from "../../lib/company/company.upsert";
-import { campaignQueue } from "./campaign.queue";
+import { leadScoringQueue } from "./campaign.queue";
 import { emitCampaignEvent } from "../../lib/campaign-events";
 import { LINKEDIN_DISCOVERY_CONFIG } from "../../lib/linkedInAgent/linkedin-discovery.config";
 import { persistDiscoveredLeads } from "../../lib/linkedInAgent/linkedDiscovery.persistence";
@@ -123,7 +124,11 @@ function deduplicateDiscoveredLeads(leads: DiscoveredLinkedInLead[]): Discovered
 async function enqueueLeadScoring(leadIds: string[], campaignId: string, icpDescription: string): Promise<void> {
     for (let i = 0; i < leadIds.length; i += LINKEDIN_DISCOVERY_CONFIG.SCORE_BATCH_SIZE) {
         const chunk = leadIds.slice(i, i + LINKEDIN_DISCOVERY_CONFIG.SCORE_BATCH_SIZE);
-        await campaignQueue.add(
+        const chunkHash = createHash("sha256")
+            .update(chunk.slice().sort().join(","))
+            .digest("hex")
+            .slice(0, 16);
+        await leadScoringQueue.add(
             "score-lead-batch",
             {
                 leadIds: chunk,
@@ -131,7 +136,7 @@ async function enqueueLeadScoring(leadIds: string[], campaignId: string, icpDesc
                 icpDescription,
             },
             {
-                jobId: `linkedin-score-batch-${campaignId}-${i}`,
+                jobId: `linkedin-score-batch-${campaignId}-${chunkHash}`,
                 removeOnComplete: { age: 300 },
                 removeOnFail: { age: 3600 },
             },

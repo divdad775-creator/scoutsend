@@ -36,6 +36,7 @@ const STATE_TABLE_COLUMNS: Record<
   CampaignRun: { table: "CampaignRun", statusCol: "status", versionCol: "version" },
   Campaign: { table: "Campaign", statusCol: "status", versionCol: "version" },
   OutreachMessage: { table: "OutreachMessage", statusCol: "deliveryState", versionCol: "version" },
+  Reply: { table: "Reply", statusCol: "draftDeliveryState", versionCol: "version" },
   SendIntent: { table: "SendIntent", statusCol: "status", versionCol: "version" },
   QuotaReservation: { table: "QuotaReservation", statusCol: "status", versionCol: "version" },
   Operation: { table: "Operation", statusCol: "status", versionCol: "leaseVersion" },
@@ -240,12 +241,22 @@ export async function transitionState(
     } else if (model === "OutreachMessage") {
       const result = await (tx as any).$executeRaw`
         UPDATE "OutreachMessage"
-        SET    "deliveryState" = ${nextState},
+        SET    "deliveryState" = ${nextState}::"DeliveryState",
                "version"       = ${newVersion},
                "updatedAt"     = NOW()
         WHERE  "id"            = ${entityId}
-          AND  "deliveryState" = ${expectedState}
+          AND  "deliveryState" = ${expectedState}::"DeliveryState"
           AND  "version"       = ${expectedVersion}
+      `;
+      updatedCount = result;
+    } else if (model === "Reply") {
+      const result = await (tx as any).$executeRaw`
+        UPDATE "Reply"
+        SET    "draftDeliveryState" = ${nextState}::"DeliveryState",
+               "version"            = ${newVersion}
+        WHERE  "id"                 = ${entityId}
+          AND  "draftDeliveryState" = ${expectedState}::"DeliveryState"
+          AND  "version"            = ${expectedVersion}
       `;
       updatedCount = result;
     } else if (model === "SendIntent") {

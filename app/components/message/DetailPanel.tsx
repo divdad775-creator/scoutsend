@@ -79,13 +79,14 @@ export function DetailPanel({
                         : null;
 
                 const res = await fetch(
-                    `/ api / outreach - messages / ${message.id} `,
+                    `/api/outreach-messages/${message.id}`,
                     {
                         method: "PATCH",
+                        credentials: "include",
                         headers: {
-                            ...(token
+                            ...(token && token.trim()
                                 ? {
-                                    Authorization: `Bearer ${token} `,
+                                    Authorization: `Bearer ${token.trim()}`,
                                 }
                                 : {}),
                             "Content-Type": "application/json",

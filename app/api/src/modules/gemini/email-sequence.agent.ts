@@ -3,6 +3,9 @@ import { prisma } from "../../lib/prisma";
 import { logger } from "../../lib/logger";
 import { callGeminiWithTools, MODELS, SchemaType, ToolDefinition } from "./gemini.client";
 import { auditMessage } from "./compliance.agent";
+import { runReviewAgent } from "./review.agent";
+import { runSendAgent, type SendAgentDeps, type SendAgentResult } from "./send.agent";
+import { hasConfiguredEmailMailbox } from "../../lib/send/campaign-mailbox-pool";
 import { logAudit } from "../audit/audit.service";
 import { AUDIT_EVENTS, CROSS_SYSTEM_SEND_COORDINATION_GUARD_HOURS } from "../../lib/constants";
 import { logLeadJourneyEvent } from "../../lib/leads/lead-journey.service";
@@ -496,33 +499,88 @@ async function runWithConcurrency<T>(
     await Promise.all(workers);
 }
 
+const SEQUENCE_ELIGIBLE_CAMPAIGN_STATUSES = ["QUEUED", "SENDING", "COMPLETED"];
+
+export interface EmailSequenceAgentDeps {
+    now?: Date;
+    personalizeEmail?: typeof personalizeEmail;
+    runReview?: typeof runReviewAgent;
+    dispatchCampaign?: (campaignId: string, deps?: SendAgentDeps) => Promise<SendAgentResult>;
+    sendAgentDeps?: SendAgentDeps;
+}
+
 export async function runEmailSequenceAgent(
     campaignId: string,
+    deps?: EmailSequenceAgentDeps,
 ): Promise<{
     processed: number;
     skipped: number;
     failed: number;
     heldForReview: number;
 }> {
-    const now = new Date();
+    const now = deps?.now ?? new Date();
+    const personalizeEmailFn = deps?.personalizeEmail ?? personalizeEmail;
+    const runReviewFn = deps?.runReview ?? runReviewAgent;
+    const dispatchCampaignFn = deps?.dispatchCampaign ?? runSendAgent;
 
     const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
         select: {
+            id: true,
+            orgId: true,
             name: true,
             icpDescription: true,
             createdById: true,
+            status: true,
+            deletedAt: true,
+            catchAllPolicy: true,
+            senderMailboxId: true,
+            senderMailboxes: { select: { id: true }, take: 1 },
         },
     });
 
-    if (!campaign) {
+    if (!campaign || campaign.deletedAt) {
         throw new Error("Campaign not found");
     }
 
-    const brandSettings = await prisma.brandSettings.findUnique({
-        where: { userId: campaign.createdById },
-        select: { unsubscribeText: true },
-    });
+    if (!SEQUENCE_ELIGIBLE_CAMPAIGN_STATUSES.includes(campaign.status)) {
+        logger.info(
+            { campaignId, status: campaign.status },
+            "[email-sequence.agent] Skipping sequence batch — campaign status not eligible",
+        );
+        return { processed: 0, skipped: 0, failed: 0, heldForReview: 0 };
+    }
+
+    if (!hasConfiguredEmailMailbox(campaign)) {
+        logger.warn(
+            { campaignId },
+            "[email-sequence.agent] Skipping sequence batch — no sender mailbox configured",
+        );
+        return { processed: 0, skipped: 0, failed: 0, heldForReview: 0 };
+    }
+
+    const [brandSettings, suppressions] = await Promise.all([
+        prisma.brandSettings.findUnique({
+            where: { userId: campaign.createdById },
+            select: { unsubscribeText: true },
+        }),
+        prisma.suppression.findMany({
+            where: {
+                OR: [
+                    { userId: campaign.createdById },
+                    ...(campaign.orgId ? [{ orgId: campaign.orgId }] : []),
+                ],
+            },
+            select: { email: true, domain: true },
+        }),
+    ]);
+
+    const suppressedEmails = new Set(
+        suppressions.map((s) => s.email?.toLowerCase()).filter((e): e is string => Boolean(e)),
+    );
+    const suppressedDomains = new Set(
+        suppressions.map((s) => s.domain?.toLowerCase()).filter((d): d is string => Boolean(d)),
+    );
 
     const unsubscribeFooter =
         brandSettings?.unsubscribeText ??
@@ -542,10 +600,35 @@ export async function runEmailSequenceAgent(
                 channel: "EMAIL",
             },
             lead: {
+                deletedAt: null,
+                OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
+                emailStatus: "FOUND",
+                ...(campaign.catchAllPolicy === "SKIP" && { emailCatchAll: false }),
+                replies: {
+                    none: {
+                        intent: { not: "OUT_OF_OFFICE" },
+                    },
+                },
+                leadState: {
+                    notIn: [
+                        "DISQUALIFIED",
+                        "SUPPRESSED",
+                        "UNSUBSCRIBED",
+                        "BOUNCED",
+                        "COMPLAINT",
+                        "SEQUENCE_STOPPED",
+                        "MEETING_BOOKED",
+                        "CONVERTED",
+                        "FAILED_TERMINAL",
+                    ],
+                },
                 outreachMessages: {
                     none: {
                         isFollowUp: true,
-                        createdAt: { gte: guardCutoff },
+                        OR: [
+                            { createdAt: { gte: guardCutoff } },
+                            { deliveryState: { in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"] } },
+                        ],
                     },
                 },
             },
@@ -682,6 +765,15 @@ export async function runEmailSequenceAgent(
     let failed = 0;
     let heldForReview = 0;
 
+    interface CreatedDraftRecord {
+        messageId: string;
+        leadId: string;
+        stepIndex: number;
+        campaignId: string;
+        preScreenViolations: string[];
+    }
+    const createdDrafts: CreatedDraftRecord[] = [];
+
     await runWithConcurrency(
         pendingStatuses,
         PERSONALIZATION_CONCURRENCY,
@@ -721,6 +813,21 @@ export async function runEmailSequenceAgent(
                             status: "SKIPPED",
                             executedAt: now,
                             errorMsg: "Lead has no email address",
+                        },
+                    });
+                    skipped++;
+                    return;
+                }
+
+                const normalizedEmail = lead.email.toLowerCase();
+                const emailDomain = normalizedEmail.includes("@") ? normalizedEmail.split("@")[1] : "";
+                if (suppressedEmails.has(normalizedEmail) || (emailDomain && suppressedDomains.has(emailDomain))) {
+                    await prisma.leadStepStatus.update({
+                        where: { id: status.id },
+                        data: {
+                            status: "SKIPPED",
+                            executedAt: now,
+                            errorMsg: "Lead email or domain is suppressed",
                         },
                     });
                     skipped++;
@@ -772,8 +879,7 @@ export async function runEmailSequenceAgent(
                         ? await prisma.outreachMessage.findMany({
                             where: {
                                 leadId: lead.id,
-                                isFollowUp: true,
-                                deliveryState: { in: ["SENT", "QUEUED"] },
+                                deliveryState: { in: ["SENT", "DELIVERED", "OPENED", "REPLIED", "QUEUED", "AUTHORIZED", "DISPATCHING"] },
                             },
                             select: { subject: true, body: true },
                             orderBy: { createdAt: "asc" },
@@ -781,7 +887,7 @@ export async function runEmailSequenceAgent(
                         })
                         : undefined;
 
-                const personalized = await personalizeEmail({
+                const personalized = await personalizeEmailFn({
                     baseSubject: subjectResult.result,
                     baseBody: bodyResult.result,
                     lead,
@@ -815,110 +921,83 @@ export async function runEmailSequenceAgent(
                         ? leadEd.consentBasis
                         : null;
 
-                const compliance = runComplianceGate(
+                const preScreen = runComplianceGate(
                     personalized,
                     unsubscribeFooter,
                     leadCountry,
                     consentBasis,
                 );
 
-                const createData: Prisma.OutreachMessageUncheckedCreateInput =
-                {
+                // Always create as PENDING + DRAFT with null scores so runReviewAgent,
+                // runQualityAgent, and runComplianceAgent independently review & gate it.
+                const createData: Prisma.OutreachMessageUncheckedCreateInput = {
                     leadId: lead.id,
                     channel: "EMAIL",
+                    isFollowUp: step.stepIndex > 0,
+                    followUpStep: step.stepIndex,
                     subject: personalized.subject,
                     body: personalized.body,
-                    approvalStatus: compliance.passed
-                        ? "APPROVED"
-                        : "PENDING",
-                    deliveryState: compliance.passed ? "QUEUED" : "DRAFT",
-                    spamRiskScore: personalized.spamRiskScore,
-                    personalizationScore:
-                        personalized.personalizationScore,
-                    leadingSignal:
-                        lead.signals[0]?.signalType ?? null,
-                    generationConfidence:
-                        personalized.personalizationScore,
+                    approvalStatus: "PENDING",
+                    deliveryState: "DRAFT",
+                    spamRiskScore: null,
+                    personalizationScore: null,
+                    leadingSignal: lead.signals[0]?.signalType ?? null,
+                    generationConfidence: null,
+                    ...(!preScreen.passed
+                        ? {
+                            enrichmentData: {
+                                preScreenViolations: preScreen.violations,
+                            } as Prisma.InputJsonValue,
+                        }
+                        : {}),
                 };
 
-                if (!compliance.passed) {
-                    createData.enrichmentData = {
-                        complianceViolations: compliance.violations,
-                    } as Prisma.InputJsonValue;
-                }
+                let createdMessage: { id: string } | null = null;
+                try {
+                    createdMessage = await prisma.$transaction(
+                        async (tx) => {
+                            const created = await tx.outreachMessage.create({
+                                data: createData,
+                                select: { id: true },
+                            });
 
-                const createdMessage = await prisma.$transaction(
-                    async (tx) => {
-                        const created = await tx.outreachMessage.create({
-                            data: createData,
-                        });
+                            await tx.leadStepStatus.update({
+                                where: { id: status.id },
+                                data: {
+                                    status: "DONE",
+                                    executedAt: now,
+                                },
+                            });
 
-                        await tx.leadStepStatus.update({
+                            return created;
+                        },
+                    );
+                } catch (createErr) {
+                    if (
+                        createErr instanceof Prisma.PrismaClientKnownRequestError &&
+                        createErr.code === "P2002"
+                    ) {
+                        await prisma.leadStepStatus.update({
                             where: { id: status.id },
                             data: {
-                                status: "DONE",
+                                status: "SKIPPED",
                                 executedAt: now,
+                                errorMsg: "Duplicate sequence outreach message skipped",
                             },
-                        });
-
-                        return created;
-                    },
-                );
-
-                if (compliance.passed) {
-                    await logLeadJourneyEvent({
-                        leadId: lead.id,
-                        eventType: "SEQUENCE_STEP_EXECUTED",
-                        channel: "EMAIL",
-                        outreachMessageId: createdMessage.id,
-                        metadata: {
-                            stepIndex: step.stepIndex,
-                            campaignId: step.campaignId,
-                        },
-                    });
-
-                    await scheduleNextEmailStep(
-                        lead.id,
-                        nextStepByIndex.get(step.stepIndex + 1),
-                    );
-
-                    processed++;
-                } else {
-                    heldForReview++;
-
-                    logger.warn(
-                        {
-                            leadId: lead.id,
-                            stepIndex: step.stepIndex,
-                            violations: compliance.violations,
-                        },
-                        "[email-sequence.agent] Email held for review — compliance gate failed",
-                    );
-
-                    logAudit({
-                        userId: campaign.createdById,
-                        action: AUDIT_EVENTS.COMPLIANCE_BLOCKED,
-                        entityType: "OutreachMessage",
-                        entityId: lead.id,
-                        metadata: {
-                            violations: compliance.violations,
-                            stepIndex: step.stepIndex,
-                            campaignId: step.campaignId,
-                        },
-                    }).catch(() => { });
+                        }).catch(() => null);
+                        skipped++;
+                        return;
+                    }
+                    throw createErr;
                 }
 
-                logger.info(
-                    {
-                        leadId: lead.id,
-                        stepIndex: step.stepIndex,
-                        spamRiskScore: personalized.spamRiskScore,
-                        personalizationScore:
-                            personalized.personalizationScore,
-                        compliancePassed: compliance.passed,
-                    },
-                    "[email-sequence.agent] Email step done",
-                );
+                createdDrafts.push({
+                    messageId: createdMessage.id,
+                    leadId: lead.id,
+                    stepIndex: step.stepIndex,
+                    campaignId: step.campaignId,
+                    preScreenViolations: preScreen.violations,
+                });
             } catch (error) {
                 const msg =
                     error instanceof Error ? error.message : String(error);
@@ -946,6 +1025,99 @@ export async function runEmailSequenceAgent(
             }
         },
     );
+
+    if (createdDrafts.length > 0) {
+        const scopeToLeadIds = Array.from(new Set(createdDrafts.map((d) => d.leadId)));
+
+        await runReviewFn(campaignId, {
+            followUpPass: true,
+            scopeToLeadIds,
+        });
+
+        const evaluatedMessages = await prisma.outreachMessage.findMany({
+            where: { id: { in: createdDrafts.map((d) => d.messageId) } },
+            select: {
+                id: true,
+                approvalStatus: true,
+                deliveryState: true,
+                complianceStatus: true,
+                spamRiskScore: true,
+                personalizationScore: true,
+                enrichmentData: true,
+            },
+        });
+        const messageById = new Map(evaluatedMessages.map((m) => [m.id, m]));
+
+        for (const draft of createdDrafts) {
+            const msgState = messageById.get(draft.messageId);
+            const isApprovedAndClean =
+                msgState?.approvalStatus === "APPROVED" &&
+                msgState?.deliveryState === "QUEUED" &&
+                msgState?.complianceStatus !== "BLOCKED";
+
+            if (isApprovedAndClean) {
+                await logLeadJourneyEvent({
+                    leadId: draft.leadId,
+                    eventType: "SEQUENCE_STEP_EXECUTED",
+                    channel: "EMAIL",
+                    outreachMessageId: draft.messageId,
+                    metadata: {
+                        stepIndex: draft.stepIndex,
+                        campaignId: draft.campaignId,
+                    },
+                });
+
+                await scheduleNextEmailStep(
+                    draft.leadId,
+                    nextStepByIndex.get(draft.stepIndex + 1),
+                );
+
+                processed++;
+            } else {
+                heldForReview++;
+                const ed =
+                    msgState?.enrichmentData &&
+                    typeof msgState.enrichmentData === "object" &&
+                    !Array.isArray(msgState.enrichmentData)
+                        ? (msgState.enrichmentData as Record<string, unknown>)
+                        : null;
+                const violations = Array.isArray(ed?.complianceViolations)
+                    ? ed.complianceViolations
+                    : draft.preScreenViolations;
+
+                logger.warn(
+                    {
+                        leadId: draft.leadId,
+                        messageId: draft.messageId,
+                        stepIndex: draft.stepIndex,
+                        complianceStatus: msgState?.complianceStatus ?? null,
+                        violations,
+                    },
+                    "[email-sequence.agent] Email held for review — did not pass review/quality/compliance gate",
+                );
+
+                logAudit({
+                    userId: campaign.createdById,
+                    action: AUDIT_EVENTS.COMPLIANCE_BLOCKED,
+                    entityType: "OutreachMessage",
+                    entityId: draft.messageId,
+                    metadata: {
+                        leadId: draft.leadId,
+                        violations,
+                        stepIndex: draft.stepIndex,
+                        campaignId: draft.campaignId,
+                    },
+                }).catch(() => { });
+            }
+        }
+
+        if (processed > 0) {
+            await dispatchCampaignFn(campaignId, {
+                ...(deps?.sendAgentDeps ?? {}),
+                allowCompletedSequence: true,
+            });
+        }
+    }
 
     logger.info(
         {

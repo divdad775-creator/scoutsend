@@ -52,6 +52,22 @@ export async function insertLead(
                             sourceWeight: lead.sourceWeight,
                             weightedScore: lead.weightedScore,
                         } as unknown as Prisma.InputJsonValue,
+                        emailStatus: "NOT_ATTEMPTED",
+                        ...(lead.signalValue
+                            ? {
+                                  signals: {
+                                      create: [
+                                          {
+                                              signalType: lead.signalType,
+                                              value: lead.signalValue.slice(0, 500),
+                                              confidence: lead.rawConfidence,
+                                              source: lead.source,
+                                              explanation: lead.explanation ?? null,
+                                          },
+                                      ],
+                                  },
+                              }
+                            : {}),
                     },
                     select: { id: true },
                 })

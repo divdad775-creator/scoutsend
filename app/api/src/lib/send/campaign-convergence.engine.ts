@@ -100,8 +100,10 @@ async function runSingleConvergenceEvaluation(
 
   return await prisma.$transaction(async (tx) => {
     // 1. Acquire Campaign-Row Lock for serialization
-    const campaignRows = await tx.$queryRaw<Array<{ id: string; status: string; version: number; orgId: string }>>`
-      SELECT id, status, version, "orgId"
+    const campaignRows = await tx.$queryRaw<
+      Array<{ id: string; status: string; version: number; orgId: string; catchAllPolicy: string }>
+    >`
+      SELECT id, status, version, "orgId", "catchAllPolicy"
       FROM "Campaign"
       WHERE id = ${campaignId}
       FOR UPDATE
@@ -118,18 +120,10 @@ async function runSingleConvergenceEvaluation(
       throw new Error(`Forbidden: Tenant mismatch for campaign ${campaignId}`);
     }
 
-    // 2. Load authoritative non-deleted scheduled leads
-    const scheduledLeads = await tx.lead.findMany({
-      where: { campaignId, deletedAt: null },
-      select: { id: true },
-    });
-
-    const scheduledLeadIds = new Set(scheduledLeads.map((l) => l.id));
-    const scheduledLeadCount = scheduledLeadIds.size;
-
-    // 3. Load all SendIntents linked to this campaign, ordered by createdAt desc, id desc to resolve authoritative intent per lead deterministically
+    // 2. Load outreach SendIntents ONLY (replies must never skew outreach campaign convergence),
+    // ordered by createdAt desc, id desc to resolve authoritative intent per lead deterministically.
     const rawIntents = await tx.sendIntent.findMany({
-      where: { campaignId },
+      where: { campaignId, targetType: "OUTREACH_MESSAGE" },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: {
         id: true,
@@ -138,6 +132,100 @@ async function runSingleConvergenceEvaluation(
         createdAt: true,
       },
     });
+    const intentLeadIds = new Set(rawIntents.map((intent) => intent.leadId));
+
+    // 3. Load authoritative non-deleted scheduled leads, excluding permanently non-sendable
+    // leads that have no outreach SendIntent so disqualified/suppressed leads never block convergence.
+    const terminalNonSendableLeadStates = new Set([
+      "DISQUALIFIED",
+      "SUPPRESSED",
+      "UNSUBSCRIBED",
+      "BOUNCED",
+      "COMPLAINT",
+      "FAILED_TERMINAL",
+    ]);
+    const nonSendableEmailStatuses = new Set([
+      "INVALID",
+      "BOUNCED",
+      "SUPPRESSED",
+      "NOT_FOUND",
+    ]);
+
+    const [nonDeletedLeads, leadMessages] = await Promise.all([
+      tx.lead.findMany({
+        where: { campaignId, deletedAt: null },
+        select: {
+          id: true,
+          email: true,
+          emailStatus: true,
+          emailCatchAll: true,
+          leadState: true,
+          recommendedAction: true,
+        },
+      }),
+      tx.outreachMessage.findMany({
+        where: { lead: { campaignId, deletedAt: null } },
+        select: {
+          leadId: true,
+          approvalStatus: true,
+          deliveryState: true,
+          complianceStatus: true,
+        },
+      }),
+    ]);
+
+    const approvedUnsentStates = new Set(["QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"]);
+    const excludedTerminalStates = new Set(["SUPPRESSED", "CANCELLED"]);
+    let approvedUnsentCount = 0;
+    let pendingReviewDraftCount = 0;
+    const messagesByLead = new Map<
+      string,
+      Array<{ approvalStatus: string; deliveryState: string; complianceStatus: string | null }>
+    >();
+
+    for (const msg of leadMessages) {
+      if (msg.approvalStatus === "APPROVED" && approvedUnsentStates.has(msg.deliveryState)) {
+        if (msg.deliveryState === "QUEUED" && msg.complianceStatus === "BLOCKED") {
+          pendingReviewDraftCount++;
+        } else {
+          approvedUnsentCount++;
+        }
+      } else if (msg.approvalStatus === "PENDING" && msg.deliveryState === "DRAFT") {
+        pendingReviewDraftCount++;
+      }
+      const list = messagesByLead.get(msg.leadId);
+      if (list) {
+        list.push(msg);
+      } else {
+        messagesByLead.set(msg.leadId, [msg]);
+      }
+    }
+
+    const scheduledLeadIds = new Set<string>();
+    for (const lead of nonDeletedLeads) {
+      if (intentLeadIds.has(lead.id)) {
+        scheduledLeadIds.add(lead.id);
+        continue;
+      }
+      const leadMsgs = messagesByLead.get(lead.id);
+      const onlySuppressedOrRejectedMessages =
+        Boolean(leadMsgs && leadMsgs.length > 0) &&
+        leadMsgs!.every(
+          (m) => excludedTerminalStates.has(m.deliveryState) || m.approvalStatus === "REJECTED",
+        );
+
+      const hasValidEmail = Boolean(lead.email && lead.email.includes("@"));
+      const isNonSendable =
+        onlySuppressedOrRejectedMessages ||
+        lead.recommendedAction === "DISQUALIFY" ||
+        (lead.leadState ? terminalNonSendableLeadStates.has(lead.leadState) : false) ||
+        (lead.emailStatus ? nonSendableEmailStatuses.has(lead.emailStatus) : false) ||
+        (campaign.catchAllPolicy === "SKIP" && lead.emailCatchAll);
+      if (hasValidEmail && !isNonSendable) {
+        scheduledLeadIds.add(lead.id);
+      }
+    }
+    const scheduledLeadCount = scheduledLeadIds.size;
 
 
     // 4. Resolve Authoritative SendIntent per lead (latest createdAt per leadId)
@@ -177,6 +265,7 @@ async function runSingleConvergenceEvaluation(
 
       switch (intent.status) {
         case "ACCEPTED":
+        case "SENT":
           counts.accepted++;
           break;
         case "FAILED":
@@ -190,6 +279,13 @@ async function runSingleConvergenceEvaluation(
           break;
         case "UNKNOWN":
           counts.unknown++;
+          break;
+        case "RECONCILING":
+          counts.reconciling++;
+          break;
+        case "HUMAN_REVIEW":
+        case "UNRESOLVED":
+          counts.manualReview++;
           break;
         default:
           counts.unexpected++;
@@ -228,18 +324,41 @@ async function runSingleConvergenceEvaluation(
       retryAttempts,
     };
 
+    const hasUnresolvedIntentBarrier = rawIntents.some(
+      (i) =>
+        i.status === "UNKNOWN" ||
+        i.status === "RECONCILING" ||
+        i.status === "HUMAN_REVIEW" ||
+        i.status === "UNRESOLVED",
+    );
+    const hasInFlightIntentBarrier = rawIntents.some(
+      (i) => i.status === "PENDING" || i.status === "DISPATCHING",
+    );
+
     // 6. Fail-Closed Decision Engine
     let outcomeStatus: CampaignDerivedOutcome = "SENDING";
 
     if (counts.unexpected > 0) {
       outcomeStatus = "NEEDS_REVIEW";
+    } else if (
+      hasUnresolvedIntentBarrier ||
+      counts.unknown > 0 ||
+      counts.reconciling > 0 ||
+      counts.manualReview > 0
+    ) {
+      outcomeStatus = "NEEDS_REVIEW";
+    } else if (
+      hasInFlightIntentBarrier ||
+      counts.queued > 0 ||
+      counts.dispatching > 0 ||
+      approvedUnsentCount > 0
+    ) {
+      outcomeStatus = "SENDING";
+    } else if (pendingReviewDraftCount > 0) {
+      outcomeStatus = "NEEDS_REVIEW";
     } else if (scheduledLeadCount === 0) {
       outcomeStatus = "COMPLETED";
     } else if (!completenessSatisfied) {
-      outcomeStatus = "SENDING";
-    } else if (counts.unknown > 0 || counts.reconciling > 0 || counts.manualReview > 0) {
-      outcomeStatus = "NEEDS_REVIEW";
-    } else if (counts.queued > 0 || counts.dispatching > 0) {
       outcomeStatus = "SENDING";
     } else if (counts.accepted === scheduledLeadCount) {
       outcomeStatus = "COMPLETED";
@@ -251,7 +370,11 @@ async function runSingleConvergenceEvaluation(
 
     // 7. Map Derived Outcome to Prisma CampaignStatus
     let prismaNextStatus: string = campaign.status;
-    if (outcomeStatus === "COMPLETED") {
+    if (campaign.status === "CANCELED") {
+      prismaNextStatus = "CANCELED";
+    } else if (campaign.status === "PAUSED" && outcomeStatus === "SENDING") {
+      prismaNextStatus = "PAUSED";
+    } else if (outcomeStatus === "COMPLETED") {
       prismaNextStatus = "COMPLETED";
     } else if (outcomeStatus === "PARTIALLY_COMPLETED") {
       prismaNextStatus = "COMPLETED";
@@ -272,7 +395,7 @@ async function runSingleConvergenceEvaluation(
             "previousStatus" = ${campaign.status}::"CampaignStatus",
             "version" = "version" + 1,
             "updatedAt" = NOW(),
-            "completedAt" = CASE WHEN ${prismaNextStatus} = 'COMPLETED' THEN NOW() ELSE "completedAt" END
+            "completedAt" = CASE WHEN ${prismaNextStatus} = 'COMPLETED' THEN COALESCE("completedAt", NOW()) ELSE "completedAt" END
         WHERE id = ${campaignId}
           AND version = ${campaign.version}
       `;

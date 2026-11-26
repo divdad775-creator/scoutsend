@@ -21,9 +21,9 @@ const TABS: { value: FilterTab; label: string }[] = [
 ];
 
 function authHeaders(): Record<string, string> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("ss_token") : "";
+    const token = typeof window !== "undefined" ? localStorage.getItem("ss_token") : null;
     return {
-        Authorization: `Bearer ${token ?? ""}`,
+        ...(token && token.trim() ? { Authorization: `Bearer ${token.trim()}` } : {}),
         "Content-Type": "application/json",
     };
 }
@@ -33,6 +33,7 @@ export default function MessagesPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [selectedId, setSelectedId] = useState<string | null>(null);
+    const [mobileShowDetail, setMobileShowDetail] = useState(false);
     const [filter, setFilter] = useState<FilterTab>("PENDING");
     const [search, setSearch] = useState("");
     const { toasts, addToast, dismiss } = useToast();
@@ -42,6 +43,7 @@ export default function MessagesPage() {
             setError(null);
             const res = await fetch("/api/outreach-messages", {
                 headers: authHeaders(),
+                credentials: "include",
             });
             if (!res.ok) throw new Error(`Server error ${res.status}`);
             const data = await res.json();
@@ -144,15 +146,15 @@ export default function MessagesPage() {
     }, [filtered, addToast]);
 
     return (
-        <div className="flex flex-col h-screen overflow-hidden bg-white dark:bg-slate-950">
+        <div className="flex flex-col h-screen overflow-hidden bg-[var(--background)]">
             <ToastRegion toasts={toasts} onDismiss={dismiss} />
-            <div className="flex-shrink-0 h-14 border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-4 bg-white dark:bg-slate-900">
+            <div className="flex-shrink-0 h-14 border-b border-[var(--border)] pl-14 pr-4 lg:px-6 flex items-center justify-between gap-4 bg-[var(--surface)]">
                 <div className="flex items-center gap-3">
-                    <h1 className="font-bold text-base text-slate-900 dark:text-slate-100 tracking-tight">
+                    <h1 className="font-bold text-base text-[var(--text-primary)] tracking-tight">
                         Messages
                     </h1>
                     {counts.PENDING > 0 && (
-                        <span className="text-xs font-bold bg-red-500 text-white rounded-full min-w-[18px] h-[18px] flex items-center justify-center px-1 tabular-nums">
+                        <span className="text-xs font-bold bg-[var(--red)] text-white rounded-full min-w-[18px] h-[18px] flex items-center justify-center px-1 tabular-nums">
                             {counts.PENDING}
                         </span>
                     )}
@@ -160,7 +162,7 @@ export default function MessagesPage() {
 
                 <div className="relative flex-1 max-w-[280px]">
                     <svg
-                        className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)] pointer-events-none"
                         width="13"
                         height="13"
                         viewBox="0 0 24 24"
@@ -179,14 +181,19 @@ export default function MessagesPage() {
                         onChange={(e) => setSearch(e.target.value)}
                         placeholder="Search messages…"
                         aria-label="Search messages"
-                        className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/40 transition-colors"
+                        className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--red)]/40 focus:border-[var(--border-red)] transition-colors"
                     />
                 </div>
             </div>
 
             <div className="flex-1 flex overflow-hidden min-h-0">
-                <div className="w-[320px] flex-shrink-0 flex flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-                    <div className="flex-shrink-0 border-b border-slate-100 dark:border-slate-800 px-4 pt-3">
+                <div
+                    className={[
+                        "w-full md:w-[320px] flex-shrink-0 flex flex-col border-r border-[var(--border)] bg-[var(--surface)]",
+                        mobileShowDetail && selected ? "hidden md:flex" : "flex",
+                    ].join(" ")}
+                >
+                    <div className="flex-shrink-0 border-b border-[var(--border)] px-4 pt-3">
                         <div className="flex gap-1" role="tablist" aria-label="Filter messages">
                             {TABS.map((tab) => (
                                 <button
@@ -196,18 +203,18 @@ export default function MessagesPage() {
                                     onClick={() => setFilter(tab.value)}
                                     className={[
                                         "flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all duration-150 mb-3",
-                                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500",
+                                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]",
                                         filter === tab.value
-                                            ? "bg-violet-100 dark:bg-violet-900/30 text-violet-700 dark:text-violet-400"
-                                            : "text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800",
+                                            ? "bg-[var(--red-glow)] text-[var(--red-text)]"
+                                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]",
                                     ].join(" ")}
                                 >
                                     {tab.label}
                                     {counts[tab.value] > 0 && (
                                         <span
                                             className={`text-[10px] font-bold rounded-full w-4 h-4 flex items-center justify-center ${filter === tab.value
-                                                ? "bg-violet-600 dark:bg-violet-500 text-white"
-                                                : "bg-slate-200 dark:bg-slate-700 text-slate-500 dark:text-slate-400"
+                                                ? "bg-[var(--red)] text-white"
+                                                : "bg-[var(--surface-2)] text-[var(--text-muted)]"
                                                 }`}
                                         >
                                             {counts[tab.value]}
@@ -220,15 +227,15 @@ export default function MessagesPage() {
 
                     <div className="flex-1 overflow-y-auto">
                         {loading ? (
-                            <div className="flex items-center justify-center h-32 text-sm text-slate-400">
+                            <div className="flex items-center justify-center h-32 text-sm text-[var(--text-muted)]">
                                 Loading…
                             </div>
                         ) : error ? (
                             <div className="flex flex-col items-center justify-center h-32 gap-2 px-4">
-                                <p className="text-sm text-red-500 text-center">{error}</p>
+                                <p className="text-sm text-[var(--danger-text)] text-center">{error}</p>
                                 <button
                                     onClick={fetchMessages}
-                                    className="text-xs text-violet-600 hover:underline"
+                                    className="text-xs text-[var(--red-text)] hover:underline"
                                 >
                                     Retry
                                 </button>
@@ -241,21 +248,45 @@ export default function MessagesPage() {
                                     key={msg.id}
                                     message={msg}
                                     selected={selectedId === msg.id}
-                                    onClick={() => setSelectedId(msg.id)}
+                                    onClick={() => {
+                                        setSelectedId(msg.id);
+                                        setMobileShowDetail(true);
+                                    }}
                                 />
                             ))
                         )}
                     </div>
                 </div>
 
-                <div className="flex-1 overflow-hidden min-w-0 bg-slate-50 dark:bg-slate-950">
+                <div
+                    className={[
+                        "flex-1 flex flex-col overflow-hidden min-w-0 bg-[var(--background)]",
+                        mobileShowDetail && selected ? "flex" : "hidden md:flex",
+                    ].join(" ")}
+                >
                     {selected ? (
-                        <DetailPanel
-                            key={selected.id}
-                            message={selected}
-                            onApprove={handleApprove}
-                            onReject={handleReject}
-                        />
+                        <>
+                            <div className="md:hidden flex-shrink-0 px-4 py-2.5 border-b border-[var(--border)] bg-[var(--surface)]">
+                                <button
+                                    type="button"
+                                    onClick={() => setMobileShowDetail(false)}
+                                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <polyline points="15 18 9 12 15 6" />
+                                    </svg>
+                                    Back to messages
+                                </button>
+                            </div>
+                            <div className="flex-1 overflow-hidden min-h-0">
+                                <DetailPanel
+                                    key={selected.id}
+                                    message={selected}
+                                    onApprove={handleApprove}
+                                    onReject={handleReject}
+                                />
+                            </div>
+                        </>
                     ) : (
                         <NoSelection />
                     )}

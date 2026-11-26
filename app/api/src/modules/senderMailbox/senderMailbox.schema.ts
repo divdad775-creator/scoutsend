@@ -45,6 +45,14 @@ export const createSenderMailboxSchema = z.object({
     credentials: credentialsSchema,
     dailyLimit: z.number().int().positive().max(10_000).default(50),
     warmupEnabled: z.boolean().default(true),
+    dkimSelector: z
+        .string()
+        .trim()
+        .min(1, "DKIM selector cannot be empty")
+        .max(63, "DKIM selector too long")
+        .regex(/^[a-z0-9._-]+$/i, "Invalid DKIM selector format")
+        .nullable()
+        .optional(),
 });
 
 export const updateSenderMailboxSchema = z
@@ -53,6 +61,13 @@ export const updateSenderMailboxSchema = z
         dailyLimit: z.number().int().positive().max(10_000),
         warmupEnabled: z.boolean(),
         credentials: credentialsSchema,
+        dkimSelector: z
+            .string()
+            .trim()
+            .min(1, "DKIM selector cannot be empty")
+            .max(63, "DKIM selector too long")
+            .regex(/^[a-z0-9._-]+$/i, "Invalid DKIM selector format")
+            .nullable(),
     })
     .partial()
     .refine((d) => Object.keys(d).length > 0, {

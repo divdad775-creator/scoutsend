@@ -8,7 +8,8 @@ interface AuthToggleProps {
 
 export function AuthToggle({ current }: AuthToggleProps) {
     return (
-        <div
+        <nav
+            aria-label="Authentication mode"
             className="auth-toggle-track"
             style={{
                 display: "flex",
@@ -26,6 +27,7 @@ export function AuthToggle({ current }: AuthToggleProps) {
                     <Link
                         key={tab}
                         href={`/auth/${tab}`}
+                        aria-current={active ? "page" : undefined}
                         className={active ? "auth-toggle-tab auth-toggle-tab--active" : "auth-toggle-tab"}
                         style={{
                             flex: 1,
@@ -45,6 +47,6 @@ export function AuthToggle({ current }: AuthToggleProps) {
                     </Link>
                 );
             })}
-        </div>
+        </nav>
     );
 }

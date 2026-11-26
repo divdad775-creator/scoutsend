@@ -26,12 +26,17 @@ function buildConnectionOptions(url: string): Record<string, unknown> {
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
 const parsedOpts = buildConnectionOptions(REDIS_URL);
 
+const isNodeTestRunner =
+  process.env.NODE_ENV === "test" ||
+  process.execArgv.includes("--test") ||
+  process.argv.includes("--test");
+
 export const redis = new IORedis(REDIS_URL, {
   ...parsedOpts,
   commandTimeout: 2_000,
   maxRetriesPerRequest: 1,
-  enableReadyCheck: true,
-  lazyConnect: false,
+  enableReadyCheck: !isNodeTestRunner,
+  lazyConnect: isNodeTestRunner,
   reconnectOnError: (err: Error) => err.message.includes("READONLY"),
 } as any);
 
@@ -57,4 +62,5 @@ export const redisConnectionOptions = {
   ...parsedOpts,
   maxRetriesPerRequest: null as null,
   enableReadyCheck: false,
+  lazyConnect: isNodeTestRunner,
 };

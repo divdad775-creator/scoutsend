@@ -19,6 +19,7 @@ import {
     extractDomain,
 } from "../../lib/company/company.upsert";
 import { resolveSerperApiKey } from "../../lib/prospect-discovery/shared";
+import { emailEnrichmentQueue } from "./email-enrichment.queue";
 
 type PrismaTx = Omit<
     PrismaClient,
@@ -1058,6 +1059,8 @@ export async function runCommunityIntentAgent(
     const processedCompanyIds =
         new Set<string>();
 
+    const pendingVerificationLeadIds: string[] = [];
+
     let newLeadsWithSignals = 0;
     let companySignalsCreated = 0;
     let companySignalCreationUnknown = 0;
@@ -1521,8 +1524,11 @@ export async function runCommunityIntentAgent(
                                             await tx.lead.findFirst(
                                                 {
                                                     where: {
+                                                        campaignId,
                                                         email:
                                                             lead.email,
+                                                        deletedAt:
+                                                            null,
                                                     },
                                                     select:
                                                     {
@@ -1692,6 +1698,12 @@ export async function runCommunityIntentAgent(
                                             wasCreated:
                                                 true,
                                             companyId,
+                                            pendingVerificationLeadId:
+                                                lead.email
+                                                    ? newLead.id
+                                                    : (null as
+                                                        | string
+                                                        | null),
                                             reason:
                                                 null as
                                                 | string
@@ -1798,6 +1810,14 @@ export async function runCommunityIntentAgent(
                         ) {
                             created++;
                             newLeadsWithSignals++;
+                            if (
+                                "pendingVerificationLeadId" in result &&
+                                result.pendingVerificationLeadId
+                            ) {
+                                pendingVerificationLeadIds.push(
+                                    result.pendingVerificationLeadId,
+                                );
+                            }
                         } else {
                             skipped++;
 
@@ -1838,6 +1858,22 @@ export async function runCommunityIntentAgent(
         const writePhaseDurationMs =
             Date.now() -
             writePhaseStartedAt;
+
+        if (pendingVerificationLeadIds.length > 0) {
+            await Promise.allSettled(
+                pendingVerificationLeadIds.map((leadId) =>
+                    emailEnrichmentQueue.add(
+                        "verify-retry",
+                        { type: "single", leadId },
+                        {
+                            jobId: `verify-first-${leadId}`,
+                            delay: 0,
+                            attempts: 1,
+                        },
+                    ),
+                ),
+            );
+        }
 
         const avgConfidence =
             uniqueLeads.length > 0

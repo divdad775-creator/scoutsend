@@ -23,6 +23,7 @@ interface CampaignData {
     sendWindowDays: number[];
     timezone: string;
     autoSendRepliesEnabled: boolean;
+    outreachApprovalMode?: string;
     businessDescription: string | null;
     valueProposition: string | null;
     provenStats: ProvenStat[] | null;
@@ -402,9 +403,9 @@ function SequenceBuilder({
             {steps.length > 4 && (
                 <div className="flex items-center gap-2 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-500">
                     <svg className="flex-shrink-0 animate-pulse" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                        <path d="m10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-                        <line x1="12" y1="9" x2="12" y2="13"/>
-                        <line x1="12" y1="17" x2="12.01" y2="17"/>
+                        <path d="m10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                        <line x1="12" y1="9" x2="12" y2="13" />
+                        <line x1="12" y1="17" x2="12.01" y2="17" />
                     </svg>
                     <span className="text-[11px] font-medium">
                         Sequences over 4 steps can increase spam risk.
@@ -435,9 +436,8 @@ function SequenceBuilder({
                                 onDragOver={(e) => onDragOver(e, idx)}
                                 onDrop={() => onDrop(idx)}
                                 onDragEnd={onDragEnd}
-                                className={`flex-1 mb-3 rounded-xl border transition-all duration-150 cursor-grab active:cursor-grabbing ${
-                                    isDragging ? "opacity-40 scale-[0.98]" : "opacity-100"
-                                } ${isOver ? "border-[var(--red)]/40 bg-[var(--red-glow)]" : "border-[var(--border)] bg-[var(--surface)]"}`}
+                                className={`flex-1 mb-3 rounded-xl border transition-all duration-150 cursor-grab active:cursor-grabbing ${isDragging ? "opacity-40 scale-[0.98]" : "opacity-100"
+                                    } ${isOver ? "border-[var(--red)]/40 bg-[var(--red-glow)]" : "border-[var(--border)] bg-[var(--surface)]"}`}
                             >
                                 <div className="flex items-center gap-3 px-4 py-3 flex-wrap sm:flex-nowrap">
                                     <svg className="text-[var(--text-muted)] flex-shrink-0 cursor-grab" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-label="Drag to reorder">
@@ -525,35 +525,48 @@ function SequenceBuilder({
                                 </div>
 
                                 {isExpanded && (
-                                    <div className="px-4 pb-4 pt-1 border-t border-[var(--border)]/40 bg-[var(--surface-2)]/50 rounded-b-xl space-y-3 cursor-default" onClick={(e) => e.stopPropagation()}>
+                                    <div className="px-4 pb-4 pt-2 border-t border-[var(--border)]/40 bg-[var(--surface-2)]/50 rounded-b-xl space-y-3 cursor-default" onClick={(e) => e.stopPropagation()}>
                                         {step.type === "email" ? (
-                                            <div className="space-y-2 text-xs">
+                                            <div className="space-y-2.5 text-xs">
                                                 <div>
-                                                    <span className="font-semibold text-[var(--text-muted)] block mb-1">Subject Draft Preview</span>
-                                                    <div className="bg-[var(--surface)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-[var(--text-secondary)] select-all">
-                                                        {step.subject || `Re: Quick question about {{companyName}}`}
-                                                    </div>
+                                                    <label className="font-semibold text-[var(--text-muted)] block mb-1">Subject Draft / Template</label>
+                                                    <input
+                                                        type="text"
+                                                        value={step.subject ?? `Re: Quick question about {{companyName}}`}
+                                                        onChange={(e) => onChange(steps.map((s, i) => i === idx ? { ...s, subject: e.target.value } : s))}
+                                                        placeholder="Re: Quick question about {{companyName}}"
+                                                        className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--border-red)]"
+                                                    />
                                                 </div>
                                                 <div>
-                                                    <span className="font-semibold text-[var(--text-muted)] block mb-1">Body Draft Preview</span>
-                                                    <div className="bg-[var(--surface)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-[var(--text-secondary)] whitespace-pre-wrap leading-relaxed select-all">
-                                                        {step.body || `Hi {{firstName}},\n\nI noticed you are running {{companyName}}. I wanted to reach out because we help companies like yours scale outreach automatically using AI...\n\nBest,\n{{senderName}}`}
-                                                    </div>
+                                                    <label className="font-semibold text-[var(--text-muted)] block mb-1">Body Draft / Prompt Guidance</label>
+                                                    <textarea
+                                                        rows={4}
+                                                        value={step.body ?? `Hi {{firstName}},\n\nI noticed you are running {{companyName}}. I wanted to reach out because we help companies like yours scale outreach automatically using AI...\n\nBest,\n{{senderName}}`}
+                                                        onChange={(e) => onChange(steps.map((s, i) => i === idx ? { ...s, body: e.target.value } : s))}
+                                                        className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] leading-relaxed focus:outline-none focus:border-[var(--border-red)] resize-y"
+                                                    />
                                                 </div>
                                             </div>
                                         ) : step.type === "linkedin_connect" ? (
                                             <div className="text-xs">
-                                                <span className="font-semibold text-[var(--text-muted)] block mb-1">Connection Note Preview</span>
-                                                <div className="bg-[var(--surface)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-[var(--text-secondary)] whitespace-pre-wrap select-all">
-                                                    {step.body || `Hi {{firstName}},\n\nLove what you're building at {{companyName}}. Let's connect!`}
-                                                </div>
+                                                <label className="font-semibold text-[var(--text-muted)] block mb-1">Connection Note Template</label>
+                                                <textarea
+                                                    rows={3}
+                                                    value={step.body ?? `Hi {{firstName}},\n\nLove what you're building at {{companyName}}. Let's connect!`}
+                                                    onChange={(e) => onChange(steps.map((s, i) => i === idx ? { ...s, body: e.target.value } : s))}
+                                                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] leading-relaxed focus:outline-none focus:border-[var(--border-red)] resize-y"
+                                                />
                                             </div>
                                         ) : step.type === "linkedin_message" ? (
                                             <div className="text-xs">
-                                                <span className="font-semibold text-[var(--text-muted)] block mb-1">LinkedIn Message Preview</span>
-                                                <div className="bg-[var(--surface)] border border-[var(--border)] rounded px-2.5 py-1.5 font-mono text-[var(--text-secondary)] whitespace-pre-wrap select-all">
-                                                    {step.body || `Hi {{firstName}},\n\nThanks for connecting! I wanted to check if you're open to exploring new ways to automate outreach...`}
-                                                </div>
+                                                <label className="font-semibold text-[var(--text-muted)] block mb-1">LinkedIn Message Template</label>
+                                                <textarea
+                                                    rows={3}
+                                                    value={step.body ?? `Hi {{firstName}},\n\nThanks for connecting! I wanted to check if you're open to exploring new ways to automate outreach...`}
+                                                    onChange={(e) => onChange(steps.map((s, i) => i === idx ? { ...s, body: e.target.value } : s))}
+                                                    className="w-full bg-[var(--surface)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] leading-relaxed focus:outline-none focus:border-[var(--border-red)] resize-y"
+                                                />
                                             </div>
                                         ) : (
                                             <div className="text-xs text-[var(--text-muted)] italic">
@@ -597,6 +610,7 @@ export default function CampaignEditPage() {
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [saveError, setSaveError] = useState<string | null>(null);
+    const [senderFetchError, setSenderFetchError] = useState<string | null>(null);
 
     const [name, setName] = useState("");
     const [description, setDescription] = useState("");
@@ -612,6 +626,7 @@ export default function CampaignEditPage() {
     const [sendWindowDays, setSendWindowDays] = useState<number[]>([1, 2, 3, 4, 5]);
     const [timezone, setTimezone] = useState("UTC");
     const [autoSendRepliesEnabled, setAutoSendRepliesEnabled] = useState(false);
+    const [approvalMode, setApprovalMode] = useState("REVIEW_BORDERLINE");
     const [businessDescription, setBusinessDescription] = useState("");
     const [valueProposition, setValueProposition] = useState("");
     const [provenStats, setProvenStats] = useState<ProvenStat[]>([]);
@@ -633,6 +648,7 @@ export default function CampaignEditPage() {
         async function load() {
             setLoading(true);
             setError(null);
+            setSenderFetchError(null);
             try {
                 const [cRes, dRes, mRes, lRes] = await Promise.all([
                     fetch(`/api/campaigns/${id}`),
@@ -644,12 +660,33 @@ export default function CampaignEditPage() {
                 if (!cRes.ok) throw new Error("Failed to load campaign data");
                 const cData: CampaignData = await cRes.json();
 
-                const dData = dRes.ok ? await dRes.json() : { data: [] };
-                const mData = mRes.ok ? await mRes.json() : { data: [] };
+                const readListResponse = async (res: Response, label: string) => {
+                    const json = await res.json().catch(() => null);
+                    if (!res.ok) {
+                        const msg = (json as { error?: string } | null)?.error ?? `HTTP ${res.status}`;
+                        return { data: [] as OptionItem[], error: `${label}: ${msg}` };
+                    }
+                    return {
+                        data: Array.isArray((json as { data?: OptionItem[] } | null)?.data)
+                            ? (json as { data: OptionItem[] }).data
+                            : [],
+                        error: null as string | null,
+                    };
+                };
+
+                const [dResult, mResult] = await Promise.all([
+                    readListResponse(dRes, "Sender domains"),
+                    readListResponse(mRes, "Sender mailboxes"),
+                ]);
+                const senderErrors = [dResult.error, mResult.error].filter((v): v is string => Boolean(v));
+                if (senderErrors.length > 0) {
+                    setSenderFetchError(`Failed to load sender options — ${senderErrors.join(" · ")}`);
+                }
+
                 const lData = lRes.ok ? await lRes.json() : { items: [] };
 
-                setDomains(dData.data ?? []);
-                setMailboxes(mData.data ?? []);
+                setDomains(dResult.data);
+                setMailboxes(mResult.data);
                 setLinkedInAccounts(lData.items ?? []);
 
                 setName(cData.name || "");
@@ -666,10 +703,22 @@ export default function CampaignEditPage() {
                 setSendWindowDays(cData.sendWindowDays ?? [1, 2, 3, 4, 5]);
                 setTimezone(cData.timezone || "UTC");
                 setAutoSendRepliesEnabled(cData.autoSendRepliesEnabled ?? false);
+                setApprovalMode(cData.outreachApprovalMode ?? "REVIEW_BORDERLINE");
                 setBusinessDescription(cData.businessDescription || "");
                 setValueProposition(cData.valueProposition || "");
                 setProvenStats(Array.isArray(cData.provenStats) ? cData.provenStats : []);
-                const initialSteps = buildDefaultSteps(cData.followUpDelayDays ?? 3, cData.followUpMaxSteps ?? 2);
+                let initialSteps = buildDefaultSteps(cData.followUpDelayDays ?? 3, cData.followUpMaxSteps ?? 2);
+                try {
+                    const savedSeq = localStorage.getItem(`ss_campaign_seq_${id}`);
+                    if (savedSeq) {
+                        const parsed = JSON.parse(savedSeq);
+                        if (Array.isArray(parsed) && parsed.length > 0) {
+                            initialSteps = parsed;
+                        }
+                    }
+                } catch {
+                    // ignore storage read errors
+                }
                 setSequenceSteps(initialSteps);
 
                 setOriginalData(cData);
@@ -699,12 +748,13 @@ export default function CampaignEditPage() {
         sendWindowEnd !== String(originalData.sendWindowEnd ?? 18) ||
         timezone !== (originalData.timezone || "UTC") ||
         autoSendRepliesEnabled !== (originalData.autoSendRepliesEnabled ?? false) ||
+        approvalMode !== (originalData.outreachApprovalMode ?? "REVIEW_BORDERLINE") ||
         businessDescription !== (originalData.businessDescription || "") ||
         valueProposition !== (originalData.valueProposition || "") ||
         JSON.stringify(provenStats) !== JSON.stringify(originalData.provenStats ?? []) ||
         JSON.stringify(sendWindowDays) !== JSON.stringify(originalData.sendWindowDays ?? [1, 2, 3, 4, 5]) ||
-        JSON.stringify(sequenceSteps.map(s => ({ type: s.type, waitDays: s.waitDays, label: s.label, businessDaysOnly: s.businessDaysOnly !== false }))) !==
-            JSON.stringify(originalSequence.map(s => ({ type: s.type, waitDays: s.waitDays, label: s.label, businessDaysOnly: s.businessDaysOnly !== false })))
+        JSON.stringify(sequenceSteps.map(s => ({ type: s.type, waitDays: s.waitDays, label: s.label, subject: s.subject || "", body: s.body || "", businessDaysOnly: s.businessDaysOnly !== false }))) !==
+        JSON.stringify(originalSequence.map(s => ({ type: s.type, waitDays: s.waitDays, label: s.label, subject: s.subject || "", body: s.body || "", businessDaysOnly: s.businessDaysOnly !== false })))
     ) : false;
 
     useEffect(() => {
@@ -729,6 +779,11 @@ export default function CampaignEditPage() {
         const followUpDelayDays = delays.length > 0 ? Math.round(delays.reduce((a, b) => a + b, 0) / delays.length) : 3;
 
         try {
+            try {
+                localStorage.setItem(`ss_campaign_seq_${id}`, JSON.stringify(sequenceSteps));
+            } catch {
+                // ignore storage write errors
+            }
             const body: Record<string, unknown> = {
                 name: name.trim(),
                 description: description.trim() || null,
@@ -746,6 +801,7 @@ export default function CampaignEditPage() {
                 sendWindowDays,
                 timezone,
                 autoSendRepliesEnabled,
+                outreachApprovalMode: approvalMode,
                 businessDescription: businessDescription.trim() || null,
                 valueProposition: valueProposition.trim() || null,
                 provenStats: provenStats.filter(s => s.metric.trim() && s.value.trim() && s.context.trim()),
@@ -798,7 +854,7 @@ export default function CampaignEditPage() {
                 </div>
             </div>
         );
-    }    return (
+    } return (
         <div className="flex flex-col h-full overflow-hidden">
             <TopBar
                 title="Edit Campaign"
@@ -970,6 +1026,17 @@ export default function CampaignEditPage() {
 
                             <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-4">
                                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">Sender Configuration</h3>
+
+                                {senderFetchError && (
+                                    <div role="alert" className="flex items-start gap-2 p-3 bg-[var(--red-glow)] border border-[var(--border-red)] rounded-xl">
+                                        <svg className="flex-shrink-0 mt-0.5 text-[var(--red-text)]" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                                            <circle cx="12" cy="12" r="10" />
+                                            <line x1="12" y1="8" x2="12" y2="12" />
+                                            <line x1="12" y1="16" x2="12.01" y2="16" />
+                                        </svg>
+                                        <p className="text-xs text-[var(--red-text)]">{senderFetchError}</p>
+                                    </div>
+                                )}
 
                                 <div className="grid grid-cols-2 gap-4">
                                     <div>
@@ -1201,37 +1268,100 @@ export default function CampaignEditPage() {
                     )}
 
                     {activeTab === "automation" && (
-                        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-4">
-                            <div>
-                                <h3 className="text-sm font-semibold text-[var(--text-primary)]">Reply Automation</h3>
-                                <p className="text-xs text-[var(--text-muted)] mt-1">When enabled, high-confidence AI reply drafts are sent automatically without requiring manual approval.</p>
+                        <div className="space-y-6">
+                            <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+                                <div>
+                                    <h3 className="text-sm font-semibold text-[var(--text-primary)]">Outreach Approval Mode</h3>
+                                    <p className="text-xs text-[var(--text-muted)] mt-1">Controls how AI-generated outreach drafts are reviewed before sending.</p>
+                                </div>
+                                <div className="space-y-2">
+                                    {([
+                                        {
+                                            value: "REVIEW_BORDERLINE",
+                                            label: "Review borderline drafts",
+                                            desc: "Auto-approves clean drafts, holds borderline or failing ones for human review.",
+                                            recommended: true,
+                                        },
+                                        {
+                                            value: "AUTO",
+                                            label: "Auto-approve all passing drafts",
+                                            desc: "Sends all drafts that pass quality and compliance checks without human review.",
+                                            recommended: false,
+                                        },
+                                        {
+                                            value: "REVIEW_ALL",
+                                            label: "Hold all drafts for review",
+                                            desc: "Every generated draft requires manual approval before sending.",
+                                            recommended: false,
+                                        },
+                                    ] as const).map((opt) => (
+                                        <label
+                                            key={opt.value}
+                                            className={[
+                                                "flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-all",
+                                                approvalMode === opt.value
+                                                    ? "bg-[var(--red-glow)] border-[var(--border-red)]"
+                                                    : "bg-[var(--surface-2)] border-[var(--border)] hover:border-[var(--border-red)]/60",
+                                            ].join(" ")}
+                                        >
+                                            <input
+                                                type="radio"
+                                                name="approvalMode"
+                                                value={opt.value}
+                                                checked={approvalMode === opt.value}
+                                                onChange={() => setApprovalMode(opt.value)}
+                                                className="mt-0.5 accent-[var(--red)] cursor-pointer"
+                                            />
+                                            <div className="flex-1 min-w-0">
+                                                <div className="flex items-center gap-2">
+                                                    <span className={`text-xs font-semibold ${approvalMode === opt.value ? "text-[var(--red-text)]" : "text-[var(--text-primary)]"}`}>
+                                                        {opt.label}
+                                                    </span>
+                                                    {opt.recommended && (
+                                                        <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                                            Recommended
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-relaxed">{opt.desc}</p>
+                                            </div>
+                                        </label>
+                                    ))}
+                                </div>
                             </div>
-                            <button
-                                id="toggle-auto-send-replies"
-                                type="button"
-                                role="switch"
-                                aria-checked={autoSendRepliesEnabled}
-                                onClick={() => setAutoSendRepliesEnabled(v => !v)}
-                                className={[
-                                    "relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--navy-mid)]",
-                                    autoSendRepliesEnabled
-                                        ? "bg-emerald-500 border-emerald-500"
-                                        : "bg-[var(--surface-2)] border-[var(--border)]",
-                                ].join(" ")}
-                            >
-                                <span
-                                    aria-hidden="true"
+
+                            <div className="bg-[var(--surface)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+                                <div>
+                                    <h3 className="text-sm font-semibold text-[var(--text-primary)]">Reply Automation</h3>
+                                    <p className="text-xs text-[var(--text-muted)] mt-1">When enabled, high-confidence AI reply drafts are sent automatically without requiring manual approval.</p>
+                                </div>
+                                <button
+                                    id="toggle-auto-send-replies"
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={autoSendRepliesEnabled}
+                                    onClick={() => setAutoSendRepliesEnabled(v => !v)}
                                     className={[
-                                        "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out",
-                                        autoSendRepliesEnabled ? "translate-x-5" : "translate-x-0",
+                                        "relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--navy-mid)]",
+                                        autoSendRepliesEnabled
+                                            ? "bg-emerald-500 border-emerald-500"
+                                            : "bg-[var(--surface-2)] border-[var(--border)]",
                                     ].join(" ")}
-                                />
-                            </button>
-                            <p className="text-xs font-medium mt-1 "
-                                style={{ color: autoSendRepliesEnabled ? "rgb(52 211 153)" : "var(--text-muted)" }}
-                            >
-                                {autoSendRepliesEnabled ? "Auto-send enabled" : "Manual approval required"}
-                            </p>
+                                >
+                                    <span
+                                        aria-hidden="true"
+                                        className={[
+                                            "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out",
+                                            autoSendRepliesEnabled ? "translate-x-5" : "translate-x-0",
+                                        ].join(" ")}
+                                    />
+                                </button>
+                                <p className="text-xs font-medium mt-1 "
+                                    style={{ color: autoSendRepliesEnabled ? "rgb(52 211 153)" : "var(--text-muted)" }}
+                                >
+                                    {autoSendRepliesEnabled ? "Auto-send enabled" : "Manual approval required"}
+                                </p>
+                            </div>
                         </div>
                     )}
 

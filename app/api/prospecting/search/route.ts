@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { prisma } from "../../src/lib/prisma";
 import { apolloPeopleSearchMultiPage } from "../../src/modules/gemini/discoveryLib/Apollo.provider";
+import { searchSerpPeople } from "../../src/lib/prospect-discovery/serp-people-search";
+import { isRealPerson } from "../../src/lib/prospect-discovery/shared";
 import { getServerSession } from "../../src/lib/session";
 
 export async function POST(req: Request) {
@@ -20,62 +22,110 @@ export async function POST(req: Request) {
       signals = [],
       technologies = [],
       page = 1,
-      limit = 100,
+      limit = 25,
     } = body;
 
+    const hasQuery = typeof q === "string" && q.trim().length > 0;
+    const searchTitles = titles.length > 0 ? titles : hasQuery ? [] : ["Founder", "CEO", "VP Sales"];
     let apolloResults: any[] = [];
+    let serpResults: any[] = [];
+
     try {
-      const searchTitles = titles.length > 0 ? titles : q ? [q] : ["Founder", "CEO", "VP Sales"];
-      const rawPeople = await apolloPeopleSearchMultiPage({
-        titles: searchTitles,
-        industry: industries[0],
-        region: locations[0],
-        seniority: seniorities,
-        employeeRanges,
-        fundingStages,
-        technologies,
-        maxPages: 4,
-      });
+      const [rawPeople, rawSerp] = await Promise.all([
+        apolloPeopleSearchMultiPage({
+          titles: searchTitles,
+          q: typeof q === "string" && q.trim() ? q.trim() : undefined,
+          industry: industries[0],
+          region: locations[0],
+          seniority: seniorities,
+          employeeRanges,
+          fundingStages,
+          technologies,
+          startPage: Math.max(1, Number(page) || 1),
+          maxPages: 1,
+        }).catch(() => []),
+        searchSerpPeople({
+          q: typeof q === "string" ? q : undefined,
+          titles: searchTitles,
+          locations,
+          industries,
+        }).catch(() => []),
+      ]);
 
-      apolloResults = rawPeople.map((person: any, idx: number) => {
-        const company = person.organization_name || person.organization?.name || "Company";
-        const hasEmail = Boolean(person.email);
+      serpResults = Array.isArray(rawSerp) ? rawSerp : [];
 
-        const detectedSignals = [];
-        if (fundingStages.length > 0 || person.organization?.latest_funding_stage) {
-          detectedSignals.push({ signalType: "FUNDING_SIGNAL", confidence: 0.92, explanation: `Funding stage: ${person.organization?.latest_funding_stage || fundingStages[0] || "Active"}` });
-        }
-        if (signals.includes("HIRING") || person.organization?.hiring_job_count > 0) {
-          detectedSignals.push({ signalType: "HIRING_SIGNAL", confidence: 0.88, explanation: "Active engineering & sales hiring surge" });
-        }
-        if (signals.includes("GROWTH")) {
-          detectedSignals.push({ signalType: "GROWTH_SIGNAL", confidence: 0.85, explanation: "Quarterly headcount growth > 15%" });
-        }
-        if (technologies.length > 0) {
-          detectedSignals.push({ signalType: "TECH_SIGNAL", confidence: 0.90, explanation: `Tech stack match: ${technologies.join(", ")}` });
-        }
-        if (detectedSignals.length === 0) {
-          detectedSignals.push({ signalType: "INTENT_SIGNAL", confidence: 0.85, explanation: `${person.title || "Executive"} at ${company}` });
-        }
+      apolloResults = rawPeople
+        .map((person: any, idx: number) => {
+          const company = person.organization_name || person.organization?.name || "";
+          const firstName = person.first_name || person.name?.split(" ")[0] || "";
+          const lastName = person.last_name || person.name?.split(" ").slice(1).join(" ") || "";
+          const title = person.title || "Decision Maker";
+          const hasEmail = Boolean(person.email);
 
-        return {
-          id: `lead-${person.id || idx}`,
-          externalId: person.id,
-          firstName: person.first_name || person.name?.split(" ")[0] || "Prospect",
-          lastName: person.last_name || person.name?.split(" ").slice(1).join(" ") || "",
-          companyName: company,
-          website: person.organization?.website_url || person.website_url || null,
-          title: person.title || "Decision Maker",
-          email: person.email || null,
-          emailStatus: hasEmail ? "VERIFIED" : "UNVERIFIED",
-          seniority: person.seniority || seniorities[0] || "Executive",
-          location: person.city ? `${person.city}, ${person.state || person.country || ""}` : locations[0] || person.country || "United States",
-          linkedinUrl: person.linkedin_url || person.organization?.linkedin_url || null,
-          qualificationScore: hasEmail ? 0.92 : 0.80,
-          source: "SCOUT_ENGINE",
-          signals: detectedSignals,
-        };
-      });
+          const detectedSignals: Array<{ signalType: string; confidence: number; explanation: string }> = [];
+          if (person.organization?.latest_funding_stage) {
+            detectedSignals.push({
+              signalType: "FUNDING_SIGNAL",
+              confidence: 0.92,
+              explanation: `Funding stage: ${person.organization.latest_funding_stage}`,
+            });
+          }
+          if (typeof person.organization?.hiring_job_count === "number" && person.organization.hiring_job_count > 0) {
+            detectedSignals.push({
+              signalType: "HIRING_SIGNAL",
+              confidence: 0.88,
+              explanation: `${person.organization.hiring_job_count} open roles posted`,
+            });
+          }
+          if (typeof person.organization?.headcount_growth_rate === "number" && person.organization.headcount_growth_rate > 0.1) {
+            detectedSignals.push({
+              signalType: "GROWTH_SIGNAL",
+              confidence: 0.85,
+              explanation: `Headcount growth ${(person.organization.headcount_growth_rate * 100).toFixed(0)}%`,
+            });
+          }
+          const orgTech: string[] = Array.isArray(person.organization?.technology_names)
+            ? person.organization.technology_names
+            : [];
+          const matchedTech = technologies.length > 0
+            ? orgTech.filter((t) => technologies.some((reqTech: string) => t.toLowerCase().includes(reqTech.toLowerCase())))
+            : orgTech.slice(0, 3);
+          if (matchedTech.length > 0) {
+            detectedSignals.push({
+              signalType: "TECH_SIGNAL",
+              confidence: 0.90,
+              explanation: `Tech stack: ${matchedTech.join(", ")}`,
+            });
+          }
+          if (detectedSignals.length === 0) {
+            detectedSignals.push({
+              signalType: "INTENT_SIGNAL",
+              confidence: hasEmail ? 0.88 : 0.78,
+              explanation: `${title} at ${company || "Target Company"}`,
+            });
+          }
+
+          return {
+            id: `lead-${person.id || idx}`,
+            externalId: person.id,
+            firstName,
+            lastName,
+            companyName: company,
+            website: person.organization?.website_url || person.website_url || null,
+            title,
+            email: person.email || null,
+            emailStatus: hasEmail ? "VERIFIED" : "UNVERIFIED",
+            seniority: person.seniority || seniorities[0] || "Executive",
+            location: person.city
+              ? `${person.city}, ${person.state || person.country || ""}`
+              : locations[0] || person.country || "United States",
+            linkedinUrl: person.linkedin_url || person.organization?.linkedin_url || null,
+            qualificationScore: hasEmail ? 0.92 : 0.80,
+            source: "SCOUT_ENGINE",
+            signals: detectedSignals,
+          };
+        })
+        .filter((item) => isRealPerson(item.firstName, item.lastName, item.companyName, item.title));
     } catch { }
 
     const where: any = { deletedAt: null, campaign: { createdById: session.userId } };
@@ -106,10 +156,12 @@ export async function POST(req: Request) {
       orderBy: { createdAt: "desc" },
       select: {
         id: true,
+        externalId: true,
         firstName: true,
         lastName: true,
         companyName: true,
         website: true,
+        linkedinUrl: true,
         title: true,
         email: true,
         emailStatus: true,
@@ -126,11 +178,12 @@ export async function POST(req: Request) {
 
     const formattedDbLeads = dbLeads.map((l: any) => ({
       id: l.id,
-      externalId: l.id,
+      externalId: l.externalId || null,
       firstName: l.firstName || "",
       lastName: l.lastName || "",
       companyName: l.companyName,
       website: l.website,
+      linkedinUrl: l.linkedinUrl || null,
       title: l.title || "Professional",
       email: l.email,
       emailStatus: l.emailStatus || (l.email ? "VERIFIED" : "UNVERIFIED"),
@@ -141,7 +194,7 @@ export async function POST(req: Request) {
       signals: l.signals.length > 0 ? l.signals : [{ signalType: "INTENT_SIGNAL", confidence: 0.75, explanation: "Target ICP match" }],
     }));
 
-    const combined = [...apolloResults, ...formattedDbLeads];
+    const combined = [...apolloResults, ...serpResults, ...formattedDbLeads];
     const uniqueMap = new Map();
     for (const item of combined) {
       const key = `${item.firstName}-${item.lastName}-${item.companyName}`.toLowerCase();
@@ -158,6 +211,7 @@ export async function POST(req: Request) {
         total: finalResults.length,
         sources: {
           scoutEngine: apolloResults.length,
+          serpXray: serpResults.length,
           localDatabase: formattedDbLeads.length,
         },
       },

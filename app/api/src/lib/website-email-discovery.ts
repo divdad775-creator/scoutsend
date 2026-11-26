@@ -193,6 +193,7 @@ export function matchLeadToDiscovery(
     discovery: WebsiteDiscoveryResult,
     firstName: string | null | undefined,
     lastName: string | null | undefined,
+    options?: { allowAlgorithmicFallback?: boolean },
 ): DiscoveryMatch | null {
     if (!firstName || !lastName) return null;
     const first = normalizeNamePart(firstName);
@@ -211,10 +212,11 @@ export function matchLeadToDiscovery(
         if (email) return { kind: "pattern", email, pattern: discovery.inferredPattern };
     }
 
-    // First-party algorithmic pattern builder fallback ({first}.{last}@{domain}, {f}{last}@{domain})
-    const algorithmicEmail = generateFirstPartyPatternCandidate(first, last, discovery.domain);
-    if (algorithmicEmail) {
-        return { kind: "pattern", email: algorithmicEmail, pattern: "{first}.{last}" };
+    if (options?.allowAlgorithmicFallback) {
+        const algorithmicEmail = generateFirstPartyPatternCandidate(first, last, discovery.domain);
+        if (algorithmicEmail) {
+            return { kind: "pattern", email: algorithmicEmail, pattern: "{first}.{last}" };
+        }
     }
 
     return null;

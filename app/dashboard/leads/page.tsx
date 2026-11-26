@@ -8,6 +8,7 @@ import { ScoreIndicator } from "@/app/components/ui/ScoreIndicator";
 import { SignalBadge, ActionBadge, PipelinePill, EmailStatusBadge, CompetitorBadge } from "@/app/components/ui/Badge";
 import { useToast } from "@/app/hooks/useToast";
 import { ToastRegion } from "@/app/components/dashboard/ToastRegion";
+import { NotificationPopover } from "@/app/components/dashboard/NotificationPopover";
 
 /* ─── Types ─── */
 interface Signal {
@@ -69,23 +70,22 @@ interface PaginationMeta {
 type SortField = "createdAt" | "qualificationScore" | "companyName";
 type SortDir = "asc" | "desc";
 
-/* ─── API helpers ─── */
 function authHeaders(): Record<string, string> {
-    const token = typeof window !== "undefined" ? localStorage.getItem("ss_token") : "";
+    const token = typeof window !== "undefined" ? localStorage.getItem("ss_token") : null;
     return {
-        Authorization: `Bearer ${token ?? ""}`,
+        ...(token && token.trim() ? { Authorization: `Bearer ${token.trim()}` } : {}),
         "Content-Type": "application/json",
     };
 }
 
 async function apiFetch<T>(path: string): Promise<T> {
-    const res = await fetch(`/api${path}`, { headers: authHeaders() });
+    const res = await fetch(`/api${path}`, { headers: authHeaders(), credentials: "include" });
     if (!res.ok) throw new Error(`API error ${res.status}`);
     return res.json();
 }
 
 async function apiDelete(path: string): Promise<void> {
-    const res = await fetch(`/api${path}`, { method: "DELETE", headers: authHeaders() });
+    const res = await fetch(`/api${path}`, { method: "DELETE", headers: authHeaders(), credentials: "include" });
     if (!res.ok) throw new Error(`API error ${res.status}`);
 }
 
@@ -1237,7 +1237,7 @@ function DeleteModal({
                     <button
                         onClick={onConfirm}
                         disabled={isDeleting}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--red)] text-white hover:bg-[var(--red-dim)] disabled:opacity-60 active:scale-[0.97] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--danger)] text-white hover:opacity-90 disabled:opacity-60 active:scale-[0.97] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--danger)]"
                     >
                         {isDeleting ? (
                             <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1776,14 +1776,7 @@ export default function LeadsPage() {
                         </span>
                     </div>
                     <div className="flex items-center gap-1.5 flex-shrink-0">
-                        <button
-                            aria-label="Notifications"
-                            className="relative flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
-                        >
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                            </svg>
-                        </button>
+                        <NotificationPopover />
                         <button
                             onClick={() => setShowCsvImport(true)}
                             className="hidden sm:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] active:scale-[0.97] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"

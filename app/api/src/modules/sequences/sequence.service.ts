@@ -27,13 +27,12 @@ const CHANNEL_ALLOWED_TRIGGERS: Record<Channel, StepTrigger[]> = {
 };
 
 const CHANNELS_REQUIRING_MESSAGE = new Set<Channel>([
-    "EMAIL",
+
     "LINKEDIN_MESSAGE",
     "LINKEDIN_INMAIL",
     "LINKEDIN_POST_CONNECT",
 ]);
 
-const CHANNELS_REQUIRING_SUBJECT = new Set<Channel>(["EMAIL"]);
 
 const UNCLOSED_MERGE_TAG_RE = /\{\{[^}]*$/;
 
@@ -68,9 +67,7 @@ export function validateSequenceSteps(steps: SequenceStepInput[]): string | null
             return `Step ${i}: ${step.channel} requires a messageTemplate`;
         }
 
-        if (CHANNELS_REQUIRING_SUBJECT.has(step.channel) && !step.subjectTemplate?.trim()) {
-            return `Step ${i}: ${step.channel} requires a subjectTemplate`;
-        }
+
 
         if ((step.messageTemplate?.length ?? 0) > 50_000) {
             return `Step ${i}: messageTemplate exceeds 50000 characters`;

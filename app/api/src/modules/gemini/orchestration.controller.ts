@@ -6,6 +6,7 @@ import { assertCampaignAccess } from "../../lib/ownership";
 import { assertPublicHttpUrl } from "../../lib/url-safety";
 import { prisma } from "../../lib/prisma";
 import { logger } from "../../lib/logger";
+import { enqueueCampaignRun } from "../campaigns/enqueue-campaign-run";
 
 const MAX_CLIENT_URLS = 50;
 
@@ -149,17 +150,28 @@ export async function runCampaign(
     await assertCampaignAccess(id, user.userId, user.orgId);
     if (!(await validateTransition("run-pipeline", id, res))) return;
 
-    const jobId = await enqueueWithDedup(
-      "run-pipeline",
-      { campaignId: id, triggeredBy: user.userId },
-      `run-pipeline-${id}`,
-      res,
-    );
-
-    if (jobId !== null) {
-      logger.info({ campaignId: id, userId: user.userId, jobId }, "[campaign] run-pipeline enqueued");
-      res.status(202).json({ message: "Campaign pipeline queued", campaignId: id, jobId });
+    let enqueueResult: { jobId: string; state: string };
+    try {
+      enqueueResult = await enqueueCampaignRun(id, user.userId);
+    } catch (err: unknown) {
+      if (err && typeof err === "object" && "statusCode" in err) {
+        const e = err as { statusCode: number; message: string };
+        res.status(e.statusCode).json({ error: e.message });
+        return;
+      }
+      throw err;
     }
+
+    logger.info(
+      { campaignId: id, userId: user.userId, jobId: enqueueResult.jobId },
+      "[campaign] run-pipeline enqueued",
+    );
+    res.status(202).json({
+      message: "Campaign pipeline queued",
+      campaignId: id,
+      jobId: enqueueResult.jobId,
+      state: enqueueResult.state,
+    });
   } catch (error) {
     handleError(error, res, next);
   }
@@ -260,6 +272,7 @@ export async function runLookalikeSearch(
 }
 
 const DISCOVER_ALLOWED_STATUSES = new Set(["DRAFT", "FAILED"]);
+const TOP_UP_ALLOWED_STATUSES = new Set(["QUEUED", "SENDING", "PAUSED"]);
 
 export async function discoverLeads(
   req: AuthenticatedRequest,
@@ -316,6 +329,65 @@ export async function discoverLeads(
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes("Job") && message.includes("already exists")) {
         res.status(409).json({ error: "Discovery is already running for this campaign" });
+        return;
+      }
+      throw err;
+    }
+  } catch (error) {
+    handleError(error, res, next);
+  }
+}
+
+export async function topUpLeads(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = getUser(req, res);
+    if (!user) return;
+
+    const { id } = req.params as { id: string };
+    if (!validateId(id, res)) return;
+
+    await assertCampaignAccess(id, user.userId, user.orgId);
+
+    const campaign = await prisma.campaign.findUnique({
+      where: { id },
+      select: { status: true },
+    });
+
+    if (!campaign) {
+      res.status(404).json({ error: "Campaign not found" });
+      return;
+    }
+
+    if (!TOP_UP_ALLOWED_STATUSES.has(campaign.status)) {
+      res.status(409).json({
+        error: `Cannot top-up leads on a campaign with status ${campaign.status}`,
+      });
+      return;
+    }
+
+    const jobId = `top-up-leads-${id}`;
+
+    try {
+      const job = await maintenanceQueue.add(
+        "top-up-leads",
+        { campaignId: id, triggeredBy: user.userId, enqueuedAt: Date.now() },
+        {
+          jobId,
+          removeOnComplete: { age: 300 },
+          removeOnFail: { age: 3600 },
+        },
+      );
+
+      logger.info({ campaignId: id, userId: user.userId, jobId: job.id }, "[campaign] top-up-leads enqueued");
+      res.status(202).json({ message: "Lead top-up queued", campaignId: id, jobId: job.id ?? jobId });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes("Job") && message.includes("already exists")) {
+        res.status(409).json({ error: "Lead top-up is already running for this campaign" });
         return;
       }
       throw err;

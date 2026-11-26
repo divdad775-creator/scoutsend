@@ -50,14 +50,19 @@ export function PasswordField({
                         type="button"
                         onClick={() => setVisible((v) => !v)}
                         aria-label={visible ? "Hide password" : "Show password"}
+                        aria-pressed={visible}
                         style={{
                             background: "none",
                             border: "none",
                             cursor: "pointer",
                             color: "var(--text-secondary)",
-                            padding: 0,
+                            padding: 6,
+                            minWidth: 28,
+                            minHeight: 28,
+                            borderRadius: 6,
                             display: "flex",
                             alignItems: "center",
+                            justifyContent: "center",
                             fontSize: 15,
                             lineHeight: 1,
                         }}

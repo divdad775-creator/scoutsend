@@ -1,54 +1,35 @@
 /**
- * UNKNOWN Reconciliation Sweeper  (Sprint 4 — 4.4)
+ * UNKNOWN Reconciliation Sweeper (Phase 3 Polymorphic Update)
  *
- * Resolves SendIntents that are stuck in UNKNOWN state after an ambiguous
- * provider outcome (network timeout, connection reset, response lost in transit).
+ * Resolves SendIntents in UNKNOWN state for both OUTREACH_MESSAGE and REPLY targets:
  *
- * Flow per intent:
- *
- *   UNKNOWN
- *     │
- *     ▼
- *   RECONCILING   ← CAS lock; prevents concurrent sweepers from racing
- *     │
- *     ├── provider.lookupMessage() if supportsLookup
- *     │     │
- *     │     ├── FOUND      → finalizeReconciledIntent(SENT + CONSUMED)
- *     │     ├── NOT_FOUND  → finalizeReconciledIntent(FAILED + RELEASED)
- *     │     └── UNKNOWN    → back to UNKNOWN, increment reconciliationAttempts
- *     │
- *     └── supportsLookup = false
- *           │
- *           ├── attempts < MAX → back to UNKNOWN (wait for webhook / manual)
- *           └── attempts >= MAX → HUMAN_REVIEW (operator escalation)
- *
- * Safety contracts:
- *  1. Quota is NEVER released unless provider definitively confirms NOT_FOUND.
- *  2. All state changes are CAS-protected via transitionState().
- *  3. Sweeper is idempotent — double runs produce no duplicate mutations.
- *  4. reconciliationAttempts is incremented as a non-CAS annotation column
- *     (safe to increment after the CAS has committed; worst case: off by one,
- *      which only delays HUMAN_REVIEW escalation by one cycle — acceptable).
- *  5. Provider credentials are loaded fresh per intent (no stale connection state).
+ *   UNKNOWN -> RECONCILING (CAS lock)
+ *     ├── supportsLookup && FOUND            -> finalizeReconciledIntent(SENT + CONSUMED)
+ *     ├── supportsLookup && NOT_FOUND:
+ *     │     ├── STRONG consistency           -> finalizeReconciledIntent(FAILED + RELEASED)
+ *     │     └── EVENTUAL consistency         -> retryUnknown / escalate HUMAN_REVIEW
+ *     ├── supportsLookup && UNKNOWN / threw  -> retryUnknown / escalate HUMAN_REVIEW
+ *     └── !supportsLookup (SMTP MANUAL_ONLY) -> retryUnknown until maxAttempts, then HUMAN_REVIEW
  */
 
 import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { transitionState } from "../state/transition-state";
-import { createMailProvider, type MailboxCredentials } from "../mail";
+import {
+  createMailProvider,
+  type CreateMailProviderOptions,
+  type MailboxCredentials,
+  type MailProvider,
+} from "../mail";
 import { decryptMailboxCredentials } from "../mail/crypto";
 import { finalizeReconciledIntent } from "./send-finalize.service";
-
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
+import { buildDeterministicMessageId } from "./send-dispatch.worker";
+import { evaluateProviderEvidence } from "./provider-outcome-convergence.engine";
+import { createOutboxEvent } from "../../modules/outbox/outbox.service";
+import type { SendTargetType } from "../../modules/outbox/outbox.types";
 
 const SWEEP_BATCH_SIZE = 50;
-const MAX_RECONCILIATION_ATTEMPTS = 5;
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
+const DEFAULT_MAX_RECONCILIATION_ATTEMPTS = 5;
 
 export interface ReconciliationSweepResult {
   scanned: number;
@@ -59,23 +40,31 @@ export interface ReconciliationSweepResult {
   skipped: number;
 }
 
-/**
- * Sweep UNKNOWN SendIntents and attempt to resolve their delivery outcome.
- * Intended to run as a periodic BullMQ repeatable job.
- */
-export async function sweepUnknownIntents(): Promise<ReconciliationSweepResult> {
-  // ── Query ──────────────────────────────────────────────────────────────────
-  // Ordered by lowest reconciliationAttempts first (fewest retries get priority)
-  // then by updatedAt ascending (oldest first within same attempt bucket).
+export interface SweepUnknownOptions {
+  maxAttempts?: number;
+  createProvider?: (creds: MailboxCredentials, opts?: CreateMailProviderOptions) => MailProvider;
+}
+
+export async function sweepUnknownIntents(
+  opts?: SweepUnknownOptions,
+): Promise<ReconciliationSweepResult> {
+  const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_RECONCILIATION_ATTEMPTS;
+  const providerFactory = opts?.createProvider ?? createMailProvider;
+
   const unknowns = await prisma.sendIntent.findMany({
     where: { status: "UNKNOWN" },
     select: {
       id: true,
+      organizationId: true,
       operationId: true,
+      campaignId: true,
+      targetType: true,
       outreachMessageId: true,
+      replyId: true,
       idempotencyKey: true,
       providerMessageId: true,
       mailboxId: true,
+      provider: true,
       version: true,
       reconciliationAttempts: true,
     },
@@ -104,7 +93,7 @@ export async function sweepUnknownIntents(): Promise<ReconciliationSweepResult> 
 
   for (const intent of unknowns) {
     try {
-      await processUnknownIntent(intent, result);
+      await processUnknownIntent(intent, maxAttempts, providerFactory, result);
     } catch (err) {
       logger.error(
         { sendIntentId: intent.id, err },
@@ -118,27 +107,28 @@ export async function sweepUnknownIntents(): Promise<ReconciliationSweepResult> 
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Internal
-// ---------------------------------------------------------------------------
-
 type UnknownIntent = {
   id: string;
+  organizationId: string | null;
   operationId: string;
-  outreachMessageId: string;
+  campaignId: string | null;
+  targetType: SendTargetType;
+  outreachMessageId: string | null;
+  replyId: string | null;
   idempotencyKey: string;
   providerMessageId: string | null;
   mailboxId: string | null;
+  provider: string | null;
   version: number;
   reconciliationAttempts: number;
 };
 
 async function processUnknownIntent(
   intent: UnknownIntent,
+  maxAttempts: number,
+  providerFactory: (creds: MailboxCredentials, opts?: CreateMailProviderOptions) => MailProvider,
   result: ReconciliationSweepResult,
 ): Promise<void> {
-  // ── Step 1: Lock via UNKNOWN → RECONCILING CAS ───────────────────────────
-  // This prevents two sweeper instances from racing on the same intent.
   const lockResult = await transitionState(prisma, {
     model: "SendIntent",
     entityId: intent.id,
@@ -153,7 +143,6 @@ async function processUnknownIntent(
   });
 
   if (!lockResult.success) {
-    // Another sweeper won the race or the intent was already handled.
     logger.info(
       { sendIntentId: intent.id, reason: lockResult.reason },
       "[reconciliation-sweeper] Lock failed — intent already being processed",
@@ -163,13 +152,12 @@ async function processUnknownIntent(
   }
 
   const reconciledVersion = lockResult.newVersion;
-
-  // ── Step 2: Increment reconciliationAttempts (non-CAS annotation) ────────
-  // Safe after CAS: we own this intent until we exit RECONCILING.
   const newAttemptCount = intent.reconciliationAttempts + 1;
-  await (prisma as any).sendIntent.update({
+
+  await prisma.sendIntent.update({
     where: { id: intent.id },
     data: { reconciliationAttempts: newAttemptCount },
+    select: { id: true },
   }).catch((err: Error) => {
     logger.warn(
       { sendIntentId: intent.id, err },
@@ -177,21 +165,33 @@ async function processUnknownIntent(
     );
   });
 
-  // ── Step 3: Attempt provider lookup ──────────────────────────────────────
-  if (!intent.mailboxId) {
-    // No mailbox — cannot look up. Escalate immediately if attempts exhausted.
-    await handleNoLookup(intent, reconciledVersion, newAttemptCount, result, "NO_MAILBOX");
+  const hasValidTarget =
+    (intent.targetType === "OUTREACH_MESSAGE" && Boolean(intent.outreachMessageId)) ||
+    (intent.targetType === "REPLY" && Boolean(intent.replyId));
+
+  if (!hasValidTarget) {
+    await escalateToHumanReview(
+      intent,
+      reconciledVersion,
+      newAttemptCount,
+      "MISSING_TARGET_REFERENCE",
+      result,
+    );
     return;
   }
 
-  // Load mailbox + credentials
+  if (!intent.mailboxId) {
+    await handleNoLookup(intent, reconciledVersion, newAttemptCount, maxAttempts, result, "NO_MAILBOX");
+    return;
+  }
+
   const mailbox = await prisma.senderMailbox.findUnique({
     where: { id: intent.mailboxId },
-    select: { id: true, credentials: true },
+    select: { id: true, emailAddress: true, credentials: true },
   });
 
   if (!mailbox) {
-    await handleNoLookup(intent, reconciledVersion, newAttemptCount, result, "MAILBOX_NOT_FOUND");
+    await handleNoLookup(intent, reconciledVersion, newAttemptCount, maxAttempts, result, "MAILBOX_NOT_FOUND");
     return;
   }
 
@@ -202,56 +202,89 @@ async function processUnknownIntent(
       `mailbox:${mailbox.id}`,
     );
   } catch {
-    await handleNoLookup(intent, reconciledVersion, newAttemptCount, result, "CRED_DECRYPT_FAILED");
+    await handleNoLookup(intent, reconciledVersion, newAttemptCount, maxAttempts, result, "CRED_DECRYPT_FAILED");
     return;
   }
 
-  const provider = createMailProvider(rawCreds);
-  const caps = provider.getCapabilities();
-
-  if (!caps.supportsLookup || !provider.lookupMessage) {
-    // Provider does not support delivery status lookup.
-    await handleNoLookup(intent, reconciledVersion, newAttemptCount, result,
-      `PROVIDER_NO_LOOKUP(${provider.type})`);
-    return;
-  }
-
-  // ── Step 4: Call provider lookup ─────────────────────────────────────────
-  let lookupResult: Awaited<ReturnType<NonNullable<typeof provider.lookupMessage>>>;
+  const provider = providerFactory(rawCreds);
   try {
-    lookupResult = await provider.lookupMessage({
-      externalId: intent.providerMessageId ?? undefined,
-      idempotencyKey: intent.idempotencyKey,
-    });
-  } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    logger.warn(
-      { sendIntentId: intent.id, provider: provider.type, error },
-      "[reconciliation-sweeper] Provider lookup threw — treating as UNKNOWN, will retry",
-    );
-    // Put back to UNKNOWN so the next sweep cycle will retry.
-    await retryUnknown(intent.id, intent.operationId, reconciledVersion, result);
-    return;
-  }
+    const caps = provider.getCapabilities();
 
-  // ── Step 5: Route on lookup outcome ──────────────────────────────────────
-  switch (lookupResult.status) {
-    case "FOUND": {
-      // Provider confirmed delivery. Settle SENT + CONSUMED atomically.
+    if (!caps.supportsLookup || !provider.lookupMessage) {
+      // Providers without a delivery lookup API (e.g. SMTP) cannot resolve via retries;
+      // escalate immediately so operators can review without waiting on retry sweeps.
+      await escalateToHumanReview(
+        intent,
+        reconciledVersion,
+        newAttemptCount,
+        `PROVIDER_NO_LOOKUP(${provider.type})`,
+        result,
+      );
+      return;
+    }
+
+    const deterministicMessageId = buildDeterministicMessageId({
+      idempotencyKey: intent.idempotencyKey,
+      fromEmail: mailbox.emailAddress,
+    });
+
+    let lookupResult: Awaited<ReturnType<NonNullable<typeof provider.lookupMessage>>>;
+    try {
+      lookupResult = await provider.lookupMessage({
+        externalId: intent.providerMessageId ?? undefined,
+        idempotencyKey: intent.idempotencyKey,
+        messageId: deterministicMessageId,
+      });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        { sendIntentId: intent.id, provider: provider.type, error },
+        "[reconciliation-sweeper] Provider lookup threw — evaluating retry/escalation",
+      );
+      await handleNoLookup(
+        intent,
+        reconciledVersion,
+        newAttemptCount,
+        maxAttempts,
+        result,
+        `LOOKUP_ERROR:${error.slice(0, 100)}`,
+      );
+      return;
+    }
+
+    const mappedEvidence =
+      lookupResult.status === "FOUND"
+        ? "SENT"
+        : lookupResult.status === "NOT_FOUND"
+          ? "NOT_FOUND"
+          : "UNAVAILABLE";
+
+    const providerKey = (intent.provider ?? provider.type).toUpperCase();
+    const decision = evaluateProviderEvidence({
+      providerName: providerKey,
+      lookupResult: mappedEvidence,
+      attemptsCount: newAttemptCount,
+      maxAttempts,
+    });
+
+    if (decision === "ACCEPTED") {
       const finalizeResult = await finalizeReconciledIntent({
         sendIntentId: intent.id,
         operationId: intent.operationId,
+        targetType: intent.targetType,
         outreachMessageId: intent.outreachMessageId,
+        replyId: intent.replyId,
+        organizationId: intent.organizationId,
         expectedVersion: reconciledVersion,
         nextState: "SENT",
         quotaSettlement: "CONSUMED",
-        providerMessageId: lookupResult.externalId ?? intent.providerMessageId ?? undefined,
+        providerMessageId: lookupResult.externalId ?? intent.providerMessageId ?? deterministicMessageId,
       });
 
       if (finalizeResult.success) {
         logger.info(
-          { sendIntentId: intent.id, providerMessageId: lookupResult.externalId },
-          "[reconciliation-sweeper] ✓ FOUND → SENT — quota CONSUMED",
+          { sendIntentId: intent.id, targetType: intent.targetType, providerMessageId: lookupResult.externalId },
+          "[reconciliation-sweeper] FOUND -> SENT — quota CONSUMED",
         );
         result.resolvedSent++;
       } else {
@@ -261,25 +294,27 @@ async function processUnknownIntent(
         );
         result.skipped++;
       }
-      break;
+      return;
     }
 
-    case "NOT_FOUND": {
-      // Provider has no record. Definitively failed — safe to release quota.
+    if (decision === "FAILED") {
       const finalizeResult = await finalizeReconciledIntent({
         sendIntentId: intent.id,
         operationId: intent.operationId,
+        targetType: intent.targetType,
         outreachMessageId: intent.outreachMessageId,
+        replyId: intent.replyId,
+        organizationId: intent.organizationId,
         expectedVersion: reconciledVersion,
         nextState: "FAILED",
         quotaSettlement: "RELEASED",
-        errorMessage: "Provider lookup: message NOT_FOUND — email was never accepted",
+        errorMessage: "Provider lookup confirmed message was never accepted",
       });
 
       if (finalizeResult.success) {
         logger.info(
-          { sendIntentId: intent.id },
-          "[reconciliation-sweeper] ✗ NOT_FOUND → FAILED — quota RELEASED",
+          { sendIntentId: intent.id, targetType: intent.targetType },
+          "[reconciliation-sweeper] NOT_FOUND (strong consistency) -> FAILED — quota RELEASED",
         );
         result.resolvedFailed++;
       } else {
@@ -289,44 +324,55 @@ async function processUnknownIntent(
         );
         result.skipped++;
       }
-      break;
+      return;
     }
 
-    case "UNKNOWN":
-    default: {
-      // Provider returned inconclusive result. Retry up to MAX attempts.
-      await retryUnknown(intent.id, intent.operationId, reconciledVersion, result);
-      break;
+    if (decision === "MANUAL_REVIEW" || newAttemptCount >= maxAttempts) {
+      await escalateToHumanReview(
+        intent,
+        reconciledVersion,
+        newAttemptCount,
+        `Unresolvable lookup outcome (${lookupResult.status}, attempts=${newAttemptCount})`,
+        result,
+      );
+      return;
+    }
+
+    await retryUnknown(intent.id, intent.operationId, reconciledVersion, result);
+  } finally {
+    try {
+      provider.close?.();
+    } catch {
+      // Non-fatal transport cleanup
     }
   }
 }
 
-/**
- * Provider cannot be queried (no lookup support, missing credentials, etc.).
- * Route based on attempt count: retry or escalate to HUMAN_REVIEW.
- */
 async function handleNoLookup(
   intent: UnknownIntent,
   reconciledVersion: number,
   attemptCount: number,
+  maxAttempts: number,
   result: ReconciliationSweepResult,
   reason: string,
 ): Promise<void> {
-  if (attemptCount >= MAX_RECONCILIATION_ATTEMPTS) {
-    await escalateToHumanReview(intent, reconciledVersion, `Exhausted after ${attemptCount} attempts (${reason})`, result);
+  if (attemptCount >= maxAttempts) {
+    await escalateToHumanReview(
+      intent,
+      reconciledVersion,
+      attemptCount,
+      `Exhausted after ${attemptCount} attempts (${reason})`,
+      result,
+    );
   } else {
     logger.info(
-      { sendIntentId: intent.id, reason, attemptCount, maxAttempts: MAX_RECONCILIATION_ATTEMPTS },
+      { sendIntentId: intent.id, reason, attemptCount, maxAttempts },
       "[reconciliation-sweeper] No lookup available — returning to UNKNOWN for retry",
     );
     await retryUnknown(intent.id, intent.operationId, reconciledVersion, result);
   }
 }
 
-/**
- * Put intent back to UNKNOWN so the next sweep cycle picks it up.
- * The incremented reconciliationAttempts column persists across cycles.
- */
 async function retryUnknown(
   sendIntentId: string,
   operationId: string,
@@ -351,19 +397,16 @@ async function retryUnknown(
   } else {
     logger.warn(
       { sendIntentId, reason: revertResult.reason },
-      "[reconciliation-sweeper] CAS conflict reverting RECONCILING → UNKNOWN — intent may have been settled",
+      "[reconciliation-sweeper] CAS conflict reverting RECONCILING -> UNKNOWN — skipping",
     );
     result.skipped++;
   }
 }
 
-/**
- * Escalate to HUMAN_REVIEW after exhausting all reconciliation attempts.
- * Quota remains RESERVED — a human operator must resolve manually.
- */
 async function escalateToHumanReview(
   intent: UnknownIntent,
   reconciledVersion: number,
+  attemptCount: number,
   reason: string,
   result: ReconciliationSweepResult,
 ): Promise<void> {
@@ -389,36 +432,53 @@ async function escalateToHumanReview(
     return;
   }
 
-  // Emit outbox event so operators can be notified via webhook/alert.
+  let orgId = intent.organizationId;
+  if (!orgId && intent.campaignId) {
+    const camp = await prisma.campaign.findUnique({
+      where: { id: intent.campaignId },
+      select: { orgId: true },
+    });
+    orgId = camp?.orgId ?? null;
+  }
+  const effectiveOrgId = orgId ?? "org_default";
+
   const idempotencyKey = `${intent.operationId}:SEND_INTENT_HUMAN_REVIEW`;
-  await prisma.outboxEvent.upsert({
+  const existing = await prisma.outboxEvent.findUnique({
     where: { idempotencyKey },
-    create: {
-      organizationId: "org_default",
+    select: { id: true },
+  });
+
+  if (!existing) {
+    await createOutboxEvent(prisma, {
+      organizationId: effectiveOrgId,
       aggregateType: "SendIntent",
       aggregateId: intent.id,
+      aggregateVersion: escalateResult.newVersion,
       eventType: "SEND_INTENT_HUMAN_REVIEW_REQUIRED",
+      idempotencyKey,
+      operationId: intent.operationId,
       payload: {
         sendIntentId: intent.id,
         operationId: intent.operationId,
-        reconciliationAttempts: intent.reconciliationAttempts + 1,
+        organizationId: effectiveOrgId,
+        targetType: intent.targetType,
+        ...(intent.outreachMessageId ? { outreachMessageId: intent.outreachMessageId } : {}),
+        ...(intent.replyId ? { replyId: intent.replyId } : {}),
+        reconciliationAttempts: attemptCount,
         reason,
       },
-      idempotencyKey,
-      operationId: intent.operationId,
-      status: "PENDING",
-    },
-    update: {},
-  });
+    });
+  }
 
   logger.error(
     {
       sendIntentId: intent.id,
       operationId: intent.operationId,
-      attempts: intent.reconciliationAttempts + 1,
+      targetType: intent.targetType,
+      attempts: attemptCount,
       reason,
     },
-    "[reconciliation-sweeper] 🚨 HUMAN_REVIEW required — operator must confirm delivery and settle quota",
+    "[reconciliation-sweeper] HUMAN_REVIEW required — quota remains RESERVED until operator resolution",
   );
 
   result.escalatedToHumanReview++;

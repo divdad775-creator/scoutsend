@@ -6,6 +6,7 @@ import { callGateway, FollowUpOutputSchema } from "../../lib/llm-gateway";
 import type { FollowUpOutput } from "../../lib/llm-gateway";
 import { getWinPatterns } from "../memory/memory.service";
 import { runReviewAgent } from "./review.agent";
+import { runSendAgent, type SendAgentDeps, type SendAgentResult } from "./send.agent";
 import { logger } from "../../lib/logger";
 import { resolveOOOReturnDate } from "./reply.agent";
 import {
@@ -33,11 +34,31 @@ interface GeneratedFollowUp {
 type EngagementSignal = "OPENED" | "NOT_OPENED";
 
 type LeadOutcome =
-    | { status: "generated" }
+    | { status: "generated"; leadId: string }
     | { status: "skipped" }
     | { status: "errored"; reason: unknown };
 
-const ACTIVE_CAMPAIGN_STATUSES = ["QUEUED", "SENDING"];
+const ACTIVE_CAMPAIGN_STATUSES = ["QUEUED", "SENDING", "COMPLETED"];
+const FOLLOWUP_TERMINAL_LEAD_STATES = [
+    "DISQUALIFIED",
+    "SUPPRESSED",
+    "UNSUBSCRIBED",
+    "BOUNCED",
+    "COMPLAINT",
+    "SEQUENCE_STOPPED",
+    "MEETING_BOOKED",
+    "CONVERTED",
+    "FAILED_TERMINAL",
+] as const;
+
+export interface FollowUpAgentDeps {
+    now?: Date;
+    generateFollowUp?: typeof generateFollowUp;
+    generateBreakUpEmail?: typeof generateBreakUpEmail;
+    reviewFn?: typeof runReviewAgent;
+    dispatchFn?: (campaignId: string, deps?: SendAgentDeps) => Promise<SendAgentResult>;
+    sendAgentDeps?: SendAgentDeps;
+}
 const EXHAUSTION_RATE_THRESHOLD = 0.6;
 const OOO_FALLBACK_RETRY_DAYS = 7;
 const MAX_ORIGINAL_BODY_CHARS = 4000;
@@ -469,23 +490,30 @@ function buildPoppingInBump(params: {
     leadFirstName: string;
     companyName: string;
     senderCompanyHint: string;
+    unsubscribeFooter?: string;
 }): GeneratedFollowUp {
     const {
         originalSubject,
         leadFirstName,
         companyName,
         senderCompanyHint,
+        unsubscribeFooter,
     } = params;
 
     const threadedSubject = originalSubject.startsWith("Re:")
         ? originalSubject
         : `Re: ${originalSubject}`;
 
+    const footer =
+        unsubscribeFooter?.trim() ||
+        "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
+
     const body =
         `Hey ${leadFirstName}, wanted to quickly pop in and see if you've had a chance to read my email below.\n\n` +
         `I'd still love the opportunity to chat about how ${senderCompanyHint} can support ${companyName}. ` +
         `Do you have time over the next week or two to learn more? ` +
-        `Let me know what works for you and I'll send a calendar invite along accordingly.`;
+        `Let me know what works for you and I'll send a calendar invite along accordingly.\n\n` +
+        footer;
 
     return {
         subject: threadedSubject.slice(0, MAX_SUBJECT_CHARS),
@@ -496,12 +524,20 @@ function buildPoppingInBump(params: {
 
 export async function runFollowUpAgent(
     campaignId: string,
+    deps?: FollowUpAgentDeps,
 ): Promise<void> {
+    const now = deps?.now ?? new Date();
+    const generateFollowUpFn = deps?.generateFollowUp ?? generateFollowUp;
+    const generateBreakUpEmailFn = deps?.generateBreakUpEmail ?? generateBreakUpEmail;
+    const reviewFn = deps?.reviewFn ?? runReviewAgent;
+    const dispatchFn = deps?.dispatchFn ?? runSendAgent;
+
     const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
         include: {
             senderDomain: { select: { domain: true } },
             senderMailbox: { select: { emailAddress: true } },
+            senderMailboxes: { select: { emailAddress: true }, take: 1 },
         },
     });
 
@@ -524,88 +560,130 @@ export async function runFollowUpAgent(
 
     const senderDomain =
         campaign.senderDomain?.domain ??
-        campaign.senderMailbox?.emailAddress?.split("@")[1];
+        campaign.senderMailbox?.emailAddress?.split("@")[1] ??
+        campaign.senderMailboxes?.[0]?.emailAddress?.split("@")[1];
 
     const senderCompanyHint = senderDomain
         ? senderDomain.split(".")[0]
         : "my company";
 
     const crossSystemGuardCutoff = new Date(
-        Date.now() -
+        now.getTime() -
         CROSS_SYSTEM_SEND_COORDINATION_GUARD_HOURS *
         60 *
         60 *
         1000,
     );
 
-    const leads = await prisma.lead.findMany({
-        where: {
-            campaignId,
-            deletedAt: null,
-            emailStatus: { notIn: BLOCKED_EMAIL_STATUSES },
-            replies: {
-                none: {
-                    intent: { not: "OUT_OF_OFFICE" },
-                },
+    const [brandSettings, suppressions, candidateLeads] = await Promise.all([
+        prisma.brandSettings.findUnique({
+            where: { userId: campaign.createdById },
+            select: { unsubscribeText: true },
+        }),
+        prisma.suppression.findMany({
+            where: {
+                OR: [
+                    { userId: campaign.createdById },
+                    ...(campaign.orgId ? [{ orgId: campaign.orgId }] : []),
+                ],
             },
-            outreachMessages: {
-                none: {
-                    isFollowUp: true,
-                    deliveryState: {
-                        in: ["DRAFT", "QUEUED", "SENDING"],
+            select: { email: true, domain: true },
+        }),
+        prisma.lead.findMany({
+            where: {
+                campaignId,
+                deletedAt: null,
+                OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
+                emailStatus: { notIn: BLOCKED_EMAIL_STATUSES },
+                ...(campaign.catchAllPolicy === "SKIP" && { emailCatchAll: false }),
+                leadState: {
+                    notIn: [...FOLLOWUP_TERMINAL_LEAD_STATES],
+                },
+                replies: {
+                    none: {
+                        intent: { not: "OUT_OF_OFFICE" },
                     },
                 },
-            },
-            stepStatuses: {
-                none: {
-                    step: { channel: "EMAIL" },
-                    OR: [
-                        {
-                            status: {
-                                in: ["SCHEDULED", "EXECUTING"],
-                            },
+                outreachMessages: {
+                    none: {
+                        isFollowUp: true,
+                        deliveryState: {
+                            in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"],
                         },
-                        {
-                            status: "DONE",
-                            executedAt: {
-                                gte: crossSystemGuardCutoff,
+                    },
+                },
+                stepStatuses: {
+                    none: {
+                        step: { channel: "EMAIL" },
+                        OR: [
+                            {
+                                status: {
+                                    in: ["SCHEDULED", "EXECUTING"],
+                                },
                             },
+                            {
+                                status: "DONE",
+                                executedAt: {
+                                    gte: crossSystemGuardCutoff,
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+            include: {
+                outreachMessages: {
+                    where: {
+                        deliveryState: {
+                            in: ["SENT", "DELIVERED", "OPENED"],
                         },
-                    ],
+                    },
+                    orderBy: { sentAt: "asc" },
                 },
-            },
-        },
-        include: {
-            outreachMessages: {
-                where: {
-                    deliveryState: {
-                        in: ["SENT", "DELIVERED", "OPENED"],
+                signals: {
+                    orderBy: { confidence: "desc" },
+                    take: 20,
+                },
+                replies: {
+                    where: { intent: "OUT_OF_OFFICE" },
+                    orderBy: { createdAt: "desc" },
+                    take: 1,
+                    select: {
+                        id: true,
+                        body: true,
+                        oooReturnDate: true,
                     },
                 },
-                orderBy: { sentAt: "asc" },
-            },
-            signals: {
-                orderBy: { confidence: "desc" },
-                take: 20,
-            },
-            replies: {
-                where: { intent: "OUT_OF_OFFICE" },
-                orderBy: { createdAt: "desc" },
-                take: 1,
-                select: {
-                    id: true,
-                    body: true,
-                    oooReturnDate: true,
-                },
-            },
-            _count: {
-                select: {
-                    outreachMessages: {
-                        where: { isFollowUp: true },
+                _count: {
+                    select: {
+                        outreachMessages: {
+                            where: { isFollowUp: true },
+                        },
                     },
                 },
             },
-        },
+        }),
+    ]);
+
+    const suppressedEmails = new Set(
+        suppressions.map((s) => s.email?.toLowerCase()).filter((e): e is string => Boolean(e)),
+    );
+    const suppressedDomains = new Set(
+        suppressions.map((s) => s.domain?.toLowerCase()).filter((d): d is string => Boolean(d)),
+    );
+
+    const unsubscribeFooter =
+        brandSettings?.unsubscribeText?.trim() ||
+        "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
+
+    const leads = candidateLeads.filter((lead) => {
+        const email = lead.email?.toLowerCase() ?? "";
+        const domain = email.includes("@") ? email.split("@")[1] : "";
+        return (
+            email.includes("@") &&
+            !suppressedEmails.has(email) &&
+            !(domain && suppressedDomains.has(domain))
+        );
     });
 
     if (leads.length === 0) {
@@ -711,7 +789,7 @@ export async function runFollowUpAgent(
                                 : pacing.delayDays;
 
                         const effectiveCutoff = new Date(
-                            Date.now() -
+                            now.getTime() -
                             effectiveDelayDays *
                             24 *
                             60 *
@@ -760,7 +838,7 @@ export async function runFollowUpAgent(
                                 }
 
                                 const fallbackRetry = new Date(
-                                    Date.now() +
+                                    now.getTime() +
                                     OOO_FALLBACK_RETRY_DAYS *
                                     24 *
                                     60 *
@@ -768,7 +846,7 @@ export async function runFollowUpAgent(
                                     1000,
                                 );
                                 nextRetryAt =
-                                    (resolved && resolved > new Date())
+                                    (resolved && resolved > now)
                                         ? resolved
                                         : fallbackRetry;
 
@@ -786,7 +864,7 @@ export async function runFollowUpAgent(
 
                         if (
                             nextRetryAt &&
-                            nextRetryAt > new Date()
+                            nextRetryAt > now
                         ) {
                             return { status: "skipped" };
                         }
@@ -834,6 +912,7 @@ export async function runFollowUpAgent(
                                     companyName:
                                         lead.companyName,
                                     senderCompanyHint,
+                                    unsubscribeFooter,
                                 });
                         } else {
                             const [
@@ -892,7 +971,7 @@ export async function runFollowUpAgent(
                                 pacing.maxSteps
                             ) {
                                 followUp =
-                                    await generateBreakUpEmail(
+                                    await generateBreakUpEmailFn(
                                         {
                                             maxFollowUpSteps:
                                                 pacing.maxSteps,
@@ -922,7 +1001,7 @@ export async function runFollowUpAgent(
                                     );
                             } else {
                                 followUp =
-                                    await generateFollowUp({
+                                    await generateFollowUpFn({
                                         step,
                                         maxFollowUpSteps:
                                             pacing.maxSteps,
@@ -1051,7 +1130,7 @@ export async function runFollowUpAgent(
                             "[followup.agent] Follow-up created, pending review",
                         );
 
-                        return { status: "generated" };
+                        return { status: "generated", leadId: lead.id };
                     } catch (error) {
                         logger.error(
                             {
@@ -1214,8 +1293,18 @@ export async function runFollowUpAgent(
     }
 
     if (generated > 0) {
-        await runReviewAgent(campaignId, {
+        const generatedLeadIds = outcomes
+            .filter((o): o is { status: "generated"; leadId: string } => o.status === "generated")
+            .map((o) => o.leadId);
+
+        await reviewFn(campaignId, {
             followUpPass: true,
+            scopeToLeadIds: generatedLeadIds,
+        });
+
+        await dispatchFn(campaignId, {
+            ...(deps?.sendAgentDeps ?? {}),
+            followUpOnly: campaign.status === "COMPLETED",
         });
     }
 }

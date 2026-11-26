@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { AuthLayoutShell } from "@/app/components/AuthLayoutShell";
 
 export const metadata: Metadata = {
-    title: "Create account — ScoutSend",
+    title: "Create account",
     description: "Scout every lead. Send with precision.",
 };
 

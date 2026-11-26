@@ -1,6 +1,7 @@
 import { prisma } from "../../lib/prisma";
 import { logger } from "../../lib/logger";
 import { callGemini, extractJSON, MODELS } from "../gemini/gemini.client";
+import { assertPublicHttpUrl } from "../../lib/url-safety";
 
 const MIN_SEEDS = 2;
 const MAX_SEEDS = 5;
@@ -90,8 +91,9 @@ Example format: ["https://stripe.com", "https://twilio.com"]`,
     const valid = await Promise.all(
         urls.slice(0, MAX_SEEDS).map(async (url) => {
             try {
-                const r = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(4000) });
-                return r.ok ? url : null;
+                const validated = await assertPublicHttpUrl(url);
+                const r = await fetch(validated.toString(), { method: "HEAD", signal: AbortSignal.timeout(4000) });
+                return r.ok ? validated.toString() : null;
             } catch {
                 return null;
             }
@@ -125,7 +127,11 @@ export async function resolveLookalikeSeeds(campaignId: string): Promise<{
     const seen = new Set<string>();
 
     const addUrls = (list: string[]) => {
-        for (const url of list) {
+        for (const rawUrl of list) {
+            if (!rawUrl || typeof rawUrl !== "string") continue;
+            const trimmed = rawUrl.trim();
+            if (!trimmed) continue;
+            const url = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
             const normalised = url.toLowerCase().replace(/\/$/, "");
             if (!seen.has(normalised)) {
                 seen.add(normalised);

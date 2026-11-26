@@ -22,11 +22,6 @@ export const physicalLeadSelect = {
   linkedinUrl: true,
   department: true,
   seniority: true,
-  location: true,
-  country: true,
-  city: true,
-  state: true,
-  timezone: true,
   emailStatus: true,
   emailSource: true,
   emailVerified: true,
@@ -34,21 +29,18 @@ export const physicalLeadSelect = {
   qualificationReason: true,
   recommendedAction: true,
   pipelineStage: true,
-  status: true,
   source: true,
   enrichmentData: true,
-  enrichmentAttempts: true,
   lastEnrichedAt: true,
   breakdownScores: true,
   domain: true,
   externalId: true,
   competitorSignal: true,
   competitorTech: true,
-  customAttributes: true,
   createdAt: true,
   updatedAt: true,
   deletedAt: true,
-};
+} satisfies Prisma.LeadSelect;
 
 export async function createLead(data: z.infer<typeof createLeadSchema>) {
   const campaign = await prisma.campaign.findUnique({

@@ -2,6 +2,7 @@ import {
   buildClickTrackingUrl,
   buildOpenTrackingPixelUrl,
   generateUnsubscribeToken,
+  isPublicEmailUrl,
   isRedirectableUrl,
 } from "./emailTracking";
 
@@ -69,6 +70,11 @@ function safeUrl(value?: string | null): string | null {
   return value;
 }
 
+function safePublicBaseUrl(value?: string | null): string | null {
+  if (!value || !isPublicEmailUrl(value)) return null;
+  return value;
+}
+
 function normalizeBaseUrl(value: string): string {
   return value.replace(/\/+$/, "");
 }
@@ -79,14 +85,14 @@ function safeCssValue(value: string, fallback: string): string {
 }
 
 function buildUnsubscribeUrl(messageId?: string): string | null {
-  const appUrl = safeUrl(process.env.APP_URL);
+  const appUrl = safePublicBaseUrl(process.env.APP_URL);
 
   if (!appUrl || !messageId) return null;
 
   const token = generateUnsubscribeToken(messageId);
   const base = normalizeBaseUrl(appUrl);
 
-  return `${base}/webhook/unsubscribe/${encodeURIComponent(
+  return `${base}/webhooks/unsubscribe/${encodeURIComponent(
     token
   )}?mid=${encodeURIComponent(messageId)}`;
 }
@@ -159,18 +165,25 @@ function buildBody(brand: BrandConfig, content: EmailContent): string {
   const fontFamily = safeCssValue(brand.fontFamily, "Arial, sans-serif");
   const logoUrl = safeUrl(brand.logoUrl);
 
-  const bodyParagraphs = content.body
+  const cleanBody = stripEmbeddedUnsubscribe(content.body);
+  const cleanClosing = stripEmbeddedUnsubscribe(content.closing);
+
+  const bodyParagraphs = (cleanBody || content.body)
     .split(/\r?\n\r?\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
     .map(
       (paragraph) =>
         `<p style="font-family:${fontFamily};font-size:15px;color:${textColour};margin:0 0 16px;line-height:1.75">${nl2br(
-          paragraph.trim()
+          paragraph
         )}</p>`
     )
     .join("");
 
-  const ctaBlock = ctaUrl
-    ? `
+  const hasCtaText = content.ctaText.trim().length > 0;
+  const ctaBlock =
+    ctaUrl && hasCtaText
+      ? `
       <!--[if mso]>
       <v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word"
         href="${escapeHtml(
@@ -198,26 +211,38 @@ function buildBody(brand: BrandConfig, content: EmailContent): string {
       </table>
       <!--<![endif]-->
     `
+      : "";
+
+  const greetingBlock = content.greeting.trim()
+    ? `<p style="font-family:${fontFamily};font-size:16px;color:${textColour};margin:0 0 20px;line-height:1.6">
+        ${nl2br(content.greeting)}
+      </p>`
+    : "";
+
+  const openingBlock = content.opening.trim()
+    ? `<p style="font-family:${fontFamily};font-size:16px;color:${textColour};margin:0 0 16px;line-height:1.6;font-weight:500">
+        ${nl2br(content.opening)}
+      </p>`
+    : "";
+
+  const closingBlock = cleanClosing.trim()
+    ? `<p style="font-family:${fontFamily};font-size:15px;color:${textColour};margin:0 0 24px;line-height:1.6">
+        ${nl2br(cleanClosing)}
+      </p>`
     : "";
 
   return `
   <tr>
     <td style="background-color:${backgroundColour};padding:40px 40px 32px">
-      <p style="font-family:${fontFamily};font-size:16px;color:${textColour};margin:0 0 20px;line-height:1.6">
-        ${nl2br(content.greeting)}
-      </p>
+      ${greetingBlock}
 
-      <p style="font-family:${fontFamily};font-size:16px;color:${textColour};margin:0 0 16px;line-height:1.6;font-weight:500">
-        ${nl2br(content.opening)}
-      </p>
+      ${openingBlock}
 
       ${bodyParagraphs}
 
       ${ctaBlock}
 
-      <p style="font-family:${fontFamily};font-size:15px;color:${textColour};margin:0 0 24px;line-height:1.6">
-        ${nl2br(content.closing)}
-      </p>
+      ${closingBlock}
 
       <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px">
         <tr>
@@ -285,6 +310,19 @@ function lightenHex(hex: string, ratio: number): string {
     .padStart(2, "0")}${lb.toString(16).padStart(2, "0")}`;
 }
 
+const FALLBACK_REPLY_UNSUBSCRIBE_TEXT =
+  "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
+
+function resolveVisibleUnsubscribeText(
+  brand: BrandConfig,
+  unsubscribeUrl: string | null,
+): string {
+  if (!unsubscribeUrl && brand.unsubscribeText === DEFAULT_BRAND.unsubscribeText) {
+    return FALLBACK_REPLY_UNSUBSCRIBE_TEXT;
+  }
+  return brand.unsubscribeText;
+}
+
 function buildFooter(
   brand: BrandConfig,
   unsubscribeUrl: string | null
@@ -300,17 +338,18 @@ function buildFooter(
   );
   const primaryColour = safeCssValue(brand.primaryColour, "#1a1a2e");
   const hasSocial = Boolean(linkedinUrl || facebookUrl || twitterUrl);
+  const visibleUnsubscribeText = resolveVisibleUnsubscribeText(brand, unsubscribeUrl);
 
   const unsubscribeBlock = unsubscribeUrl
     ? `<p style="font-family:${fontFamily};font-size:11px;color:#888888;margin:0;text-align:center;line-height:1.5">
         <a href="${escapeHtml(
       unsubscribeUrl
     )}" style="color:#888888">${escapeHtml(
-      brand.unsubscribeText
+      visibleUnsubscribeText
     )}</a>
       </p>`
     : `<p style="font-family:${fontFamily};font-size:11px;color:#888888;margin:0;text-align:center;line-height:1.5">
-        ${escapeHtml(brand.unsubscribeText)}
+        ${escapeHtml(visibleUnsubscribeText)}
       </p>`;
 
   return `
@@ -373,7 +412,7 @@ function buildFooter(
 }
 
 const UNSUBSCRIBE_PATTERN =
-  /\n?(?:---+\s*)?\n?(?:To unsubscribe[^\n]*\n?(?:https?:\/\/\S+)?|Reply\s+['"]?unsubscribe['"]?[^\n]*)\n?/gi;
+  /\n?(?:---+\s*)?\n?(?:(?:You received this email[^\n]*\n?)?(?:To unsubscribe[^\n]*\n?(?:https?:\/\/\S+)?|Reply\s+['"]?unsubscribe['"]?[^\n]*))\n?/gi;
 
 function stripEmbeddedUnsubscribe(text: string): string {
   return text.replace(UNSUBSCRIBE_PATTERN, "").trim();
@@ -417,12 +456,13 @@ function buildPlainHtml(
     .filter(Boolean)
     .join("\n");
 
+  const visibleUnsubscribeText = resolveVisibleUnsubscribeText(brand, unsubscribeUrl);
   const unsubscribeBlock = unsubscribeUrl
     ? `<p style="font-size:11px;color:#888888;margin-top:24px"><a href="${escapeHtml(
       unsubscribeUrl
     )}" style="color:#888888">Unsubscribe</a></p>`
     : `<p style="font-size:11px;color:#888888;margin-top:24px">${escapeHtml(
-      brand.unsubscribeText
+      visibleUnsubscribeText
     )}</p>`;
 
   return `<!DOCTYPE html>
@@ -462,7 +502,9 @@ function buildPlainText(
     shouldIncludeCtaText ? content.ctaText : null,
     cleanClosing,
     brand.senderName,
-    unsubscribeUrl ? `Unsubscribe: ${unsubscribeUrl}` : brand.unsubscribeText,
+    unsubscribeUrl
+      ? `Unsubscribe: ${unsubscribeUrl}`
+      : resolveVisibleUnsubscribeText(brand, null),
   ]
     .filter(
       (line): line is string =>
@@ -483,7 +525,7 @@ function wrapLinks(
       : `https://${customDomain}`
     : process.env.TRACKING_DOMAIN ?? process.env.APP_URL;
 
-  const safeTrackingDomain = safeUrl(trackingDomain);
+  const safeTrackingDomain = safePublicBaseUrl(trackingDomain);
 
   if (!safeTrackingDomain || !messageId) return html;
 
@@ -579,10 +621,6 @@ export function renderEmailTemplate(
     };
   }
 
-  const primaryColour = safeCssValue(
-    brand.primaryColour,
-    "#1a1a2e"
-  );
   const backgroundColour = safeCssValue(
     brand.backgroundColour,
     "#f4f4f7"
@@ -630,34 +668,33 @@ export function renderEmailTemplate(
 </body>
 </html>`;
 
+  const cleanBrandedBody = stripEmbeddedUnsubscribe(content.body) || content.body;
+  const cleanBrandedClosing = stripEmbeddedUnsubscribe(content.closing);
+  const brandedCtaLine =
+    content.ctaText.trim() && safeUrl(content.ctaUrl)
+      ? `${content.ctaText}: ${content.ctaUrl}`
+      : null;
+
   const text = [
     content.greeting,
-    "",
     content.opening,
-    "",
-    content.body,
-    "",
-    content.ctaText && content.ctaUrl
-      ? `${content.ctaText}: ${content.ctaUrl}`
-      : content.ctaText,
-    "",
-    content.closing,
-    "",
+    cleanBrandedBody,
+    brandedCtaLine,
+    cleanBrandedClosing,
     "—",
     brand.senderName,
     brand.senderTitle ?? "",
     brand.companyName,
     brand.website ?? "",
     brand.senderPhone ?? "",
-    "",
-    brand.unsubscribeText,
+    resolveVisibleUnsubscribeText(brand, unsubscribeUrl),
     ...(unsubscribeUrl ? [unsubscribeUrl] : []),
   ]
     .filter(
       (line): line is string =>
-        line !== null && line !== undefined
+        line !== null && line !== undefined && line.trim() !== ""
     )
-    .join("\n");
+    .join("\n\n");
 
   return {
     html: enableClickTracking

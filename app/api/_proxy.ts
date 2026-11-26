@@ -4,6 +4,19 @@ import { getClientIp } from "./users/utils";
 
 export const API_BASE = process.env.INTERNAL_API_URL ?? "http://localhost:8080";
 
+/** Preserve every Set-Cookie header returned by Express instead of comma-joining them via headers.get(). */
+export function forwardSetCookies(upstreamRes: Response, response: NextResponse): void {
+    const setCookies = upstreamRes.headers.getSetCookie();
+    for (const cookie of setCookies) {
+        response.headers.append("Set-Cookie", cookie);
+    }
+}
+
+export function forwardCsrfHeader(req: Request): Record<string, string> {
+    const csrfHeader = req.headers.get("x-csrf-protection");
+    return csrfHeader ? { "X-CSRF-Protection": csrfHeader } : {};
+}
+
 const TIMEOUT_MS = 15_000;
 const RETRY_DELAY_MS = 300;
 
@@ -24,16 +37,51 @@ async function doFetch(upstreamUrl: string, init: RequestInit, token?: string): 
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     const clientIp = await getClientIp();
     try {
+        const incomingHeaders = new Headers(init?.headers);
+        const incomingAuth = incomingHeaders.get("authorization") || incomingHeaders.get("Authorization");
+        const hasValidIncomingAuth =
+            typeof incomingAuth === "string" &&
+            incomingAuth.trim().length > 7 &&
+            incomingAuth.trim() !== "Bearer" &&
+            incomingAuth.trim() !== "Bearer undefined" &&
+            incomingAuth.trim() !== "Bearer null";
+
+        const effectiveAuth = hasValidIncomingAuth
+            ? incomingAuth
+            : (token ? `Bearer ${token}` : undefined);
+
+        const mergedHeaders: Record<string, string> = {
+            "X-Requested-With": "XMLHttpRequest",
+            ...(init?.body != null ? { "Content-Type": "application/json" } : {}),
+            ...(clientIp ? { "X-Forwarded-For": clientIp } : {}),
+        };
+
+        if (init?.headers) {
+            if (init.headers instanceof Headers) {
+                init.headers.forEach((v, k) => {
+                    if (k.toLowerCase() !== "authorization") mergedHeaders[k] = v;
+                });
+            } else if (Array.isArray(init.headers)) {
+                for (const [k, v] of init.headers) {
+                    if (k.toLowerCase() !== "authorization") mergedHeaders[k] = v;
+                }
+            } else {
+                for (const [k, v] of Object.entries(init.headers)) {
+                    if (k.toLowerCase() !== "authorization" && typeof v === "string") {
+                        mergedHeaders[k] = v;
+                    }
+                }
+            }
+        }
+
+        if (effectiveAuth) {
+            mergedHeaders["Authorization"] = effectiveAuth;
+        }
+
         return await fetch(upstreamUrl, {
             ...init,
             signal: controller.signal,
-            headers: {
-                "X-Requested-With": "XMLHttpRequest",
-                ...(init?.body != null ? { "Content-Type": "application/json" } : {}),
-                ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                ...(clientIp ? { "X-Forwarded-For": clientIp } : {}),
-                ...(init?.headers ?? {}),
-            },
+            headers: mergedHeaders,
             cache: "no-store",
         });
     } finally {

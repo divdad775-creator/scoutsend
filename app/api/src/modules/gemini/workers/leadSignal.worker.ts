@@ -7,7 +7,7 @@ import { wireWorkerEvents } from "../worker-runtime";
 import { logger } from "../../../lib/logger";
 import { parseJobData } from "../../../lib/job-validation";
 import { enrichThenScore } from "../enrichToScore";
-import { runResearchAgent } from "../gemini.agent";
+import { runProspectResearchAgent } from "../gemini.agent";
 import { runGenerateAgent } from "../generate.agent";
 import { runReviewAgent } from "../review.agent";
 
@@ -80,7 +80,7 @@ async function processJob(job: import("bullmq").Job) {
           return { leadId, skipped: true, reason: "below_threshold" };
         }
 
-        await withTimeout(runResearchAgent(campaignId, leadId), AGENT_TIMEOUT_MS);
+        await withTimeout(runProspectResearchAgent(campaignId, leadId), AGENT_TIMEOUT_MS);
         await withTimeout(runGenerateAgent(campaignId), AGENT_TIMEOUT_MS);
         await withTimeout(runReviewAgent(campaignId, { followUpPass: true }), AGENT_TIMEOUT_MS);
 

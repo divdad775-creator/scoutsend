@@ -4,14 +4,29 @@ import { prisma } from "../../lib/prisma";
 import { logger } from "../../lib/logger";
 import { runLeadScoringAgent } from "./lead-scoring.agent";
 
-const HIGH_VALUE_SIGNAL_TYPES = new Set([
-    "FUNDING",
-    "HIRING",
-    "INTENT",
-    "TECH_ADOPTION",
-    "LEADERSHIP_CHANGE",
-    "EXPANSION",
-]);
+const HIGH_VALUE_SIGNAL_TYPES: SignalType[] = [
+    SignalType.FUNDING_SIGNAL,
+    SignalType.HIRING_SIGNAL,
+    SignalType.INTENT_SIGNAL,
+    SignalType.TECH_SIGNAL,
+    SignalType.GROWTH_SIGNAL,
+];
+
+const SIGNAL_TYPE_ALIASES: Record<string, SignalType> = {
+    FUNDING: SignalType.FUNDING_SIGNAL,
+    FUNDING_SIGNAL: SignalType.FUNDING_SIGNAL,
+    HIRING: SignalType.HIRING_SIGNAL,
+    HIRING_SIGNAL: SignalType.HIRING_SIGNAL,
+    INTENT: SignalType.INTENT_SIGNAL,
+    INTENT_SIGNAL: SignalType.INTENT_SIGNAL,
+    TECH: SignalType.TECH_SIGNAL,
+    TECH_ADOPTION: SignalType.TECH_SIGNAL,
+    TECH_SIGNAL: SignalType.TECH_SIGNAL,
+    GROWTH: SignalType.GROWTH_SIGNAL,
+    LEADERSHIP_CHANGE: SignalType.GROWTH_SIGNAL,
+    EXPANSION: SignalType.GROWTH_SIGNAL,
+    GROWTH_SIGNAL: SignalType.GROWTH_SIGNAL,
+};
 
 const SIGNAL_COOLDOWN_MS = 6 * 60 * 60_000;
 const SINGLE_SIGNAL_CONFIDENCE_THRESHOLD = 0.80;
@@ -37,14 +52,15 @@ interface IngestSignalParams {
  */
 export async function ingestLeadSignal(params: IngestSignalParams): Promise<void> {
     const { leadId, signalType, confidence } = params;
+    const normalizedSignalType = SIGNAL_TYPE_ALIASES[signalType.toUpperCase()];
 
-    if (!HIGH_VALUE_SIGNAL_TYPES.has(signalType)) {
+    if (!normalizedSignalType) {
         return;
     }
 
     if (confidence < CORROBORATED_SIGNAL_CONFIDENCE_THRESHOLD) {
         logger.debug(
-            { leadId, signalType, confidence },
+            { leadId, signalType: normalizedSignalType, confidence },
             "[signal-ingestion.agent] Low confidence signal skipped"
         );
         return;
@@ -74,7 +90,7 @@ export async function ingestLeadSignal(params: IngestSignalParams): Promise<void
             },
             signals: {
                 where: {
-                    signalType: { in: Array.from(HIGH_VALUE_SIGNAL_TYPES) as SignalType[] },
+                    signalType: { in: HIGH_VALUE_SIGNAL_TYPES },
                     createdAt: { gte: new Date(Date.now() - 48 * 60 * 60_000) },
                 },
                 select: { signalType: true, confidence: true },
@@ -89,7 +105,7 @@ export async function ingestLeadSignal(params: IngestSignalParams): Promise<void
 
     if (NON_OUTREACH_PIPELINE_STAGES.has(lead.pipelineStage) || lead.recommendedAction === "DISQUALIFY") {
         logger.debug(
-            { leadId, signalType, pipelineStage: lead.pipelineStage },
+            { leadId, signalType: normalizedSignalType, pipelineStage: lead.pipelineStage },
             "[signal-ingestion.agent] Lead in non-outreach stage — skipping acceleration"
         );
         return;
@@ -97,14 +113,14 @@ export async function ingestLeadSignal(params: IngestSignalParams): Promise<void
 
     if (lead.outreachMessages.length > 0) {
         logger.debug(
-            { leadId, signalType },
+            { leadId, signalType: normalizedSignalType },
             "[signal-ingestion.agent] Lead already has outreach — skipping acceleration"
         );
         return;
     }
 
     const existingCorroboratingSignals = lead.signals.filter(
-        (s) => s.signalType !== signalType && s.confidence >= CORROBORATED_SIGNAL_CONFIDENCE_THRESHOLD
+        (s) => s.signalType !== normalizedSignalType && s.confidence >= CORROBORATED_SIGNAL_CONFIDENCE_THRESHOLD
     );
     const isCorroborated = existingCorroboratingSignals.length > 0;
 
@@ -204,7 +220,7 @@ export async function ingestLeadSignal(params: IngestSignalParams): Promise<void
 
 export async function ingestSignalBatch(signals: IngestSignalParams[]): Promise<void> {
     const highValue = signals.filter(
-        (s) => HIGH_VALUE_SIGNAL_TYPES.has(s.signalType) && s.confidence >= 0.6
+        (s) => Boolean(SIGNAL_TYPE_ALIASES[s.signalType.toUpperCase()]) && s.confidence >= 0.6
     );
 
     if (highValue.length === 0) return;

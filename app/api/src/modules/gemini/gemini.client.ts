@@ -702,3 +702,33 @@ export async function embedText(text: string): Promise<number[]> {
   );
   return result.embedding.values;
 }
+
+const EMBED_BATCH_LIMIT = 100;
+
+export async function embedTexts(texts: string[]): Promise<number[][]> {
+  if (texts.length === 0) return [];
+  const model = genAI.getGenerativeModel({ model: EMBED_MODEL });
+  const vectors: number[][] = [];
+
+  for (let i = 0; i < texts.length; i += EMBED_BATCH_LIMIT) {
+    const chunk = texts.slice(i, i + EMBED_BATCH_LIMIT);
+    const result = await withGeminiRetry(
+      EMBED_MODEL,
+      (timeoutMs) =>
+        withTimeout(
+          model.batchEmbedContents({
+            requests: chunk.map((t) => ({
+              content: { role: "user", parts: [{ text: t.slice(0, 8_000) }] },
+            })),
+          }),
+          timeoutMs,
+          "embedTexts",
+        ),
+    );
+    for (const emb of result.embeddings ?? []) {
+      vectors.push(emb.values ?? []);
+    }
+  }
+
+  return vectors;
+}

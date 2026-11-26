@@ -1,5 +1,8 @@
 import { callGemini, extractJSON, MODELS } from "@/app/api/src/modules/gemini/gemini.client";
 import { logger } from "@/app/api/src/lib/logger";
+import { ApiKeyVault } from "@/app/api/src/lib/key-manager";
+
+const apolloEnrichVault = new ApiKeyVault("apollo-lookalike-enrich", "APOLLO_API_KEYS");
 
 export interface CompanySignals {
     valueProposition: string;
@@ -227,10 +230,21 @@ interface ApolloEnrichOrg {
     primary_domain?: string;
 }
 
-async function fetchApolloEnrichment(domain: string, apiKey: string): Promise<ApolloEnrichOrg | null> {
+async function fetchApolloEnrichment(domain: string): Promise<ApolloEnrichOrg | null> {
     let lastErr: Error | null = null;
 
     for (let attempt = 1; attempt <= APOLLO_ENRICH_MAX_RETRIES; attempt++) {
+        let apiKey: string;
+        try {
+            apiKey = await apolloEnrichVault.acquireKey();
+        } catch {
+            apiKey = process.env.APOLLO_API_KEY ?? "";
+        }
+        if (!apiKey) {
+            logger.warn("[lookalike.enrich] No Apollo API key configured — skipping Apollo enrichment");
+            return null;
+        }
+
         let res: Response;
         try {
             res = await fetch(
@@ -257,6 +271,7 @@ async function fetchApolloEnrichment(domain: string, apiKey: string): Promise<Ap
         }
 
         if (res.status === 429 || res.status >= 500) {
+            await apolloEnrichVault.reportFailure(apiKey, res.status).catch(() => null);
             if (attempt < APOLLO_ENRICH_MAX_RETRIES) {
                 logger.warn(
                     { domain, status: res.status, attempt },
@@ -271,6 +286,7 @@ async function fetchApolloEnrichment(domain: string, apiKey: string): Promise<Ap
         }
 
         if (!res.ok) {
+            await apolloEnrichVault.reportFailure(apiKey, res.status).catch(() => null);
             logger.warn({ domain, status: res.status }, "[lookalike.enrich] Apollo enrich non-OK");
             return null;
         }
@@ -287,13 +303,7 @@ export async function enrichCompanyViaApollo(
     domain: string,
     metadata: { campaignId?: string; url?: string } = {}
 ): Promise<CompanySignals | null> {
-    const apiKey = process.env.APOLLO_API_KEY;
-    if (!apiKey) {
-        logger.warn("[lookalike.enrich] APOLLO_API_KEY not set — skipping Apollo enrichment");
-        return null;
-    }
-
-    const org = await fetchApolloEnrichment(domain, apiKey);
+    const org = await fetchApolloEnrichment(domain);
 
     if (!org || (!org.name && !org.short_description && !org.long_description)) {
         logger.info({ domain }, "[lookalike.enrich] Apollo returned empty record");

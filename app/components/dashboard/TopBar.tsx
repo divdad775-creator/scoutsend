@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import React, { Fragment, useState, useEffect, type ReactNode } from "react";
+import React, { Fragment, type ReactNode } from "react";
+import { useUser } from "@/app/context/UserContext";
+import { NotificationPopover } from "./NotificationPopover";
 
 interface Breadcrumb {
     label: string;
@@ -33,6 +35,16 @@ const SETTINGS_TABS: SettingsTab[] = [
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                 <circle cx="12" cy="7" r="4" />
+            </svg>
+        ),
+    },
+    {
+        href: "/dashboard/settings/billing",
+        label: "Billing",
+        icon: (
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2" y="5" width="20" height="14" rx="2" />
+                <line x1="2" y1="10" x2="22" y2="10" />
             </svg>
         ),
     },
@@ -117,17 +129,10 @@ const SETTINGS_TABS: SettingsTab[] = [
 
 export function TopBar({ title, subtitle, breadcrumbs, actions, campaignBadge }: TopBarProps) {
     const pathname = usePathname();
-    const [role, setRole] = useState<string | null>(null);
+    const user = useUser();
+    const role = user?.role ?? null;
 
     const isSettings = pathname.startsWith("/dashboard/settings");
-
-    useEffect(() => {
-        if (!isSettings) return;
-        fetch("/api/auth/me")
-            .then((r) => (r.ok ? r.json() : null))
-            .then((data) => { if (data?.role) setRole(data.role); })
-            .catch(() => {});
-    }, [isSettings]);
 
     const visibleTabs = SETTINGS_TABS.filter((t) => {
         if (t.adminOnly) return role === "ADMIN";
@@ -142,7 +147,7 @@ export function TopBar({ title, subtitle, breadcrumbs, actions, campaignBadge }:
                 <div className="flex items-center justify-between pl-14 lg:pl-6 pr-6 pt-3.5 pb-1 flex-1 min-w-0">
                     <div className="min-w-0">
                         <h1 className="text-sm font-semibold font-display text-[var(--text-primary)] leading-none truncate">
-                            Settings
+                            {title && title !== "Settings" ? `Settings · ${title}` : "Settings"}
                         </h1>
                         {subtitle && (
                             <p className="text-[11px] text-[var(--text-muted)] mt-1 truncate">
@@ -151,6 +156,7 @@ export function TopBar({ title, subtitle, breadcrumbs, actions, campaignBadge }:
                         )}
                     </div>
                     <div className="flex items-center gap-2 flex-shrink-0">
+                        <NotificationPopover />
                         {actions}
                     </div>
                 </div>
@@ -243,15 +249,7 @@ export function TopBar({ title, subtitle, breadcrumbs, actions, campaignBadge }:
             </div>
 
             <div className="flex items-center gap-2 flex-shrink-0">
-                <button
-                    aria-label="Notifications"
-                    className="relative flex items-center justify-center w-9 h-9 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
-                >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                        <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                    </svg>
-                </button>
+                <NotificationPopover />
                 {actions}
             </div>
         </header>

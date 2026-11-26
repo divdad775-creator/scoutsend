@@ -33,3 +33,8 @@ yarn-error.log*
 Thumbs.db
 *.zip
 *.tar.gz
+
+# Scratch & env backups
+.tmp-*
+.env.backup*
+.env.*.bak

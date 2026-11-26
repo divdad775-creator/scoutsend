@@ -14,6 +14,7 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
     ({ label, error, helperText, leftIcon, rightIcon, className = "", id: customId, ...props }, ref) => {
         const generatedId = useId();
         const id = customId || generatedId;
+        const descId = error ? `${id}-error` : helperText ? `${id}-helper` : undefined;
 
         return (
             <div className="w-full flex flex-col gap-1.5">
@@ -34,6 +35,8 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
                     <input
                         ref={ref}
                         id={id}
+                        aria-invalid={Boolean(error)}
+                        aria-describedby={descId}
                         className={`w-full h-10 bg-[var(--surface)] border rounded-lg text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none transition-all ${
                             leftIcon ? "pl-9" : "pl-3"
                         } ${rightIcon ? "pr-9" : "pr-3"} ${
@@ -56,9 +59,9 @@ export const Input = React.forwardRef<HTMLInputElement, InputProps>(
                     )}
                 </div>
                 {error ? (
-                    <p className="text-xs text-[var(--danger)]">{error}</p>
+                    <p id={`${id}-error`} role="alert" className="text-xs text-[var(--danger-text)]">{error}</p>
                 ) : helperText ? (
-                    <p className="text-xs text-[var(--text-muted)]">{helperText}</p>
+                    <p id={`${id}-helper`} className="text-xs text-[var(--text-muted)]">{helperText}</p>
                 ) : null}
             </div>
         );

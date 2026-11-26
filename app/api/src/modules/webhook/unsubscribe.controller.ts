@@ -71,7 +71,7 @@ export async function handleUnsubscribe(
     return;
   }
 
-  const confirmAction = `/webhook/unsubscribe/${encodeURIComponent(token)}/confirm?mid=${encodeURIComponent(mid)}`;
+  const confirmAction = `/webhooks/unsubscribe/${encodeURIComponent(token)}/confirm?mid=${encodeURIComponent(mid)}`;
 
   res.status(200).send(`
     <!DOCTYPE html>

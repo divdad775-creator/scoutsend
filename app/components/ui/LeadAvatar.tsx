@@ -1,10 +1,10 @@
 const AVATAR_PALETTE = [
-    "bg-blue-50 text-blue-700",
-    "bg-violet-50 text-violet-700",
-    "bg-orange-50 text-orange-700",
-    "bg-pink-50 text-pink-700",
-    "bg-emerald-50 text-emerald-700",
-    "bg-slate-100 text-slate-700",
+    "bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300",
+    "bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300",
+    "bg-orange-50 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300",
+    "bg-pink-50 text-pink-700 dark:bg-pink-950/60 dark:text-pink-300",
+    "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300",
+    "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
 ] as const;
 
 function hashString(value: string): number {

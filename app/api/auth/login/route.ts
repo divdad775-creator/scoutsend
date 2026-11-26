@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isRateLimited, getClientIp } from "@/app/api/src/lib/rateLimit";
 
-import { API_BASE } from "../../_proxy";
+import { API_BASE, forwardSetCookies } from "../../_proxy";
 
 export async function POST(req: NextRequest) {
     try {
@@ -24,10 +24,7 @@ export async function POST(req: NextRequest) {
         const data = await res.json();
         const response = NextResponse.json(data, { status: res.status });
 
-        const setCookie = res.headers.get("set-cookie");
-        if (setCookie) {
-            response.headers.set("set-cookie", setCookie);
-        }
+        forwardSetCookies(res, response);
 
         return response;
     } catch {

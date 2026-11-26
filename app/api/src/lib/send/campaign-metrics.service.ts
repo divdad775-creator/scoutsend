@@ -37,7 +37,7 @@ export async function getCampaignForensicMetrics(campaignId: string): Promise<Ca
   const computedAt = new Date().toISOString();
 
   const intents = await prisma.sendIntent.findMany({
-    where: { campaignId },
+    where: { campaignId, targetType: "OUTREACH_MESSAGE" },
     select: { status: true },
   });
 
@@ -55,6 +55,7 @@ export async function getCampaignForensicMetrics(campaignId: string): Promise<Ca
   for (const intent of intents) {
     switch (intent.status) {
       case "ACCEPTED":
+      case "SENT":
         breakdown.accepted++;
         break;
       case "FAILED":
@@ -66,9 +67,14 @@ export async function getCampaignForensicMetrics(campaignId: string): Promise<Ca
       case "DISPATCHING":
         breakdown.dispatching++;
         break;
-      case "UNKNOWN":
-        breakdown.unknown++;
+      case "RECONCILING":
+        breakdown.reconciling++;
         break;
+      case "HUMAN_REVIEW":
+      case "UNRESOLVED":
+        breakdown.manualReview++;
+        break;
+      case "UNKNOWN":
       default:
         breakdown.unknown++;
         break;

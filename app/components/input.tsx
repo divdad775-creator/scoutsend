@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+
 interface InputFieldProps {
     id: string;
     label: string;
@@ -27,18 +29,23 @@ export function InputField({
     rightSlot,
     valid,
 }: InputFieldProps) {
-    const borderColor = error
-        ? "var(--danger-border)"
-        : valid
-            ? "var(--success-border)"
-            : "var(--border)";
+    const [focused, setFocused] = useState(false);
+
+    const borderColor = focused
+        ? "var(--border-red)"
+        : error
+            ? "var(--danger-border)"
+            : valid
+                ? "var(--success-border)"
+                : "var(--border)";
 
     const focusShadow = "0 0 0 3px var(--red-glow)";
     const validShadow = "0 0 0 3px var(--success-bg)";
     const errorShadow = "0 0 0 3px var(--danger-bg)";
     const restShadow = "none";
 
-    const currentShadow = error ? errorShadow : valid ? validShadow : restShadow;
+    const currentShadow = focused ? focusShadow : error ? errorShadow : valid ? validShadow : restShadow;
+    const errorId = `${id}-error`;
 
     return (
         <div>
@@ -64,8 +71,14 @@ export function InputField({
                     placeholder={placeholder}
                     value={value}
                     onChange={(e) => onChange(e.target.value)}
-                    onBlur={onBlur}
+                    onFocus={() => setFocused(true)}
+                    onBlur={() => {
+                        setFocused(false);
+                        onBlur?.();
+                    }}
                     autoComplete={autoComplete}
+                    aria-invalid={Boolean(error)}
+                    aria-describedby={error ? errorId : undefined}
                     style={{
                         width: "100%",
                         height: 44,
@@ -80,20 +93,12 @@ export function InputField({
                         transition: "border-color 0.2s, box-shadow 0.2s",
                         boxShadow: currentShadow,
                     }}
-                    onFocus={(e) => {
-                        e.currentTarget.style.borderColor = "var(--border-red)";
-                        e.currentTarget.style.boxShadow = focusShadow;
-                    }}
-                    onBlurCapture={(e) => {
-                        e.currentTarget.style.borderColor = borderColor;
-                        e.currentTarget.style.boxShadow = currentShadow;
-                    }}
                 />
                 {rightSlot && (
                     <div
                         style={{
                             position: "absolute",
-                            right: 12,
+                            right: 8,
                             top: "50%",
                             transform: "translateY(-50%)",
                         }}
@@ -103,7 +108,7 @@ export function InputField({
                 )}
             </div>
             {error && (
-                <p style={{ fontSize: 12, color: "var(--danger)", marginTop: 5 }}>{error}</p>
+                <p id={errorId} role="alert" style={{ fontSize: 12, color: "var(--danger-text)", marginTop: 5 }}>{error}</p>
             )}
         </div>
     );

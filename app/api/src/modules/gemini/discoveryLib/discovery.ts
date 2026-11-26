@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { ATS_DOMAINS, SOURCE_WEIGHTS, DEFAULT_SOURCE_WEIGHT } from "./discovery.constants";
 
@@ -59,5 +60,5 @@ export function isExpectedLeadDuplicate(err: unknown): boolean {
 }
 
 export function icpHash(value: string): string {
-    return Buffer.from(value).toString("base64").slice(0, 64);
+    return createHash("sha256").update(value).digest("hex");
 }

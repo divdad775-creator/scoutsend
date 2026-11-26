@@ -190,7 +190,7 @@ export async function verifyMxRecord(domain: string): Promise<boolean> {
 export function resolveDomain(
     website: string | null | undefined,
     currentEmail: string | null | undefined,
-    companyName: string | null | undefined,
+    _companyName?: string | null | undefined,
 ): string {
     let domain = "";
     if (website) {
@@ -201,14 +201,6 @@ export function resolveDomain(
     }
     if (!domain && currentEmail && currentEmail.includes("@")) {
         domain = currentEmail.split("@")[1]?.toLowerCase() || "";
-    }
-    if (!domain && companyName) {
-        const clean = companyName
-            .toLowerCase()
-            .replace(/\b(inc|ltd|llc|corp|co|group|technologies|technology|solutions|services|software|the)\b/g, "")
-            .replace(/[^a-z0-9]/g, "")
-            .trim();
-        if (clean && clean.length > 2) domain = `${clean}.com`;
     }
 
     if (PLACEHOLDER_DOMAINS.has(domain) || DISPOSABLE_DOMAINS.has(domain)) {

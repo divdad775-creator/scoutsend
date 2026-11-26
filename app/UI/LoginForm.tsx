@@ -2,6 +2,7 @@
 
 import { useState, useId } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { InputField } from "../components/input";
 import { PasswordField } from "../components/passwordField";
 import { GoogleButton } from "../components/GoogleButton";
@@ -120,12 +121,12 @@ export function LoginForm() {
                         autoComplete="current-password"
                     />
                     <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
-                        <a
+                        <Link
                             href="/auth/forgot-password"
                             style={{ fontSize: 12, color: "var(--red)", textDecoration: "none" }}
                         >
                             Forgot password?
-                        </a>
+                        </Link>
                     </div>
                 </div>
 

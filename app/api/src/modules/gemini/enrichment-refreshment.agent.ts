@@ -92,15 +92,15 @@ function staleCutoffForAction(recommendedAction: string | null): Date {
     return new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 }
 
-function staleClauseForAction(action: string): Prisma.LeadWhereInput {
-    const cutoff = staleCutoffForAction(action);
-
+function staleCompanyOrLeadClause(cutoff: Date): Prisma.LeadWhereInput {
     return {
-        recommendedAction: action,
         OR: [
             {
                 companyId: null,
-                createdAt: { lte: cutoff },
+                OR: [
+                    { lastEnrichedAt: null, createdAt: { lte: cutoff } },
+                    { lastEnrichedAt: { lte: cutoff } },
+                ],
             },
             {
                 companyId: { not: null },
@@ -113,6 +113,30 @@ function staleClauseForAction(action: string): Prisma.LeadWhereInput {
             },
         ],
     };
+}
+
+function staleClauseForAction(action: string): Prisma.LeadWhereInput {
+    const cutoff = staleCutoffForAction(action);
+
+    return {
+        recommendedAction: action,
+        ...staleCompanyOrLeadClause(cutoff),
+    };
+}
+
+async function touchRefreshCooldown(leadId: string, companyId: string | null): Promise<void> {
+    const now = new Date();
+    if (companyId) {
+        await prisma.company.update({
+            where: { id: companyId },
+            data: { lastEnrichedAt: now },
+        }).catch(() => null);
+    } else {
+        await prisma.lead.update({
+            where: { id: leadId },
+            data: { lastEnrichedAt: now },
+        }).catch(() => null);
+    }
 }
 
 async function fetchWithRetry(
@@ -402,7 +426,10 @@ export async function runEnrichmentRefreshForLead(
         fetchGooglePlace(lead.companyName, campaignRegion),
     ]);
 
-    if (freshWebSignals.length === 0 && !freshPlaceData) return { refreshed: false };
+    if (freshWebSignals.length === 0 && !freshPlaceData) {
+        await touchRefreshCooldown(leadId, lead.companyId);
+        return { refreshed: false };
+    }
 
     const diff = await diffEnrichment({
         leadId,
@@ -413,7 +440,10 @@ export async function runEnrichmentRefreshForLead(
         icpDescription: campaignIcpDescription,
     });
 
-    if (!diff.hasSignificantChange || diff.newSignals.length === 0) return { refreshed: false };
+    if (!diff.hasSignificantChange || diff.newSignals.length === 0) {
+        await touchRefreshCooldown(leadId, lead.companyId);
+        return { refreshed: false };
+    }
 
     const strongNewSignals = diff.newSignals.filter(
         (signal) =>
@@ -423,7 +453,10 @@ export async function runEnrichmentRefreshForLead(
             VALID_SIGNAL_TYPES.has(signal.type),
     );
 
-    if (strongNewSignals.length === 0) return { refreshed: false };
+    if (strongNewSignals.length === 0) {
+        await touchRefreshCooldown(leadId, lead.companyId);
+        return { refreshed: false };
+    }
 
     if (lead.companyId) {
         // Atomic: upsert all company signals + update enrichmentData in a single transaction.
@@ -488,6 +521,7 @@ export async function runEnrichmentRefreshForLead(
             await tx.lead.update({
                 where: { id: leadId },
                 data: {
+                    lastEnrichedAt: new Date(),
                     enrichmentData: {
                         ...existingLeadData,
                         lastRefreshedAt: new Date().toISOString(),
@@ -579,25 +613,7 @@ export async function runEnrichmentRefreshAgent(
                     staleClauseForAction("MAINTAIN"),
                     {
                         recommendedAction: null,
-                        OR: [
-                            {
-                                companyId: null,
-                                createdAt: { lte: nullActionCutoff },
-                            },
-                            {
-                                companyId: { not: null },
-                                company: {
-                                    OR: [
-                                        { lastEnrichedAt: null },
-                                        {
-                                            lastEnrichedAt: {
-                                                lte: nullActionCutoff,
-                                            },
-                                        },
-                                    ],
-                                },
-                            },
-                        ],
+                        ...staleCompanyOrLeadClause(nullActionCutoff),
                     },
                 ],
             },

@@ -22,6 +22,17 @@ export function buildEmailSendIdempotencyKey(outreachMessageId: string): string 
   return `email:${outreachMessageId}`;
 }
 
+export function buildSendIntentAuthorizedOutboxKey(operationId: string): string {
+  return `${operationId}:AUTHORIZED`;
+}
+
+export function buildSendIntentDispatchOutboxKey(
+  sendIntentId: string,
+  attemptGeneration: number = 1,
+): string {
+  return `send_intent:dispatch:${sendIntentId}:g${attemptGeneration}`;
+}
+
 export function buildCrmSyncIdempotencyKey(
   leadId: string,
   eventType = "CRM_SYNC",

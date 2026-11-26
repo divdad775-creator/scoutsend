@@ -45,11 +45,17 @@ interface ScoringWeights {
     recency: number;
 }
 
+/**
+ * Must equal the completion sentinel in gemini.client.ts (`returnResult`) so the
+ * tool-calling loop invokes our handler, captures its output and terminates.
+ */
+export const SCORING_COMPLETION_TOOL_NAME = "returnResult";
+
 function buildScoringSystemPrompt(weights: ScoringWeights): string {
     const pct = (v: number) => `${Math.round(v * 100)}%`;
 
     return `You are an expert B2B lead scoring engine. Score a lead across six dimensions by returning breakdownScores (0–100 each), evidenceTriggers, and qualificationReason.
-You must always call the returnBatchResult tool to return the result. Do not return plain conversational text or explain your thought process in conversational text.
+You must always call the ${SCORING_COMPLETION_TOOL_NAME} tool to return the result. Do not return plain conversational text or explain your thought process in conversational text.
 
 These weights determine how your breakdownScores combine into the lead's overall weighted score. We compute that weighted score — and the resulting recommended action — from your breakdownScores ourselves:
   icpMatch        → ${pct(weights.icpMatch)}
@@ -128,22 +134,92 @@ interface NormalisedSignal {
     explanation: string | null;
 }
 
-interface PendingLeadUpdate {
+type LeadScoreMutationFields = Pick<
+    Prisma.LeadUpdateManyMutationInput,
+    "qualificationScore" | "qualificationReason" | "breakdownScores" | "recommendedAction"
+>;
+
+export type LeadScoreUpdateData = LeadScoreMutationFields & {
+    qualificationScore: number;
+    qualificationReason: string;
+    breakdownScores: Prisma.InputJsonValue;
+    recommendedAction: ScoringResult["recommendedAction"];
+};
+
+export interface PendingLeadUpdate {
     leadId: string;
     qualifies: boolean;
     expectedUpdatedAt: Date;
-    data: {
-        qualificationScore: number;
-        qualificationReason: string;
-        breakdownScores: Prisma.InputJsonValue;
-        evidenceTriggers: Prisma.InputJsonValue;
-        recommendedAction: ScoringResult["recommendedAction"];
-    };
+    data: LeadScoreUpdateData;
 }
 
-interface BatchScoringOutcome {
+export interface BatchScoringDiagnostics {
+    campaignId?: string;
+    requestedCount: number;
+    alreadyScoredCount: number;
+    evaluatedCount: number;
+    thinLeadCount: number;
+    thinDisqualifiedCount: number;
+    aiScoredInitialCount: number;
+    aiScoredRetryCount: number;
+    aiScoredMicroBatchCount: number;
+    heuristicFallbackCount: number;
+    persistedCount: number;
+    staleRecoveredCount: number;
+    concurrentlyScoredCount: number;
+    staleSkippedCount: number;
+    dbErrorCount: number;
+    journeyEventFailureCount: number;
+    unscoredCount: number;
+}
+
+function journeyEventErrName(err: unknown): string {
+    return err instanceof Error ? err.name : "UnknownError";
+}
+
+export interface BatchScoringOutcome {
     results: Record<string, boolean>;
     unscoredLeadIds: string[];
+    unscoredCount: number;
+    staleLeadIds: string[];
+    dbErrorLeadIds: string[];
+    diagnostics: BatchScoringDiagnostics;
+}
+
+export type BatchLeadScoringMap = Record<string, boolean> & {
+    readonly unscoredLeadIds: string[];
+    readonly unscoredCount: number;
+    readonly staleLeadIds: string[];
+    readonly dbErrorLeadIds: string[];
+    readonly diagnostics: BatchScoringDiagnostics;
+};
+
+export interface LeadScoringDeps {
+    fetchScores?: (
+        leadsSubset: any[],
+        icpDescription: string,
+        systemPrompt: string,
+        campaignId: string | undefined,
+    ) => Promise<any[]>;
+    prismaClient?: {
+        lead: Pick<typeof prisma.lead, "findMany" | "findUnique" | "updateMany">;
+        campaign?: Pick<typeof prisma.campaign, "findUnique">;
+        campaignScoringWeights?: Pick<typeof prisma.campaignScoringWeights, "findUnique">;
+        $transaction: typeof prisma.$transaction;
+    };
+    logJourneyEvent?: typeof logLeadJourneyEvent;
+}
+
+function attachScoringMetadata(outcome: BatchScoringOutcome): BatchLeadScoringMap {
+    const map = { ...outcome.results } as BatchLeadScoringMap;
+    Object.defineProperties(map, {
+        unscoredLeadIds: { value: outcome.unscoredLeadIds, enumerable: false, writable: false },
+        unscoredCount: { value: outcome.unscoredCount, enumerable: false, writable: false },
+        staleLeadIds: { value: outcome.staleLeadIds, enumerable: false, writable: false },
+        dbErrorLeadIds: { value: outcome.dbErrorLeadIds, enumerable: false, writable: false },
+        diagnostics: { value: outcome.diagnostics, enumerable: false, writable: false },
+    });
+    return map;
 }
 
 function clampScore(value: unknown): number {
@@ -650,7 +726,9 @@ async function fetchScoresFromGemini(
 
     const batchScoringTool: ToolDefinition = {
         declaration: {
-            name: "returnBatchResult",
+            // Must match the completion sentinel in gemini.client.ts (`returnResult`) so the
+            // tool-calling loop captures the handler output and terminates immediately.
+            name: SCORING_COMPLETION_TOOL_NAME,
             description:
                 "Return the batch of lead scoring results.",
             parameters: {
@@ -740,7 +818,7 @@ async function fetchScoresFromGemini(
                         toolCallCount,
                         batchSize: leadsSubset.length,
                     },
-                    "[lead-scoring] returnBatchResult tool was called more than once; merging results by leadId",
+                    "[lead-scoring] returnResult tool was called more than once; merging results by leadId",
                 );
             }
 
@@ -872,6 +950,28 @@ function processScoreEntries(
             processedLeadIds.add(leadId);
             failedLeadIds.delete(leadId);
 
+            const breakdownJson: Prisma.InputJsonObject = {
+                icpMatch: scoring.breakdownScores.icpMatch,
+                intentStrength: scoring.breakdownScores.intentStrength,
+                fundingSignals: scoring.breakdownScores.fundingSignals,
+                hiringVelocity: scoring.breakdownScores.hiringVelocity,
+                techFit: scoring.breakdownScores.techFit,
+                recency: scoring.breakdownScores.recency,
+                ...(scoring.breakdownScores.personEnrichmentHit !== undefined
+                    ? { personEnrichmentHit: scoring.breakdownScores.personEnrichmentHit }
+                    : {}),
+                ...(scoring.breakdownScores.confidenceScore !== undefined
+                    ? { confidenceScore: scoring.breakdownScores.confidenceScore }
+                    : {}),
+            };
+
+            const leadUpdateData = {
+                qualificationScore: normalisedScore,
+                qualificationReason: reasonWithTriggers,
+                breakdownScores: breakdownJson,
+                recommendedAction: scoring.recommendedAction,
+            } satisfies LeadScoreUpdateData satisfies Prisma.LeadUpdateManyMutationInput;
+
             updates.push({
                 leadId,
                 qualifies:
@@ -879,16 +979,7 @@ function processScoreEntries(
                     scoring.recommendedAction !==
                     "DISQUALIFY",
                 expectedUpdatedAt: sourceLead.updatedAt,
-                data: {
-                    qualificationScore:
-                        normalisedScore,
-                    qualificationReason:
-                        reasonWithTriggers,
-                    breakdownScores: (scoring.breakdownScores as unknown) as Prisma.InputJsonValue,
-                    evidenceTriggers: scoring.evidenceTriggers as unknown as Prisma.InputJsonValue,
-                    recommendedAction:
-                        scoring.recommendedAction,
-                },
+                data: leadUpdateData,
             });
         } catch (err) {
             logger.warn(
@@ -1117,6 +1208,84 @@ function chunkArray<T>(
     return chunks;
 }
 
+export function applyHeuristicFallbackForLead(params: {
+    lead: any;
+    icpDescription: string;
+    resolvedThreshold: number;
+    processedLeadIds: Set<string>;
+    updates: PendingLeadUpdate[];
+    failedLeadIds: Set<string>;
+}): boolean {
+    const {
+        lead,
+        icpDescription,
+        resolvedThreshold,
+        processedLeadIds,
+        updates,
+        failedLeadIds,
+    } = params;
+
+    if (!lead?.id || processedLeadIds.has(lead.id)) {
+        return false;
+    }
+
+    const heuristicRaw = computeHeuristicScoreForLead(lead, icpDescription);
+    const breakdown = (heuristicRaw.breakdownScores ?? {}) as Record<string, number>;
+    const heuristicScore =
+        Math.round(
+            (breakdown.icpMatch ?? 50) * 0.35 +
+                (breakdown.intentStrength ?? 40) * 0.2 +
+                (breakdown.techFit ?? 40) * 0.15 +
+                (breakdown.hiringVelocity ?? 50) * 0.15 +
+                (breakdown.fundingSignals ?? 50) * 0.1 +
+                (breakdown.recency ?? 60) * 0.05,
+        ) / 100;
+
+    const qualifies = heuristicScore >= resolvedThreshold;
+    const rawAction = heuristicRaw.recommendedAction as
+        | ScoringResult["recommendedAction"]
+        | undefined;
+    const recommendedAction: ScoringResult["recommendedAction"] = qualifies
+        ? rawAction && rawAction !== "DISQUALIFY"
+            ? rawAction
+            : "STANDARD"
+        : "DISQUALIFY";
+
+    processedLeadIds.add(lead.id);
+    failedLeadIds.delete(lead.id);
+
+    const heuristicTriggers = Array.isArray(heuristicRaw.evidenceTriggers)
+        ? heuristicRaw.evidenceTriggers.filter((t): t is string => typeof t === "string")
+        : [];
+    const heuristicBreakdownJson: Prisma.InputJsonObject = {
+        icpMatch: breakdown.icpMatch ?? 50,
+        intentStrength: breakdown.intentStrength ?? 40,
+        fundingSignals: breakdown.fundingSignals ?? 50,
+        hiringVelocity: breakdown.hiringVelocity ?? 50,
+        techFit: breakdown.techFit ?? 40,
+        recency: breakdown.recency ?? 60,
+        evidenceTriggers: heuristicTriggers,
+    };
+
+    const heuristicUpdateData = {
+        qualificationScore: heuristicScore,
+        qualificationReason: `[HEURISTIC] ${String(
+            heuristicRaw.qualificationReason ?? "Local heuristic fallback",
+        )}`,
+        breakdownScores: heuristicBreakdownJson,
+        recommendedAction,
+    } satisfies LeadScoreUpdateData satisfies Prisma.LeadUpdateManyMutationInput;
+
+    updates.push({
+        leadId: lead.id,
+        qualifies,
+        expectedUpdatedAt: lead.updatedAt,
+        data: heuristicUpdateData,
+    });
+
+    return true;
+}
+
 export async function runLeadScoringAgent(
     leadId: string,
     icpDescription: string,
@@ -1134,24 +1303,48 @@ export async function runLeadScoringAgent(
     return result[leadId] ?? false;
 }
 
+export async function runBatchLeadScoringAgentWithDiagnostics(
+    leadIds: string[],
+    icpDescription: string,
+    force = false,
+    qualificationThreshold?: number,
+    deps?: LeadScoringDeps,
+): Promise<BatchScoringOutcome> {
+    return scoreLeadsBatch(
+        leadIds,
+        icpDescription,
+        force,
+        qualificationThreshold,
+        undefined,
+        undefined,
+        undefined,
+        deps,
+    );
+}
+
 export async function runBatchLeadScoringAgent(
     leadIds: string[],
     icpDescription: string,
     force = false,
     qualificationThreshold?: number,
-): Promise<Record<string, boolean>> {
-    const { results } =
+    deps?: LeadScoringDeps,
+): Promise<BatchLeadScoringMap> {
+    const outcome =
         await scoreLeadsBatch(
             leadIds,
             icpDescription,
             force,
             qualificationThreshold,
+            undefined,
+            undefined,
+            undefined,
+            deps,
         );
 
-    return results;
+    return attachScoringMetadata(outcome);
 }
 
-async function scoreLeadsBatch(
+export async function scoreLeadsBatch(
     leadIds: string[],
     icpDescription: string,
     force = false,
@@ -1159,7 +1352,12 @@ async function scoreLeadsBatch(
     prefetchedLeads?: any[],
     prefetchedWeights?: ScoringWeights,
     prefetchedSystemPrompt?: string,
+    deps?: LeadScoringDeps,
 ): Promise<BatchScoringOutcome> {
+    const db = deps?.prismaClient ?? prisma;
+    const fetchScoresFn = deps?.fetchScores ?? fetchScoresFromGemini;
+    const logJourneyFn = deps?.logJourneyEvent ?? logLeadJourneyEvent;
+
     const uniqueLeadIds = [
         ...new Set(
             leadIds.filter(
@@ -1170,10 +1368,33 @@ async function scoreLeadsBatch(
         ),
     ];
 
+    const emptyDiagnostics: BatchScoringDiagnostics = {
+        requestedCount: uniqueLeadIds.length,
+        alreadyScoredCount: 0,
+        evaluatedCount: 0,
+        thinLeadCount: 0,
+        thinDisqualifiedCount: 0,
+        aiScoredInitialCount: 0,
+        aiScoredRetryCount: 0,
+        aiScoredMicroBatchCount: 0,
+        heuristicFallbackCount: 0,
+        persistedCount: 0,
+        staleRecoveredCount: 0,
+        concurrentlyScoredCount: 0,
+        staleSkippedCount: 0,
+        dbErrorCount: 0,
+        journeyEventFailureCount: 0,
+        unscoredCount: 0,
+    };
+
     if (uniqueLeadIds.length === 0) {
         return {
             results: {},
             unscoredLeadIds: [],
+            unscoredCount: 0,
+            staleLeadIds: [],
+            dbErrorLeadIds: [],
+            diagnostics: emptyDiagnostics,
         };
     }
 
@@ -1189,7 +1410,7 @@ async function scoreLeadsBatch(
                     lead !== undefined &&
                     lead.deletedAt === null,
             )
-        : await prisma.lead.findMany({
+        : await db.lead.findMany({
             where: {
                 id: {
                     in: uniqueLeadIds,
@@ -1252,27 +1473,188 @@ async function scoreLeadsBatch(
             lead.recommendedAction !== "DISQUALIFY";
     }
 
+    const diagnostics: BatchScoringDiagnostics = {
+        ...emptyDiagnostics,
+        campaignId,
+        alreadyScoredCount: leads.length - leadsToScore.length,
+        evaluatedCount: leadsToScore.length,
+    };
+
     if (leadsToScore.length === 0) {
         return {
             results,
             unscoredLeadIds: [],
+            unscoredCount: 0,
+            staleLeadIds: [],
+            dbErrorLeadIds: [],
+            diagnostics,
         };
     }
 
-    const MIN_FIRMOGRAPHIC_SIGNALS = 2;
+    const MIN_FIRMOGRAPHIC_DATA_POINTS = 2;
 
     const [leadsWithSignals, thinLeads] = leadsToScore.reduce<[any[], any[]]>(
         ([rich, thin], lead) => {
             const signalCount =
                 (lead.signals?.length ?? 0) + (lead.company?.signals?.length ?? 0);
-            return signalCount >= MIN_FIRMOGRAPHIC_SIGNALS
+            const leadEnrichmentKeys =
+                lead.enrichmentData && typeof lead.enrichmentData === "object"
+                    ? Object.keys(lead.enrichmentData as Record<string, unknown>).length
+                    : 0;
+            const companyEnrichmentKeys =
+                lead.company?.enrichmentData && typeof lead.company.enrichmentData === "object"
+                    ? Object.keys(lead.company.enrichmentData as Record<string, unknown>).length
+                    : 0;
+            const hasValidCompany =
+                typeof lead.companyName === "string" &&
+                lead.companyName.trim().length > 0 &&
+                lead.companyName.trim().toLowerCase() !== "unknown";
+            const hasRole = Boolean(
+                (typeof lead.title === "string" && lead.title.trim().length > 0) ||
+                (typeof lead.seniority === "string" && lead.seniority.trim().length > 0),
+            );
+            const hasDomainOrWebsite = Boolean(
+                (typeof lead.website === "string" && lead.website.trim().length > 0) ||
+                (typeof lead.domain === "string" && lead.domain.trim().length > 0) ||
+                (typeof lead.company?.domain === "string" && lead.company.domain.trim().length > 0),
+            );
+            const hasContactEndpoint = Boolean(
+                (typeof lead.email === "string" && lead.email.includes("@")) ||
+                (typeof lead.linkedinUrl === "string" && lead.linkedinUrl.trim().length > 0),
+            );
+
+            const firmographicPoints =
+                signalCount +
+                (leadEnrichmentKeys + companyEnrichmentKeys > 0 ? 1 : 0) +
+                (hasValidCompany ? 1 : 0) +
+                (hasRole ? 1 : 0) +
+                (hasDomainOrWebsite ? 1 : 0) +
+                (hasContactEndpoint ? 1 : 0);
+
+            return signalCount > 0 || firmographicPoints >= MIN_FIRMOGRAPHIC_DATA_POINTS
                 ? [[...rich, lead], thin]
                 : [rich, [...thin, lead]];
         },
         [[], []],
     );
 
+    const failedLeadIds = new Set<string>();
+    const staleLeadIds: string[] = [];
+    const dbErrorLeadIds: string[] = [];
+
+    const emitScoreJourneyEvent = async (
+        update: PendingLeadUpdate,
+    ): Promise<void> => {
+        try {
+            await logJourneyFn({
+                leadId: update.leadId,
+                eventType: "SCORE_UPDATED",
+                metadata: {
+                    qualificationScore: update.data.qualificationScore,
+                    qualifies: update.qualifies,
+                },
+            });
+        } catch (journeyErr) {
+            diagnostics.journeyEventFailureCount++;
+            logger.warn(
+                {
+                    campaignId,
+                    leadId: update.leadId,
+                    errorName:
+                        journeyEventErrName(journeyErr),
+                },
+                "[lead-scoring] Journey event logging failed after score was persisted (non-fatal)",
+            );
+        }
+    };
+
+    const recoverZeroRowScoreUpdate = async (
+        leadId: string,
+        qualifies: boolean,
+        data: PendingLeadUpdate["data"],
+    ): Promise<"recovered" | "concurrently_scored" | "stale" | "db_error"> => {
+        try {
+            const conditionalWhere: Prisma.LeadWhereInput = {
+                id: leadId,
+                deletedAt: null,
+                ...(force
+                    ? {}
+                    : {
+                          OR: [
+                              { qualificationScore: null },
+                              { recommendedAction: null },
+                          ],
+                      }),
+            };
+
+            const retryRes = await db.lead.updateMany({
+                where: conditionalWhere,
+                data,
+            });
+
+            if (retryRes.count > 0) {
+                results[leadId] = qualifies;
+                diagnostics.staleRecoveredCount++;
+                diagnostics.persistedCount++;
+                return "recovered";
+            }
+
+            const current = await db.lead.findUnique({
+                where: { id: leadId },
+                select: {
+                    id: true,
+                    deletedAt: true,
+                    qualificationScore: true,
+                    recommendedAction: true,
+                },
+            });
+
+            if (
+                current &&
+                current.deletedAt === null &&
+                typeof current.qualificationScore === "number" &&
+                current.recommendedAction !== null
+            ) {
+                results[leadId] =
+                    current.qualificationScore >= resolvedThreshold &&
+                    current.recommendedAction !== "DISQUALIFY";
+                diagnostics.concurrentlyScoredCount++;
+                return "concurrently_scored";
+            }
+
+            staleLeadIds.push(leadId);
+            diagnostics.staleSkippedCount++;
+            logger.warn(
+                {
+                    campaignId,
+                    leadId,
+                    reason: !current
+                        ? "not_found"
+                        : current.deletedAt !== null
+                          ? "soft_deleted"
+                          : "unscored_after_recovery",
+                },
+                "[lead-scoring] Lead changed concurrently since it was read, skipping update",
+            );
+            return "stale";
+        } catch (err) {
+            dbErrorLeadIds.push(leadId);
+            failedLeadIds.add(leadId);
+            diagnostics.dbErrorCount++;
+            logger.warn(
+                {
+                    campaignId,
+                    leadId,
+                    errorName: err instanceof Error ? err.name : "UnknownError",
+                },
+                "[lead-scoring] Zero-row recovery database query failed",
+            );
+            return "db_error";
+        }
+    };
+
     if (thinLeads.length > 0) {
+        diagnostics.thinLeadCount = thinLeads.length;
         logger.info(
             { campaignId, thinLeadCount: thinLeads.length },
             "[lead-scoring] Pre-flight: leads below firmographic threshold auto-tagged DISQUALIFY",
@@ -1281,22 +1663,64 @@ async function scoreLeadsBatch(
         const disqualifyData = {
             qualificationScore: 0,
             qualificationReason: "Insufficient firmographic data — auto-disqualified pre-scoring",
-            breakdownScores: ({ icpMatch: 0, intentStrength: 0, fundingSignals: 0, hiringVelocity: 0, techFit: 0, recency: 0 } as unknown) as Prisma.InputJsonValue,
-            evidenceTriggers: ([] as unknown) as Prisma.InputJsonValue,
+            breakdownScores: {
+                icpMatch: 0,
+                intentStrength: 0,
+                fundingSignals: 0,
+                hiringVelocity: 0,
+                techFit: 0,
+                recency: 0,
+            } satisfies Prisma.InputJsonObject,
             recommendedAction: "DISQUALIFY" as const,
-        };
+        } satisfies LeadScoreUpdateData satisfies Prisma.LeadUpdateManyMutationInput;
 
-        await Promise.allSettled(
+        const settledThin = await Promise.allSettled(
             thinLeads.map((lead) =>
-                prisma.lead.updateMany({
-                    where: { id: lead.id, updatedAt: lead.updatedAt },
+                db.lead.updateMany({
+                    where: { id: lead.id, updatedAt: lead.updatedAt, deletedAt: null },
                     data: disqualifyData,
                 }),
             ),
         );
 
-        for (const lead of thinLeads) {
-            results[lead.id] = false;
+        for (let idx = 0; idx < thinLeads.length; idx++) {
+            const lead = thinLeads[idx];
+            const settled = settledThin[idx];
+
+            if (settled.status === "rejected") {
+                delete results[lead.id];
+                dbErrorLeadIds.push(lead.id);
+                failedLeadIds.add(lead.id);
+                diagnostics.dbErrorCount++;
+                logger.warn(
+                    {
+                        campaignId,
+                        leadId: lead.id,
+                        errorName:
+                            settled.reason instanceof Error
+                                ? settled.reason.name
+                                : "UnknownError",
+                    },
+                    "[lead-scoring] Pre-flight thin-lead DISQUALIFY write failed",
+                );
+                continue;
+            }
+
+            if (settled.value.count > 0) {
+                results[lead.id] = false;
+                diagnostics.thinDisqualifiedCount++;
+                diagnostics.persistedCount++;
+            } else {
+                delete results[lead.id];
+                const outcome = await recoverZeroRowScoreUpdate(
+                    lead.id,
+                    false,
+                    disqualifyData,
+                );
+                if (outcome === "recovered") {
+                    diagnostics.thinDisqualifiedCount++;
+                }
+            }
         }
     }
 
@@ -1312,9 +1736,9 @@ async function scoreLeadsBatch(
         prefetchedSystemPrompt ??
         LEAD_SCORING_SYSTEM_PROMPT;
 
-    if (!prefetchedWeights && campaignId) {
+    if (!prefetchedWeights && campaignId && db.campaignScoringWeights) {
         const weights =
-            await prisma.campaignScoringWeights.findUnique({
+            await db.campaignScoringWeights.findUnique({
                 where: {
                     campaignId,
                 },
@@ -1350,10 +1774,21 @@ async function scoreLeadsBatch(
     }
 
     if (allLeadIds.length === 0) {
-        return { results, unscoredLeadIds: [] };
+        const unscoredLeadIds = [
+            ...new Set([...failedLeadIds, ...staleLeadIds, ...dbErrorLeadIds]),
+        ];
+        diagnostics.unscoredCount = unscoredLeadIds.length;
+        return {
+            results,
+            unscoredLeadIds,
+            unscoredCount: unscoredLeadIds.length,
+            staleLeadIds,
+            dbErrorLeadIds,
+            diagnostics,
+        };
     }
 
-    const initialScores = await fetchScoresFromGemini(
+    const initialScores = await fetchScoresFn(
         leadsWithSignals,
         icpDescription,
         systemPrompt,
@@ -1362,7 +1797,6 @@ async function scoreLeadsBatch(
 
     const processedLeadIds = new Set<string>();
     const updates: PendingLeadUpdate[] = [];
-    const failedLeadIds = new Set<string>();
 
     processScoreEntries(
         initialScores,
@@ -1373,6 +1807,7 @@ async function scoreLeadsBatch(
         updates,
         failedLeadIds,
     );
+    diagnostics.aiScoredInitialCount = processedLeadIds.size;
 
     let missingLeadIds = allLeadIds.filter(
         (id) => !processedLeadIds.has(id),
@@ -1397,7 +1832,8 @@ async function scoreLeadsBatch(
                         lead !== undefined,
                 );
 
-            const retryScores = await fetchScoresFromGemini(
+            const beforeRetryCount = processedLeadIds.size;
+            const retryScores = await fetchScoresFn(
                 missingLeads,
                 icpDescription,
                 systemPrompt,
@@ -1413,6 +1849,7 @@ async function scoreLeadsBatch(
                 updates,
                 failedLeadIds,
             );
+            diagnostics.aiScoredRetryCount += processedLeadIds.size - beforeRetryCount;
 
             missingLeadIds = allLeadIds.filter(
                 (id) => !processedLeadIds.has(id),
@@ -1445,8 +1882,9 @@ async function scoreLeadsBatch(
 
                 if (microBatchLeads.length === 0) continue;
 
+                const beforeMicroCount = processedLeadIds.size;
                 try {
-                    const microScores = await fetchScoresFromGemini(
+                    const microScores = await fetchScoresFn(
                         microBatchLeads,
                         icpDescription,
                         systemPrompt,
@@ -1462,72 +1900,80 @@ async function scoreLeadsBatch(
                         updates,
                         failedLeadIds,
                     );
+                    diagnostics.aiScoredMicroBatchCount +=
+                        processedLeadIds.size - beforeMicroCount;
                 } catch (microErr) {
                     logger.warn(
-                        { microBatchIds, microErr },
-                        "[lead-scoring] Micro-batch recovery failed — applying heuristic fallback",
+                        {
+                            campaignId,
+                            microBatchIds,
+                            errorName:
+                                microErr instanceof Error
+                                    ? microErr.name
+                                    : "UnknownError",
+                        },
+                        "[lead-scoring] Micro-batch recovery threw — applying heuristic fallback",
                     );
+                }
 
-                    for (const lead of microBatchLeads) {
-                        if (processedLeadIds.has(lead.id)) continue;
-
-                        const heuristicRaw = computeHeuristicScoreForLead(lead, icpDescription);
-                        const breakdown = (heuristicRaw.breakdownScores ?? {}) as Record<string, number>;
-                        const heuristicScore = Math.round(
-                            (breakdown.icpMatch ?? 50) * 0.35 +
-                            (breakdown.intentStrength ?? 40) * 0.20 +
-                            (breakdown.techFit ?? 40) * 0.15 +
-                            (breakdown.hiringVelocity ?? 50) * 0.15 +
-                            (breakdown.fundingSignals ?? 50) * 0.10 +
-                            (breakdown.recency ?? 60) * 0.05
-                        ) / 100;
-
-                        const qualifies = heuristicScore >= resolvedThreshold;
-
-                        processedLeadIds.add(lead.id);
-                        failedLeadIds.delete(lead.id);
-
-                        updates.push({
-                            leadId: lead.id,
-                            qualifies,
-                            expectedUpdatedAt: lead.updatedAt,
-                            data: {
-                                qualificationScore: heuristicScore,
-                                qualificationReason: `[HEURISTIC] ${String(heuristicRaw.qualificationReason ?? "Local heuristic fallback")}`,
-                                breakdownScores: (
-                                    heuristicRaw.breakdownScores ?? {}
-                                ) as unknown as Prisma.InputJsonValue,
-                                evidenceTriggers: (
-                                    (heuristicRaw.evidenceTriggers as string[]) ?? []
-                                ) as unknown as Prisma.InputJsonValue,
-                                recommendedAction: qualifies ? "STANDARD" : "DISQUALIFY",
-                            },
-                        });
+                // Defect 1 Fix: Apply heuristic fallback to EVERY lead in the micro-batch
+                // that remains unscored, regardless of whether fetchScoresFn threw or returned
+                // invalid/unrecognized score entries.
+                for (const lead of microBatchLeads) {
+                    if (
+                        applyHeuristicFallbackForLead({
+                            lead,
+                            icpDescription,
+                            resolvedThreshold,
+                            processedLeadIds,
+                            updates,
+                            failedLeadIds,
+                        })
+                    ) {
+                        diagnostics.heuristicFallbackCount++;
                     }
                 }
             }
 
-            const finalMissing = allLeadIds.filter((id) => !processedLeadIds.has(id));
-            if (finalMissing.length > 0) {
+            // Safety sweep: ensure any lead in allLeadIds still missing after micro-batching
+            // also receives heuristic fallback if present in leadsToScoreById.
+            for (const id of allLeadIds) {
+                if (processedLeadIds.has(id)) continue;
+                const lead = leadsToScoreById.get(id);
+                if (
+                    lead &&
+                    applyHeuristicFallbackForLead({
+                        lead,
+                        icpDescription,
+                        resolvedThreshold,
+                        processedLeadIds,
+                        updates,
+                        failedLeadIds,
+                    })
+                ) {
+                    diagnostics.heuristicFallbackCount++;
+                }
+            }
+
+            missingLeadIds = allLeadIds.filter((id) => !processedLeadIds.has(id));
+            if (missingLeadIds.length > 0) {
                 logger.warn(
-                    { campaignId, finalMissing },
+                    { campaignId, finalMissing: missingLeadIds },
                     "[lead-scoring] Leads unscored after full recovery chain — recording as failed",
                 );
 
-                for (const id of finalMissing) {
+                for (const id of missingLeadIds) {
                     failedLeadIds.add(id);
                 }
             }
         }
     }
 
-    const staleLeadIds: string[] = [];
-
     if (updates.length > 0) {
         const applyUpdates = () =>
-            prisma.$transaction(
+            db.$transaction(
                 updates.map((update) =>
-                    prisma.lead.updateMany({
+                    db.lead.updateMany({
                         where: {
                             id: update.leadId,
                             updatedAt: update.expectedUpdatedAt,
@@ -1546,6 +1992,7 @@ async function scoreLeadsBatch(
             );
 
             const successfulUpdates: PendingLeadUpdate[] = [];
+            const zeroRowUpdates: PendingLeadUpdate[] = [];
 
             txResults.forEach((result, index) => {
                 const update = updates[index];
@@ -1553,29 +2000,29 @@ async function scoreLeadsBatch(
                 if (result.count > 0) {
                     results[update.leadId] = update.qualifies;
                     successfulUpdates.push(update);
+                    diagnostics.persistedCount++;
                 } else {
-                    staleLeadIds.push(update.leadId);
-                    logger.warn(
-                        {
-                            leadId: update.leadId,
-                        },
-                        "[lead-scoring] Lead changed concurrently since it was read, skipping update",
-                    );
+                    delete results[update.leadId];
+                    zeroRowUpdates.push(update);
                 }
             });
 
-            await Promise.allSettled(
-                successfulUpdates.map((update) =>
-                    logLeadJourneyEvent({
-                        leadId: update.leadId,
-                        eventType: "SCORE_UPDATED",
-                        metadata: {
-                            qualificationScore:
-                                update.data.qualificationScore,
-                            qualifies: update.qualifies,
-                        },
-                    }),
-                ),
+            if (zeroRowUpdates.length > 0) {
+                for (const update of zeroRowUpdates) {
+                    const recoveryOutcome = await recoverZeroRowScoreUpdate(
+                        update.leadId,
+                        update.qualifies,
+                        update.data,
+                    );
+                    if (recoveryOutcome === "recovered") {
+                        successfulUpdates.push(update);
+                    }
+                }
+            }
+
+            // Journey events are best-effort telemetry; failures never affect score persistence.
+            await Promise.all(
+                successfulUpdates.map((update) => emitScoreJourneyEvent(update)),
             );
         } catch (err) {
             logger.warn(
@@ -1594,7 +2041,7 @@ async function scoreLeadsBatch(
                 updates.map((update) =>
                     updateLimit(async () => {
                         const result =
-                            await prisma.lead.updateMany({
+                            await db.lead.updateMany({
                                 where: {
                                     id: update.leadId,
                                     updatedAt:
@@ -1605,42 +2052,39 @@ async function scoreLeadsBatch(
                             });
 
                         if (result.count === 0) {
-                            staleLeadIds.push(update.leadId);
-                            logger.warn(
-                                {
-                                    leadId: update.leadId,
-                                },
-                                "[lead-scoring] Lead changed concurrently since it was read, skipping update",
+                            delete results[update.leadId];
+                            const recoveryOutcome = await recoverZeroRowScoreUpdate(
+                                update.leadId,
+                                update.qualifies,
+                                update.data,
                             );
-                            return;
+                            if (recoveryOutcome !== "recovered") {
+                                return;
+                            }
+                        } else {
+                            results[update.leadId] =
+                                update.qualifies;
+                            diagnostics.persistedCount++;
                         }
 
-                        results[update.leadId] =
-                            update.qualifies;
-
-                        await logLeadJourneyEvent({
-                            leadId: update.leadId,
-                            eventType: "SCORE_UPDATED",
-                            metadata: {
-                                qualificationScore:
-                                    update.data.qualificationScore,
-                                qualifies: update.qualifies,
-                            },
-                        });
+                        // Score is persisted at this point. Journey-event failure is logged
+                        // independently and must NOT be classified as a DB/score failure.
+                        await emitScoreJourneyEvent(update);
                     }),
                 ),
             );
 
             settled.forEach((result, index) => {
                 if (result.status === "rejected") {
-                    failedLeadIds.add(
-                        updates[index].leadId,
-                    );
+                    const failedId = updates[index].leadId;
+                    delete results[failedId];
+                    failedLeadIds.add(failedId);
+                    dbErrorLeadIds.push(failedId);
+                    diagnostics.dbErrorCount++;
                     logger.warn(
                         {
                             err: result.reason,
-                            leadId:
-                                updates[index].leadId,
+                            leadId: failedId,
                         },
                         "[lead-scoring] Per-lead fallback update failed",
                     );
@@ -1654,8 +2098,17 @@ async function scoreLeadsBatch(
             ...failedLeadIds,
             ...missingLeadIds,
             ...staleLeadIds,
+            ...dbErrorLeadIds,
         ]),
     ];
+    diagnostics.unscoredCount = unscoredLeadIds.length;
+
+    logger.info(
+        {
+            ...diagnostics,
+        },
+        "[lead-scoring] Batch scoring diagnostics summary",
+    );
 
     if (unscoredLeadIds.length > 0) {
         logger.warn(
@@ -1663,6 +2116,8 @@ async function scoreLeadsBatch(
                 campaignId,
                 unscoredLeadIds,
                 unscoredCount: unscoredLeadIds.length,
+                staleCount: staleLeadIds.length,
+                dbErrorCount: dbErrorLeadIds.length,
                 totalCount: leadsToScore.length,
             },
             "[lead-scoring] Some leads in batch were not successfully scored this run",
@@ -1672,6 +2127,10 @@ async function scoreLeadsBatch(
     return {
         results,
         unscoredLeadIds,
+        unscoredCount: unscoredLeadIds.length,
+        staleLeadIds,
+        dbErrorLeadIds,
+        diagnostics,
     };
 }
 

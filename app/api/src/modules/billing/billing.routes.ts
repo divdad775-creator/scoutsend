@@ -1,8 +1,16 @@
 import { Router, Request, Response, NextFunction } from "express";
 import crypto from "crypto";
-import { upsertSubscriptionFromStripe } from "./billing.service";
+import {
+    upsertSubscriptionFromStripe,
+    createCheckoutSession,
+    createPortalSession,
+    getSubscription,
+    ensureSubscription,
+} from "./billing.service";
 import { logger } from "../../lib/logger";
 import { HttpError } from "../../lib/errors/http-error";
+import { authMiddleware } from "../auth/auth.middleware";
+import { AuthenticatedRequest } from "../auth/auth.types";
 
 const router = Router();
 
@@ -92,6 +100,68 @@ router.get("/plans", (_req: Request, res: Response): void => {
             { tier: "ENTERPRISE", seatLimit: -1, campaignLimit: -1, price: null },
         ],
     });
+});
+
+router.get("/subscription", authMiddleware, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const orgId = req.user?.orgId;
+    if (!orgId) {
+        res.status(403).json({ error: "No organization context" });
+        return;
+    }
+
+    try {
+        const subscription = await ensureSubscription(orgId);
+        res.json({ subscription });
+    } catch (err) {
+        res.status(500).json({ error: "Failed to retrieve subscription" });
+    }
+});
+
+router.post("/checkout", authMiddleware, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const orgId = req.user?.orgId;
+    const userId = req.user?.userId;
+    const tier = req.body?.tier;
+
+    if (!orgId || !userId) {
+        res.status(403).json({ error: "Unauthorized" });
+        return;
+    }
+
+    if (tier !== "STARTER" && tier !== "GROWTH") {
+        res.status(400).json({ error: "Invalid tier. Must be STARTER or GROWTH." });
+        return;
+    }
+
+    const appUrl = process.env.APP_URL ?? "http://localhost:3000";
+    const successUrl = `${appUrl}/dashboard/settings/billing?checkout=success`;
+    const cancelUrl = `${appUrl}/dashboard/settings/billing?checkout=cancelled`;
+
+    try {
+        const { url } = await createCheckoutSession(orgId, userId, tier, successUrl, cancelUrl);
+        res.json({ url });
+    } catch (err) {
+        logger.error({ err }, "[billing] Failed to create checkout session");
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create checkout session" });
+    }
+});
+
+router.post("/portal", authMiddleware, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const orgId = req.user?.orgId;
+    if (!orgId) {
+        res.status(403).json({ error: "Unauthorized" });
+        return;
+    }
+
+    const appUrl = process.env.APP_URL ?? "http://localhost:3000";
+    const returnUrl = `${appUrl}/dashboard/settings/billing`;
+
+    try {
+        const { url } = await createPortalSession(orgId, returnUrl);
+        res.json({ url });
+    } catch (err) {
+        logger.error({ err }, "[billing] Failed to create portal session");
+        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create customer portal session" });
+    }
 });
 
 export default router;

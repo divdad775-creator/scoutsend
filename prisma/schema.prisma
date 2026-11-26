@@ -88,6 +88,12 @@ enum ApprovalStatus {
   REJECTED
 }
 
+enum OutreachApprovalMode {
+  AUTO
+  REVIEW_ALL
+  REVIEW_BORDERLINE
+}
+
 enum DeliveryState {
   DRAFT
   VALIDATED
@@ -617,12 +623,13 @@ model Campaign {
   sendWindowDays  Int[]
   timezone        String?
 
-  followUpDelayDays      Int     @default(3)
-  followUpMaxSteps       Int     @default(2)
-  regenAttempts          Int     @default(0)
-  autoSendRepliesEnabled Boolean @default(false)
-  inboundEnabled         Boolean @default(false)
-  requireVerifiedEmailForGeneration Boolean @default(false)
+  followUpDelayDays      Int                  @default(3)
+  followUpMaxSteps       Int                  @default(2)
+  regenAttempts          Int                  @default(0)
+  autoSendRepliesEnabled Boolean              @default(false)
+  outreachApprovalMode   OutreachApprovalMode @default(REVIEW_BORDERLINE)
+  inboundEnabled         Boolean              @default(false)
+  requireVerifiedEmailForGeneration Boolean   @default(false)
 
   catchAllPolicy CatchAllPolicy @default(SKIP)
   templateStyle  TemplateStyle  @default(BRANDED)
@@ -722,6 +729,11 @@ model Lead {
   emailStatus   EmailStatus @default(NOT_ATTEMPTED)
   emailSource   String?
   emailVerified Boolean     @default(false)
+
+  // Address-bound evidence from an explicit mailbox verification provider.
+  emailVerifiedAddress       String?
+  emailVerifiedAt             DateTime?
+  emailVerificationProvider  String?
   emailCatchAll Boolean     @default(false)
   title         String?
   seniority     String?
@@ -880,6 +892,7 @@ model OutreachMessage {
   winRecords     WinRecord[]
   lossRecords    LossRecord[]
   journeyEvents  LeadJourneyEvent[]
+  sendIntents    SendIntent[]
 
   sentAt               DateTime?
   deliveredAt          DateTime?
@@ -930,10 +943,14 @@ model Reply {
   objectionCategory   String?
   meetingLinkInjected Boolean @default(false)
 
-  draftSentAt     DateTime?
-  draftSentBy     String?
-  draftSentByUser User?     @relation("ReplyDraftSentBy", fields: [draftSentBy], references: [id], onDelete: SetNull)
-  draftExternalId String?
+  draftSentAt        DateTime?
+  draftSentBy        String?
+  draftSentByUser    User?          @relation("ReplyDraftSentBy", fields: [draftSentBy], references: [id], onDelete: SetNull)
+  draftExternalId    String?
+  draftDeliveryState DeliveryState?
+  draftLastError     String?
+  /// CAS version — authoritative draft delivery transitions supply expectedVersion = this value.
+  version            Int            @default(1)
 
   buyingStage          String?
   painPoints           Json?
@@ -951,6 +968,7 @@ model Reply {
 
   winRecords    WinRecord[]
   lossRecords   LossRecord[]
+  sendIntents   SendIntent[]
   classifiedAt  DateTime?
   draftIntent   String?
   oooRequeuedAt DateTime?
@@ -967,6 +985,7 @@ model Reply {
   @@index([normalizedBody])
   @@index([draftSentAt])
   @@index([draftSentBy])
+  @@index([draftDeliveryState])
   @@index([requiresHumanReview])
   @@index([createdAt])
   @@index([oooRequeuedAt])
@@ -2079,6 +2098,11 @@ model EmailRevealDecision {
   @@index([decision])
 }
 
+enum SendTargetType {
+  OUTREACH_MESSAGE
+  REPLY
+}
+
 enum SendIntentStatus {
   PENDING
   DISPATCHING
@@ -2093,12 +2117,20 @@ enum SendIntentStatus {
 
 model SendIntent {
   id                String           @id @default(cuid())
+  /// Authoritative tenant ownership (nullable only for unbackfillable legacy rows; mandatory for all new writes in Phase 2+).
+  organizationId    String?
   operationId       String           @unique
   leadId            String
   campaignId        String?
   mailboxId         String?
-  outreachMessageId String           @unique
-  sequenceStep      Int
+  targetType        SendTargetType   @default(OUTREACH_MESSAGE)
+  outreachMessageId String?
+  outreachMessage   OutreachMessage? @relation(fields: [outreachMessageId], references: [id], onDelete: Restrict)
+  replyId           String?
+  reply             Reply?           @relation(fields: [replyId], references: [id], onDelete: Restrict)
+  sequenceStep      Int?
+  attemptGeneration Int              @default(1)
+  scheduledFor      DateTime?
   idempotencyKey    String           @unique
   traceId           String?
   status            SendIntentStatus @default(PENDING)
@@ -2123,6 +2155,10 @@ model SendIntent {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([organizationId, status])
+  @@index([targetType, status, scheduledFor])
+  @@index([outreachMessageId])
+  @@index([replyId])
   @@index([leadId])
   @@index([campaignId])
   @@index([mailboxId])

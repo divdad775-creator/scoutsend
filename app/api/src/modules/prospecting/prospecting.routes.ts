@@ -752,53 +752,50 @@ router.post("/search", async (req, res) => {
           explanation: string;
         }> = [];
 
-        if (
-          (Array.isArray(fundingStages) &&
-            fundingStages.length > 0) ||
-          person.organization?.latest_funding_stage
-        ) {
+        if (person.organization?.latest_funding_stage) {
           detectedSignals.push({
             signalType: "FUNDING_SIGNAL",
             confidence: 0.92,
-            explanation: `Funding stage: ${person.organization
-              ?.latest_funding_stage ||
-              fundingStages[0] ||
-              "Active"
-              }`,
+            explanation: `Funding stage: ${person.organization.latest_funding_stage}`,
           });
         }
 
-        if (
-          (Array.isArray(signals) &&
-            signals.includes("HIRING")) ||
-          person.organization?.hiring_job_count > 0
-        ) {
+        if (person.organization?.hiring_job_count > 0) {
           detectedSignals.push({
             signalType: "HIRING_SIGNAL",
             confidence: 0.88,
-            explanation: "Active hiring surge",
+            explanation: `${person.organization.hiring_job_count} open roles posted`,
           });
         }
 
         if (
-          Array.isArray(signals) &&
-          signals.includes("GROWTH")
+          typeof person.organization?.headcount_growth_rate === "number" &&
+          person.organization.headcount_growth_rate > 0.1
         ) {
           detectedSignals.push({
             signalType: "GROWTH_SIGNAL",
             confidence: 0.85,
-            explanation: "Headcount growth > 15%",
+            explanation: `Headcount growth ${(person.organization.headcount_growth_rate * 100).toFixed(0)}%`,
           });
         }
 
-        if (
-          Array.isArray(technologies) &&
-          technologies.length > 0
-        ) {
+        const orgTechNames: string[] = Array.isArray(person.organization?.technology_names)
+          ? person.organization.technology_names
+          : [];
+        const matchedTechNames =
+          Array.isArray(technologies) && technologies.length > 0
+            ? orgTechNames.filter((t) =>
+              technologies.some((reqTech: string) =>
+                t.toLowerCase().includes(reqTech.toLowerCase()),
+              ),
+            )
+            : orgTechNames.slice(0, 3);
+
+        if (matchedTechNames.length > 0) {
           detectedSignals.push({
             signalType: "TECH_SIGNAL",
             confidence: 0.9,
-            explanation: `Tech stack match: ${technologies.join(", ")}`,
+            explanation: `Tech stack: ${matchedTechNames.join(", ")}`,
           });
         }
 
@@ -1130,9 +1127,13 @@ router.post("/reveal-email", async (req, res) => {
       normalizedFirstName &&
       normalizedCompany
     ) {
+      const authUser = (req as any).user as { userId?: string; orgId?: string } | undefined;
       const localSibling =
         await prisma.lead.findFirst({
           where: {
+            campaign: authUser?.orgId
+              ? { orgId: authUser.orgId }
+              : { createdById: authUser?.userId },
             companyName: {
               contains: normalizedCompany,
               mode: "insensitive",

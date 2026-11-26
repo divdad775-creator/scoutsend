@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(:not(.light), :not(.light) *));
 
 :root {
   --background: #1a1a2e;
@@ -8,10 +9,11 @@
   --navy-mid: #16213e;
   --navy-deep: #0f3460;
 
-  --red: #f43f5e;
-  --red-dim: #e11d48;
-  --red-text: #f43f5e;
-  --red-glow: rgba(244, 63, 94, 0.2);
+  --red: #6366f1;
+  --red-dim: #4f46e5;
+  --red-text: #818cf8;
+  --red-glow: rgba(99, 102, 241, 0.2);
+  --brand-text: #818cf8;
 
   --accent: #8b5cf6;
   --accent-dim: #7c3aed;
@@ -19,24 +21,44 @@
 
   --surface: #1e2340;
   --surface-2: #252b4a;
-  --border: rgba(255, 255, 255, 0.07);
-  --border-red: rgba(244, 63, 94, 0.35);
+  --surface-3: #2d3559;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-red: rgba(99, 102, 241, 0.35);
 
   --text-primary: #f0f2ff;
   --text-secondary: #9fb3e0;
-  --text-muted: #a4b3e2;
+  --text-muted: #7b8db8;
 
   --success: #4ade80;
   --success-bg: rgba(74, 222, 128, 0.12);
   --success-border: rgba(74, 222, 128, 0.25);
+  --success-text: #4ade80;
   --warning: #fbbf24;
   --warning-bg: rgba(251, 191, 36, 0.12);
   --warning-border: rgba(251, 191, 36, 0.25);
+  --warning-text: #fbbf24;
   --danger: #f87171;
   --danger-bg: rgba(248, 113, 113, 0.12);
-  --danger-border: rgba(248, 113, 113, 0.25);
+  --danger-border: rgba(248, 113, 113, 0.28);
+  --danger-text: #f87171;
 
-  --chart-sent: #f43f5e;
+  --signal-funding-bg: rgba(16, 185, 129, 0.12);
+  --signal-funding-border: rgba(16, 185, 129, 0.28);
+  --signal-funding-text: #34d399;
+  --signal-hiring-bg: rgba(245, 158, 11, 0.12);
+  --signal-hiring-border: rgba(245, 158, 11, 0.28);
+  --signal-hiring-text: #fbbf24;
+  --signal-growth-bg: rgba(56, 189, 248, 0.12);
+  --signal-growth-border: rgba(56, 189, 248, 0.28);
+  --signal-growth-text: #38bdf8;
+  --signal-intent-bg: rgba(139, 92, 246, 0.12);
+  --signal-intent-border: rgba(139, 92, 246, 0.28);
+  --signal-intent-text: #a78bfa;
+  --signal-tech-bg: rgba(99, 102, 241, 0.12);
+  --signal-tech-border: rgba(99, 102, 241, 0.28);
+  --signal-tech-text: #818cf8;
+
+  --chart-sent: #6366f1;
   --chart-opens: #38bdf8;
   --chart-replies: #4ade80;
   --chart-grid: rgba(255, 255, 255, 0.05);
@@ -55,13 +77,14 @@
   --transition-base: 250ms var(--ease-smooth);
   --transition-slow: 400ms var(--ease-expo);
 
+  --shadow-lg: 0 16px 40px -6px rgba(0, 0, 0, 0.5);
   --glass-bg: rgba(30, 35, 64, 0.75);
   --glass-bg-hover: rgba(37, 43, 74, 0.85);
   --glass-border: rgba(255, 255, 255, 0.08);
-  --glass-border-hover: rgba(244, 63, 94, 0.3);
+  --glass-border-hover: rgba(99, 102, 241, 0.35);
   --glass-blur: blur(16px);
   --glass-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.4);
-  --glass-shadow-hover: 0 12px 30px -4px rgba(0, 0, 0, 0.5), 0 0 20px rgba(244, 63, 94, 0.15);
+  --glass-shadow-hover: 0 12px 30px -4px rgba(0, 0, 0, 0.5), 0 0 20px rgba(99, 102, 241, 0.15);
   --glass-highlight: rgba(255, 255, 255, 0.05);
 }
 
@@ -84,6 +107,7 @@
 
   --surface: #ffffff;
   --surface-2: #f5f0e8;
+  --surface-3: #ebe3d5;
 
   --border: #e6ddd0;
   --border-red: rgba(79, 70, 229, 0.25);
@@ -107,6 +131,22 @@
   --danger-border: rgba(220, 38, 38, 0.22);
   --danger-text: #b91c1c;
 
+  --signal-funding-bg: #ecfdf5;
+  --signal-funding-border: rgba(5, 150, 105, 0.25);
+  --signal-funding-text: #047857;
+  --signal-hiring-bg: #fffbeb;
+  --signal-hiring-border: rgba(217, 119, 6, 0.25);
+  --signal-hiring-text: #b45309;
+  --signal-growth-bg: #f0f9ff;
+  --signal-growth-border: rgba(2, 132, 199, 0.25);
+  --signal-growth-text: #0369a1;
+  --signal-intent-bg: #f5f3ff;
+  --signal-intent-border: rgba(124, 58, 237, 0.25);
+  --signal-intent-text: #6d28d9;
+  --signal-tech-bg: #eef2ff;
+  --signal-tech-border: rgba(79, 70, 229, 0.25);
+  --signal-tech-text: #4338ca;
+
   --brand-text: #4338ca;
 
   --chart-sent: #4f46e5;
@@ -115,6 +155,7 @@
   --chart-grid: #e6ddd0;
   --chart-cursor: rgba(26, 17, 24, 0.06);
 
+  --shadow-lg: 0 16px 36px -6px rgba(26, 17, 24, 0.12);
   --glass-bg: rgba(255, 255, 255, 0.85);
   --glass-bg-hover: rgba(250, 246, 239, 0.95);
   --glass-border: #e6ddd0;
@@ -138,11 +179,15 @@ select:-webkit-autofill {
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  --color-primary: var(--text-primary);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
   --color-navy: var(--navy);
   --color-navy-mid: var(--navy-mid);
   --color-red: var(--red);
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
   --color-success: var(--success-text);
   --color-warning: var(--warning-text);
   --color-danger: var(--danger-text);
@@ -188,7 +233,7 @@ body {
 }
 
 .text-muted {
-  color: var(--text-secondary);
+  color: var(--text-muted);
 }
 
 .bg-surface {
@@ -280,7 +325,9 @@ dialog.sheet-panel::backdrop {
 }
 
 @keyframes pulse-red {
-  0%, 100% {
+
+  0%,
+  100% {
     box-shadow: 0 0 0 0 var(--red-glow);
   }
 
@@ -326,14 +373,37 @@ dialog.sheet-panel::backdrop {
   background-size: 200% 100%;
 }
 
-.delay-100 { animation-delay: 0.1s; }
-.delay-200 { animation-delay: 0.2s; }
-.delay-300 { animation-delay: 0.3s; }
-.delay-400 { animation-delay: 0.4s; }
-.delay-500 { animation-delay: 0.5s; }
-.delay-600 { animation-delay: 0.6s; }
-.delay-700 { animation-delay: 0.7s; }
-.delay-800 { animation-delay: 0.8s; }
+.delay-100 {
+  animation-delay: 0.1s;
+}
+
+.delay-200 {
+  animation-delay: 0.2s;
+}
+
+.delay-300 {
+  animation-delay: 0.3s;
+}
+
+.delay-400 {
+  animation-delay: 0.4s;
+}
+
+.delay-500 {
+  animation-delay: 0.5s;
+}
+
+.delay-600 {
+  animation-delay: 0.6s;
+}
+
+.delay-700 {
+  animation-delay: 0.7s;
+}
+
+.delay-800 {
+  animation-delay: 0.8s;
+}
 
 .glow-card {
   box-shadow: var(--glass-shadow);
@@ -419,8 +489,15 @@ dialog.sheet-panel::backdrop {
 }
 
 @keyframes pulse-glow {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.5; }
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.5;
+  }
 }
 
 .reveal {
@@ -435,6 +512,7 @@ dialog.sheet-panel::backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   *,
   *::before,
   *::after {
@@ -463,11 +541,15 @@ dialog.sheet-panel::backdrop {
 }
 
 @keyframes icpspin {
-  to { transform: rotate(360deg); }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes addspin {
-  to { transform: rotate(360deg); }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .icp-card:hover {
@@ -497,28 +579,61 @@ select:focus-visible {
 }
 
 @keyframes ss-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes ss-ping {
-  0% { transform: scale(0.7); opacity: 0.7; }
-  100% { transform: scale(1.5); opacity: 0; }
+  0% {
+    transform: scale(0.7);
+    opacity: 0.7;
+  }
+
+  100% {
+    transform: scale(1.5);
+    opacity: 0;
+  }
 }
 
 @keyframes ss-dot {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 1; }
+
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+
+  50% {
+    opacity: 1;
+  }
 }
 
 @keyframes ss-fadeUp {
-  from { opacity: 0; transform: translateY(14px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @keyframes ss-status {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.4; }
+
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
 }
 
 ::placeholder {
@@ -614,10 +729,25 @@ input:focus-visible {
   animation: pulse-ring 2s var(--ease-expo) infinite;
 }
 
-.status-dot-pulse.status-green  { background: var(--success); color: var(--success); }
-.status-dot-pulse.status-amber  { background: var(--warning); color: var(--warning); }
-.status-dot-pulse.status-red    { background: var(--danger);  color: var(--danger);  }
-.status-dot-pulse.status-brand  { background: var(--red);     color: var(--red);     }
+.status-dot-pulse.status-green {
+  background: var(--success);
+  color: var(--success);
+}
+
+.status-dot-pulse.status-amber {
+  background: var(--warning);
+  color: var(--warning);
+}
+
+.status-dot-pulse.status-red {
+  background: var(--danger);
+  color: var(--danger);
+}
+
+.status-dot-pulse.status-brand {
+  background: var(--red);
+  color: var(--red);
+}
 
 .row-hover-glow {
   transition: background var(--transition-fast), box-shadow var(--transition-fast);
@@ -652,19 +782,29 @@ input:focus-visible {
   animation: loading-dot-bounce 1.4s var(--ease-smooth) infinite both;
 }
 
-.loading-dots span:nth-child(1) { animation-delay: 0s; }
-.loading-dots span:nth-child(2) { animation-delay: 0.16s; }
-.loading-dots span:nth-child(3) { animation-delay: 0.32s; }
+.loading-dots span:nth-child(1) {
+  animation-delay: 0s;
+}
+
+.loading-dots span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.loading-dots span:nth-child(3) {
+  animation-delay: 0.32s;
+}
 
 @keyframes pulse-ring {
   0% {
     transform: scale(0.6);
     opacity: 0.6;
   }
+
   70% {
     transform: scale(2);
     opacity: 0;
   }
+
   100% {
     transform: scale(2);
     opacity: 0;
@@ -672,10 +812,14 @@ input:focus-visible {
 }
 
 @keyframes loading-dot-bounce {
-  0%, 80%, 100% {
+
+  0%,
+  80%,
+  100% {
     transform: scale(0.6);
     opacity: 0.4;
   }
+
   40% {
     transform: scale(1);
     opacity: 1;
@@ -683,18 +827,37 @@ input:focus-visible {
 }
 
 @keyframes float-soft {
-  0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-6px); }
+
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+
+  50% {
+    transform: translateY(-6px);
+  }
 }
 
 @keyframes glow-throb {
-  0%, 100% { box-shadow: 0 0 0 0 var(--red-glow); }
-  50% { box-shadow: 0 0 0 8px transparent; }
+
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--red-glow);
+  }
+
+  50% {
+    box-shadow: 0 0 0 8px transparent;
+  }
 }
 
 @keyframes shimmer-slide {
-  0% { transform: translateX(-100%); }
-  100% { transform: translateX(100%); }
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(100%);
+  }
 }
 
 .shimmer-overlay {
@@ -757,18 +920,41 @@ input:focus-visible {
   background: rgba(15, 23, 42, 0.35);
 }
 
-.stagger-children > * {
+.stagger-children>* {
   animation: fade-up 0.5s var(--ease-expo) both;
 }
 
-.stagger-children > *:nth-child(1)  { animation-delay: 0.00s; }
-.stagger-children > *:nth-child(2)  { animation-delay: 0.05s; }
-.stagger-children > *:nth-child(3)  { animation-delay: 0.10s; }
-.stagger-children > *:nth-child(4)  { animation-delay: 0.15s; }
-.stagger-children > *:nth-child(5)  { animation-delay: 0.20s; }
-.stagger-children > *:nth-child(6)  { animation-delay: 0.25s; }
-.stagger-children > *:nth-child(7)  { animation-delay: 0.30s; }
-.stagger-children > *:nth-child(8)  { animation-delay: 0.35s; }
+.stagger-children>*:nth-child(1) {
+  animation-delay: 0.00s;
+}
+
+.stagger-children>*:nth-child(2) {
+  animation-delay: 0.05s;
+}
+
+.stagger-children>*:nth-child(3) {
+  animation-delay: 0.10s;
+}
+
+.stagger-children>*:nth-child(4) {
+  animation-delay: 0.15s;
+}
+
+.stagger-children>*:nth-child(5) {
+  animation-delay: 0.20s;
+}
+
+.stagger-children>*:nth-child(6) {
+  animation-delay: 0.25s;
+}
+
+.stagger-children>*:nth-child(7) {
+  animation-delay: 0.30s;
+}
+
+.stagger-children>*:nth-child(8) {
+  animation-delay: 0.35s;
+}
 
 .animate-glow-throb {
   animation: glow-throb 2.5s ease-in-out infinite;
@@ -803,6 +989,7 @@ input:focus-visible {
     opacity: 0;
     transform: translateY(16px) scale(0.96);
   }
+
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
@@ -854,6 +1041,7 @@ input:focus-visible {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
 .scrollbar-none::-webkit-scrollbar {
   display: none;
 }

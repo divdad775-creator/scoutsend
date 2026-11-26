@@ -34,6 +34,10 @@ const BLOCKED_EMAIL_STATUSES: EmailStatus[] = [
   EmailStatus.INVALID,
   EmailStatus.BOUNCED,
   EmailStatus.SUPPRESSED,
+  EmailStatus.NOT_FOUND,
+  EmailStatus.PENDING,
+  EmailStatus.PENDING_VERIFICATION,
+  EmailStatus.NOT_ATTEMPTED,
 ];
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;

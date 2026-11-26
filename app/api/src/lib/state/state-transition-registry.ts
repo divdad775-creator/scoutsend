@@ -76,6 +76,7 @@ export type OutreachMessageState =
   | "DISPATCHING"
   | "QUEUED"
   | "SENT"
+  | "FAILED"
   | "BLOCKED"
   | "CANCELLED"
   | "SENDING"
@@ -85,12 +86,13 @@ const OUTREACH_MESSAGE_TRANSITIONS: Record<
   OutreachMessageState,
   OutreachMessageState[]
 > = {
-  DRAFT:       ["VALIDATED", "BLOCKED", "CANCELLED", "SUPPRESSED"],
+  DRAFT:       ["VALIDATED", "QUEUED", "BLOCKED", "CANCELLED", "SUPPRESSED"],
   VALIDATED:   ["AUTHORIZED", "CANCELLED", "SUPPRESSED"],
-  AUTHORIZED:  ["DISPATCHING", "CANCELLED", "SUPPRESSED"],
-  DISPATCHING: ["SENT", "BLOCKED", "CANCELLED", "SUPPRESSED"],
-  QUEUED:      ["SENT", "BLOCKED", "CANCELLED", "SUPPRESSED"],
+  AUTHORIZED:  ["DISPATCHING", "FAILED", "CANCELLED", "SUPPRESSED"],
+  DISPATCHING: ["SENT", "AUTHORIZED", "FAILED", "BLOCKED", "CANCELLED", "SUPPRESSED"],
+  QUEUED:      ["AUTHORIZED", "SENT", "BLOCKED", "CANCELLED", "SUPPRESSED"],
   SENT:        [],
+  FAILED:      [],
   BLOCKED:     [],
   CANCELLED:   [],
   // SENDING is the transient worker-claim state written by send.agent.ts via FOR UPDATE SKIP LOCKED.
@@ -99,6 +101,28 @@ const OUTREACH_MESSAGE_TRANSITIONS: Record<
   // All other SENDING exits (SUPPRESSED, FAILED) are raw Prisma writes that bypass transitionState.
   SENDING:     ["QUEUED", "SENT"],
   SUPPRESSED:  [],
+};
+
+// ---------------------------------------------------------------------------
+// 3b. Reply (reply draft delivery lifecycle)
+// ---------------------------------------------------------------------------
+export type ReplyDraftState =
+  | "DRAFT"
+  | "QUEUED"
+  | "AUTHORIZED"
+  | "DISPATCHING"
+  | "SENT"
+  | "FAILED"
+  | "CANCELLED";
+
+const REPLY_DRAFT_TRANSITIONS: Record<ReplyDraftState, ReplyDraftState[]> = {
+  DRAFT:       ["QUEUED", "AUTHORIZED", "CANCELLED"],
+  QUEUED:      ["AUTHORIZED", "CANCELLED"],
+  AUTHORIZED:  ["DISPATCHING", "FAILED", "CANCELLED"],
+  DISPATCHING: ["SENT", "AUTHORIZED", "FAILED", "CANCELLED"],
+  SENT:        [],
+  FAILED:      ["QUEUED", "AUTHORIZED"],
+  CANCELLED:   [],
 };
 
 // ---------------------------------------------------------------------------
@@ -118,11 +142,9 @@ export type SendIntentState =
 const SEND_INTENT_TRANSITIONS: Record<SendIntentState, SendIntentState[]> = {
   PENDING:       ["DISPATCHING", "FAILED"],
   //
-  // DISPATCHING → DISPATCHING is the stale-lease re-claim path:
-  // the sweeper increments fencingEpoch on the DB row and calls transitionState
-  // to write an audit entry; the status itself stays DISPATCHING so the
-  // re-dispatched worker picks it up normally.
-  DISPATCHING:   ["DISPATCHING", "SENT", "ACCEPTED", "FAILED", "UNKNOWN"],
+  // DISPATCHING → PENDING is the pre-wire stale-lease reclaim path when a worker died before reaching the provider.
+  // DISPATCHING → DISPATCHING is the inline stale-lease re-claim path during active takeover.
+  DISPATCHING:   ["PENDING", "DISPATCHING", "SENT", "ACCEPTED", "FAILED", "UNKNOWN"],
   UNKNOWN:       ["RECONCILING", "HUMAN_REVIEW"],
   RECONCILING:   ["SENT", "ACCEPTED", "FAILED", "UNKNOWN", "UNRESOLVED", "HUMAN_REVIEW"],
   UNRESOLVED:    ["RECONCILING", "HUMAN_REVIEW"],  // operator can trigger another sweep
@@ -272,6 +294,7 @@ export type StatefulModel =
   | "CampaignRun"
   | "Campaign"
   | "OutreachMessage"
+  | "Reply"
   | "SendIntent"
   | "QuotaReservation"
   | "Operation"
@@ -286,6 +309,7 @@ const REGISTRY: Record<StatefulModel, AnyTransitionMap> = {
   CampaignRun:       CAMPAIGN_RUN_TRANSITIONS as AnyTransitionMap,
   Campaign:          CAMPAIGN_TRANSITIONS as AnyTransitionMap,
   OutreachMessage:   OUTREACH_MESSAGE_TRANSITIONS as AnyTransitionMap,
+  Reply:             REPLY_DRAFT_TRANSITIONS as AnyTransitionMap,
   SendIntent:        SEND_INTENT_TRANSITIONS as AnyTransitionMap,
   QuotaReservation:  QUOTA_RESERVATION_TRANSITIONS as AnyTransitionMap,
   Operation:         OPERATION_TRANSITIONS as AnyTransitionMap,

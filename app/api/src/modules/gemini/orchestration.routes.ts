@@ -9,6 +9,7 @@ import {
     pauseCampaign,
     resumeCampaign,
     discoverLeads,
+    topUpLeads,
 } from "./orchestration.controller";
 import { redis } from "../../lib/ioredis";
 
@@ -31,5 +32,6 @@ router.post("/:id/pause", requireOperatorOrAbove, pauseCampaign);
 router.post("/:id/resume", requireOperatorOrAbove, resumeCampaign);
 router.post("/:id/lookalike", requireOperatorOrAbove, aiLimiter, runLookalikeSearch);
 router.post("/:id/discover", requireOperatorOrAbove, aiLimiter, discoverLeads);
+router.post("/:id/top-up", requireOperatorOrAbove, aiLimiter, topUpLeads);
 
 export default router;

@@ -5,6 +5,7 @@ import { logger } from "../../lib/logger";
 import { DeliveryState, Prisma } from "@prisma/client";
 import pLimit from "p-limit";
 import { redis } from "../../lib/ioredis";
+import { classifyBounceEvidence, type BounceKind } from "./bounce-classifier";
 
 interface DeliveryPollLimiters {
     mailbox: ReturnType<typeof pLimit>;
@@ -44,48 +45,89 @@ const SPAM_COMPLAINT_SUBJECTS = [
     /arf.{0,20}report/i,
 ];
 
-type BounceKind = "HARD" | "SOFT";
-type InboxClassification = { type: "BOUNCE"; kind: BounceKind } | { type: "SPAM" } | { type: "REPLY" };
+type InboxClassification =
+    | { type: "BOUNCE"; kind: BounceKind }
+    | { type: "SPAM" }
+    | { type: "REPLY" };
 
-const HARD_BOUNCE_SUBJECTS = [
-    /user.{0,10}unknown/i,
-    /no.{0,10}such.{0,10}user/i,
-    /does.{0,10}not.{0,10}exist/i,
-    /invalid.{0,10}(?:address|recipient|mailbox)/i,
-    /account.{0,20}(?:not found|suspended|terminated|disabled)/i,
-    /550/,
-    /551/,
-    /553/,
-];
+function classifyInboxMessage(
+    fromEmail: string,
+    subject: string,
+    bodyText: string = "",
+): InboxClassification {
+    const combined = `${subject}\n${bodyText.slice(0, 4000)}`;
 
-const SOFT_BOUNCE_SUBJECTS = [
-    /mailbox.{0,20}(?:full|over quota|storage)/i,
-    /quota.{0,20}exceeded/i,
-    /temporarily.{0,20}(?:unavailable|deferred)/i,
-    /try.{0,20}again/i,
-    /451/,
-    /452/,
-];
+    const isBounce =
+        BOUNCE_FROM.some((pattern) => pattern.test(fromEmail)) ||
+        BOUNCE_SUBJECTS.some((pattern) => pattern.test(subject));
 
-function classifyInboxMessage(fromEmail: string, subject: string): InboxClassification {
-    for (const pattern of BOUNCE_FROM) {
-        if (pattern.test(fromEmail)) {
-            const kind: BounceKind = HARD_BOUNCE_SUBJECTS.some(p => p.test(subject)) ? "HARD"
-                : SOFT_BOUNCE_SUBJECTS.some(p => p.test(subject)) ? "SOFT"
-                : "HARD";
-            return { type: "BOUNCE", kind };
-        }
+    if (isBounce) {
+        return {
+            type: "BOUNCE",
+            kind: classifyBounceEvidence({ diagnosticCode: combined }),
+        };
     }
-    for (const pattern of BOUNCE_SUBJECTS) {
-        if (pattern.test(subject)) {
-            const kind: BounceKind = SOFT_BOUNCE_SUBJECTS.some(p => p.test(subject)) ? "SOFT" : "HARD";
-            return { type: "BOUNCE", kind };
-        }
-    }
+
     for (const pattern of SPAM_COMPLAINT_SUBJECTS) {
         if (pattern.test(subject)) return { type: "SPAM" };
     }
+
     return { type: "REPLY" };
+}
+
+function normalizeMessageIdToken(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const inner = trimmed.replace(/^<+|>+$/g, "").trim();
+    if (!inner || !inner.includes("@")) return null;
+    return `<${inner}>`;
+}
+
+export function extractDsnBounceEvidence(bodyText: string): {
+    messageIds: string[];
+    recipientEmails: string[];
+} {
+    const messageIdSet = new Set<string>();
+    const recipientSet = new Set<string>();
+
+    const origMsgIdPatterns = [
+        /^X-Original-Message-ID:\s*(.+)$/gim,
+        /^Message-ID:\s*(<ss\.[^>\r\n]+>)$/gim,
+        /^Message-ID:\s*(<[^>\r\n]+@[^>\r\n]+>)$/gim,
+    ];
+    for (const re of origMsgIdPatterns) {
+        for (const match of bodyText.matchAll(re)) {
+            const normalized = normalizeMessageIdToken(match[1] ?? "");
+            if (
+                normalized &&
+                !normalized.toLowerCase().includes("mailer-daemon") &&
+                !normalized.toLowerCase().includes("mailchannels.net") &&
+                !normalized.toLowerCase().includes("mx.google.com")
+            ) {
+                messageIdSet.add(normalized);
+            }
+        }
+    }
+
+    const recipientPatterns = [
+        /Final-Recipient:\s*[^;\r\n]*;\s*([^\s<>\r\n]+@[^\s<>\r\n]+)/gi,
+        /Original-Recipient:\s*[^;\r\n]*;\s*([^\s<>\r\n]+@[^\s<>\r\n]+)/gi,
+        /wasn['’]t delivered to\s+([^\s<>\r\n]+@[^\s<>\r\n]+)/gi,
+        /<([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>:\s*host\b/gi,
+    ];
+    for (const re of recipientPatterns) {
+        for (const match of bodyText.matchAll(re)) {
+            const email = (match[1] ?? "").trim().toLowerCase().replace(/[.,;>]+$/, "");
+            if (email && email.includes("@")) {
+                recipientSet.add(email);
+            }
+        }
+    }
+
+    return {
+        messageIds: Array.from(messageIdSet),
+        recipientEmails: Array.from(recipientSet),
+    };
 }
 
 async function recordDeliveryEvent(
@@ -96,7 +138,7 @@ async function recordDeliveryEvent(
     mailboxId: string,
     userId: string,
     bounceKind: BounceKind | null = null,
-): Promise<void> {
+): Promise<boolean> {
     const updated = await prisma.outreachMessage.updateMany({
         where: {
             id: outreachMessageId,
@@ -108,22 +150,39 @@ async function recordDeliveryEvent(
         },
     });
 
-    if (updated.count === 0) return;
+    if (updated.count === 0) return false;
 
     if (newState === "BOUNCED" || newState === "SPAM") {
         const shouldSuppress = newState === "SPAM" || bounceKind === "HARD";
 
+        const msgContext = await prisma.outreachMessage.findUnique({
+            where: { id: outreachMessageId },
+            select: {
+                leadId: true,
+                lead: {
+                    select: {
+                        campaignId: true,
+                        campaign: { select: { orgId: true, senderDomainId: true } },
+                    },
+                },
+            },
+        });
+
+        if (shouldSuppress && msgContext?.leadId && newState === "BOUNCED") {
+            await prisma.lead.update({
+                where: { id: msgContext.leadId },
+                data: { emailStatus: "BOUNCED" },
+                select: { id: true },
+            }).catch(() => null);
+        }
+
         if (shouldSuppress && recipientEmail) {
-            const campaignOrg = await prisma.outreachMessage.findUnique({
-                where: { id: outreachMessageId },
-                select: { lead: { select: { campaign: { select: { orgId: true } } } } },
-            });
-            const orgId = campaignOrg?.lead?.campaign?.orgId;
+            const orgId = msgContext?.lead?.campaign?.orgId;
             if (orgId) {
                 await prisma.suppression.upsert({
-                    where: { email_orgId: { email: recipientEmail, orgId } },
+                    where: { email_orgId: { email: recipientEmail.toLowerCase(), orgId } },
                     create: {
-                        email: recipientEmail,
+                        email: recipientEmail.toLowerCase(),
                         orgId,
                         reason: newState === "BOUNCED"
                             ? "Hard bounce — permanent delivery failure"
@@ -136,9 +195,35 @@ async function recordDeliveryEvent(
             }
         }
 
+        const eventType = newState === "BOUNCED"
+            ? bounceKind === "HARD"
+                ? "HARD_BOUNCE"
+                : bounceKind === "SOFT"
+                    ? "SOFT_BOUNCE"
+                    : "BOUNCE"
+            : "SPAM_COMPLAINT";
+
+        await prisma.deliverabilityEvent.create({
+            data: {
+                type: eventType,
+                severity: bounceKind === "HARD" || newState === "SPAM" ? "CRITICAL" : "WARNING",
+                campaignId: msgContext?.lead?.campaignId ?? null,
+                senderDomainId: msgContext?.lead?.campaign?.senderDomainId ?? null,
+                senderMailboxId: mailboxId,
+                metadata: {
+                    outreachMessageId,
+                    recipientEmail,
+                    bounceKind,
+                    detectedAt: receivedAt.toISOString(),
+                },
+            },
+        }).catch(() => null);
+
         await incrementMailboxDeliverabilityRate(mailboxId, newState);
         await incrementDomainDeliverabilityRate(outreachMessageId, newState);
     }
+
+    return true;
 }
 
 async function incrementMailboxDeliverabilityRate(
@@ -276,10 +361,11 @@ export async function pollMailboxDeliveryEvents(mailboxId: string, limiters: Del
         select: {
             id: true,
             credentials: true,
-            lastReplyCheckedAt: true,
+            lastDeliveryCheckedAt: true,
             emailAddress: true,
             providerType: true,
             createdById: true,
+            orgId: true,
         },
     });
 
@@ -291,7 +377,7 @@ export async function pollMailboxDeliveryEvents(mailboxId: string, limiters: Del
     // Skip if this mailbox is in an exponential backoff window after consecutive failures.
     if (await shouldSkipDeliveryDueToBackoff(mailboxId)) return;
 
-    const since = mailbox.lastReplyCheckedAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const since = mailbox.lastDeliveryCheckedAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
 
     const provider = createMailProvider(decryptMailboxCredentials<MailboxCredentials>(mailbox.credentials, `mailbox:${mailboxId}`));
 
@@ -299,10 +385,7 @@ export async function pollMailboxDeliveryEvents(mailboxId: string, limiters: Del
     try {
         inboxMessages = await provider.fetchReplies(since);
     } catch (err: unknown) {
-        const safeErr = err instanceof Error
-            ? { message: err.message, name: err.name, code: (err as any).code }
-            : String(err);
-        logger.error({ err: safeErr, mailboxId }, "[deliveryPoller] fetchReplies error");
+        logger.error({ err: formatSafeError(err), mailboxId }, "[deliveryPoller] fetchReplies error");
         await recordDeliveryPollFailure(mailboxId);
         return;
     }
@@ -310,78 +393,107 @@ export async function pollMailboxDeliveryEvents(mailboxId: string, limiters: Del
     let bounces = 0;
     let complaints = 0;
 
-    const bounceSpamMessages = inboxMessages.filter(
-        (msg) => classifyInboxMessage(msg.fromEmail, msg.subject).type !== "REPLY"
+    const bounceSpamMessages = inboxMessages
+        .map((msg) => ({
+            msg,
+            classification: classifyInboxMessage(msg.fromEmail, msg.subject, msg.bodyText),
+            evidence: extractDsnBounceEvidence(msg.bodyText),
+        }))
+        .filter((entry) => entry.classification.type !== "REPLY");
+
+    const allMessageIdCandidates = Array.from(
+        new Set(
+            bounceSpamMessages.flatMap((entry) => [
+                ...(entry.msg.inReplyToId ? [entry.msg.inReplyToId] : []),
+                ...entry.evidence.messageIds,
+            ]),
+        ),
     );
 
-    const replyToIds = bounceSpamMessages
-        .map((msg) => msg.inReplyToId)
-        .filter((id): id is string => Boolean(id));
-
-    const outreachByExternalId = replyToIds.length > 0
+    const outreachByExternalId = allMessageIdCandidates.length > 0
         ? new Map(
             (await prisma.outreachMessage.findMany({
-                where: { externalMessageId: { in: replyToIds } },
+                where: { externalMessageId: { in: allMessageIdCandidates } },
                 select: { id: true, externalMessageId: true, lead: { select: { email: true } } },
             })).map((o) => [o.externalMessageId!, o])
           )
         : new Map<string, { id: string; lead: { email: string | null } }>();
 
-    for (const msg of bounceSpamMessages) {
-        const classification = classifyInboxMessage(msg.fromEmail, msg.subject);
+    for (const { msg, classification, evidence } of bounceSpamMessages) {
         const newState: DeliveryState = classification.type === "BOUNCE" ? "BOUNCED" : "SPAM";
         const bounceKind = classification.type === "BOUNCE" ? classification.kind : null;
 
-        if (msg.inReplyToId) {
-            const outreach = outreachByExternalId.get(msg.inReplyToId);
+        let matchedOutreachId: string | null = null;
+        let matchedRecipientEmail: string | null = null;
+
+        const messageIdCandidates = [
+            ...(msg.inReplyToId ? [msg.inReplyToId] : []),
+            ...evidence.messageIds,
+        ];
+        for (const extId of messageIdCandidates) {
+            const outreach = outreachByExternalId.get(extId);
             if (outreach) {
-                await recordDeliveryEvent(
-                    outreach.id,
-                    newState,
-                    outreach.lead.email,
-                    msg.receivedAt,
-                    mailboxId,
-                    mailbox.createdById,
-                    bounceKind
-                );
-                if (newState === "BOUNCED") bounces++;
-                else complaints++;
-                continue;
+                matchedOutreachId = outreach.id;
+                matchedRecipientEmail = outreach.lead.email ?? evidence.recipientEmails[0] ?? null;
+                break;
             }
         }
 
-        const lead = await prisma.lead.findFirst({
-            where: { email: msg.fromEmail, deletedAt: null },
-            select: {
-                id: true,
-                email: true,
-                outreachMessages: {
-                    where: { deliveryState: { in: ["SENT", "DELIVERED", "OPENED"] } },
-                    orderBy: { sentAt: "desc" },
-                    take: 1,
-                    select: { id: true },
-                },
-            },
-        });
+        if (!matchedOutreachId) {
+            const candidateEmails = [...evidence.recipientEmails, msg.fromEmail.toLowerCase()].filter(Boolean);
+            for (const candidateEmail of candidateEmails) {
+                const lead = await prisma.lead.findFirst({
+                    where: {
+                        email: { equals: candidateEmail, mode: "insensitive" },
+                        deletedAt: null,
+                        campaign: {
+                            OR: [
+                                { senderMailboxId: mailboxId },
+                                { senderMailboxes: { some: { id: mailboxId } } },
+                                { createdById: mailbox.createdById },
+                                ...(mailbox.orgId ? [{ orgId: mailbox.orgId }] : []),
+                            ],
+                        },
+                    },
+                    select: {
+                        id: true,
+                        email: true,
+                        outreachMessages: {
+                            where: { deliveryState: { in: ["SENT", "DELIVERED", "OPENED"] } },
+                            orderBy: { sentAt: "desc" },
+                            take: 1,
+                            select: { id: true },
+                        },
+                    },
+                });
+                if (lead?.outreachMessages[0]) {
+                    matchedOutreachId = lead.outreachMessages[0].id;
+                    matchedRecipientEmail = lead.email ?? candidateEmail;
+                    break;
+                }
+            }
+        }
 
-        if (lead?.outreachMessages[0]) {
-            await recordDeliveryEvent(
-                lead.outreachMessages[0].id,
+        if (matchedOutreachId) {
+            const recorded = await recordDeliveryEvent(
+                matchedOutreachId,
                 newState,
-                lead.email,
+                matchedRecipientEmail,
                 msg.receivedAt,
                 mailboxId,
                 mailbox.createdById,
-                bounceKind
+                bounceKind,
             );
-            if (newState === "BOUNCED") bounces++;
-            else complaints++;
+            if (recorded) {
+                if (newState === "BOUNCED") bounces++;
+                else complaints++;
+            }
         }
     }
 
     await prisma.senderMailbox.update({
         where: { id: mailboxId },
-        data: { lastReplyCheckedAt: new Date() },
+        data: { lastDeliveryCheckedAt: new Date() },
     });
 
     // Clear the delivery-poll backoff after a successful fetch and DB write.
@@ -390,6 +502,12 @@ export async function pollMailboxDeliveryEvents(mailboxId: string, limiters: Del
     if (bounces > 0 || complaints > 0) {
         logger.info({ mailboxId, bounces, complaints }, "[deliveryPoller] delivery events recorded");
     }
+}
+
+function formatSafeError(err: unknown): { message: string; name: string; code: unknown } | string {
+    return err instanceof Error
+        ? { message: err.message, name: err.name, code: (err as Error & { code?: unknown }).code }
+        : String(err);
 }
 
 export async function pollAllMailboxDeliveryEvents(): Promise<void> {
@@ -405,10 +523,7 @@ export async function pollAllMailboxDeliveryEvents(): Promise<void> {
         try {
             await limiters.mailbox(() => pollMailboxDeliveryEvents(mb.id, limiters));
         } catch (err: unknown) {
-            const safeErr = err instanceof Error
-                ? { message: err.message, name: err.name, code: (err as any).code }
-                : String(err);
-            logger.error({ err: safeErr, mailboxId: mb.id }, "[deliveryPoller] uncaught error polling mailbox");
+            logger.error({ err: formatSafeError(err), mailboxId: mb.id }, "[deliveryPoller] uncaught error polling mailbox");
         }
     }
 }

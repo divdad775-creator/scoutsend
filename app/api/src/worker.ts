@@ -1,14 +1,10 @@
-import dotenv from "dotenv";
-import path from "path";
-
-dotenv.config({
-  path: path.resolve(process.cwd(), ".env"),
-});
+import "dotenv/config";
 
 import { logger } from "./lib/logger";
 import { validateSecrets } from "./lib/secrets.validator";
 import { startPostmasterWorker } from "./modules/Deliverybilityevents/postmaster.worker";
 import { startCampaignScheduler } from "./modules/gemini/campaign.scheduler";
+import { wireProcessShutdown } from "./modules/gemini/worker-runtime";
 
 import "./modules/webhook/delivery.worker";
 import "./modules/crm/crm-sync.worker";
@@ -16,6 +12,7 @@ import "./modules/gemini/workers";
 import "../../../packages/queue/src/audit.worker";
 
 validateSecrets();
+wireProcessShutdown();
 
 startPostmasterWorker();
 

@@ -10,7 +10,6 @@ import pLimit from "p-limit";
 import { z } from "zod";
 import { callGateway } from "../../lib/llm-gateway";
 import {
-    callGeminiWithTools,
     GeminiPipelineError,
     MODELS,
     SchemaType,
@@ -238,10 +237,17 @@ async function _runReviewAgent(
 ): Promise<ReviewSummary> {
     const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
-        select: { id: true, status: true, createdById: true, provenStats: true },
+        select: {
+            id: true,
+            status: true,
+            createdById: true,
+            provenStats: true,
+            outreachApprovalMode: true,
+        },
     });
 
     if (!campaign) throw new Error("Campaign not found");
+    const approvalMode = campaign.outreachApprovalMode ?? "REVIEW_BORDERLINE";
 
     const thresholds = await getQualityThresholds(campaignId);
 
@@ -445,6 +451,16 @@ async function _runReviewAgent(
         );
 
         let verdict = classifyMessage(evalStatus, spam, person, thresholds, rawHeuristic);
+        if (
+            approvalMode === "AUTO" &&
+            evalStatus === "OK" &&
+            !isComplianceBlocked &&
+            spam !== null &&
+            person !== null &&
+            spam < Math.min(0.85, thresholds.spamRiskMax + 0.15)
+        ) {
+            verdict = "AUTO_APPROVE";
+        }
         if (verdict === "AUTO_APPROVE" && isComplianceBlocked) {
             verdict = "QUALITY_AGENT";
         }
@@ -467,6 +483,9 @@ async function _runReviewAgent(
         } else if (verdict === "GENERATION_FAILED") {
             generationFailed++;
             generationFailedRecords.push({ id: message.id, leadId: message.leadId });
+        } else if (approvalMode === "REVIEW_ALL") {
+            // Campaign governance requires manual review for every draft
+            sentToQualityAgent++;
         } else if (verdict === "AUTO_APPROVE") {
             approvedRecords.push({
                 id: message.id,
@@ -601,10 +620,27 @@ async function _runReviewAgent(
     }
 
     if (followUpPass) {
-        if (autoApproved > 0) {
+        const approvedQueuedCount = await prisma.outreachMessage.count({
+            where: {
+                lead: { campaignId, deletedAt: null },
+                approvalStatus: "APPROVED",
+                deliveryState: "QUEUED",
+                OR: [{ complianceStatus: null }, { complianceStatus: { not: "BLOCKED" } }],
+            },
+        });
+
+        if (approvedQueuedCount > 0) {
             const jobId = `send-batch-${campaignId}`;
             const existingJob = await sendQueue.getJob(jobId);
-            if (!existingJob) {
+            let canEnqueue = !existingJob;
+            if (existingJob) {
+                const state = await existingJob.getState().catch(() => "unknown");
+                if (state === "completed" || state === "failed") {
+                    await existingJob.remove().catch(() => null);
+                    canEnqueue = true;
+                }
+            }
+            if (canEnqueue) {
                 await sendQueue.add(
                     "send-batch",
                     { campaignId },
@@ -621,16 +657,47 @@ async function _runReviewAgent(
             {
                 campaignId,
                 autoApproved,
+                approvedQueuedCount,
                 heldForReview: qualitySummary.heldForReview,
                 complianceBlocked: complianceSummary.blocked,
             },
             "[review.agent] Follow-up pass complete",
         );
     } else {
-        await prisma.campaign.update({
-            where: { id: campaignId },
-            data: { status: hasPendingReview ? "REVIEW" : "QUEUED" },
-        });
+        if (hasPendingReview) {
+            await prisma.campaign.update({
+                where: { id: campaignId },
+                data: { status: "REVIEW" },
+            });
+        } else if (generationFailed === 0) {
+            const [approvedCount, pendingDraftCount] = await Promise.all([
+                prisma.outreachMessage.count({
+                    where: {
+                        lead: { campaignId, deletedAt: null },
+                        approvalStatus: "APPROVED",
+                    },
+                }),
+                prisma.outreachMessage.count({
+                    where: {
+                        lead: { campaignId, deletedAt: null },
+                        approvalStatus: "PENDING",
+                        deliveryState: "DRAFT",
+                    },
+                }),
+            ]);
+
+            if (pendingDraftCount > 0) {
+                await prisma.campaign.update({
+                    where: { id: campaignId },
+                    data: { status: "REVIEW" },
+                });
+            } else if (approvedCount > 0) {
+                await prisma.campaign.update({
+                    where: { id: campaignId },
+                    data: { status: "QUEUED" },
+                });
+            }
+        }
     }
 
     return {

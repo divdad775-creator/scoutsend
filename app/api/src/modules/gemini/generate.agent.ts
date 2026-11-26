@@ -883,22 +883,30 @@ ${topSignals || "No signals available"}${weakSignalBlock}${feedbackBlock}${compe
         );
     }
 
-    // Recompute proposalHash over the normalized payload so that the
-    // execution service's verifyProposalIntegrity() check sees a consistent
-    // hash. Without this, the normalization step (placeholder sanitization,
-    // confidence recalibration, variant cleanup) invalidates the original
-    // hash that callGateway() minted over the raw LLM output.
+    // Strip ephemeral heuristic telemetry so the canonical payload matches
+    // GeneratedProposalCache's persisted columns and verifyProposalIntegrity()
+    // produces an identical hash both in-memory and after cache reconstruction.
+    const canonicalPayload: GeneratedMessage = {
+        subject: normalizedPayload.subject,
+        body: normalizedPayload.body,
+        confidence: normalizedPayload.confidence,
+        ...(normalizedPayload.subjectVariant !== undefined ? { subjectVariant: normalizedPayload.subjectVariant } : {}),
+        ...(normalizedPayload.leadingSignal !== undefined ? { leadingSignal: normalizedPayload.leadingSignal } : {}),
+        ...(normalizedPayload.ctaTier !== undefined ? { ctaTier: normalizedPayload.ctaTier } : {}),
+    };
+
     const recomputedHash = createProposalHash({
         agentName: proposal.agentName,
         requestFingerprint: proposal.requestFingerprint,
         contextHash: proposal.contextHash,
-        payload: normalizedPayload,
-        agentConfidence: proposal.agentConfidence,
+        payload: canonicalPayload,
+        agentConfidence: canonicalPayload.confidence,
     });
 
     return {
         ...proposal,
-        payload: normalizedPayload,
+        agentConfidence: canonicalPayload.confidence,
+        payload: canonicalPayload,
         proposalHash: recomputedHash,
     };
 }

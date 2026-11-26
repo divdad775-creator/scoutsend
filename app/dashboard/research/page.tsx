@@ -1542,7 +1542,7 @@ export default function ResearchPage() {
 
                 <div className="flex-1 flex min-h-0 overflow-hidden">
                     <div
-                        className="flex-shrink-0 w-52 overflow-y-auto px-5 py-5"
+                        className="hidden md:block flex-shrink-0 w-52 overflow-y-auto px-5 py-5"
                         style={{ borderRight: "1px solid var(--border)" }}
                     >
                         <FilterSidebar
@@ -1625,7 +1625,7 @@ export default function ResearchPage() {
                         </div>
 
                         {activeLead && (
-                            <div className="w-80 xl:w-96 flex-shrink-0 overflow-y-auto">
+                            <div className="fixed inset-y-0 right-0 z-30 w-full sm:w-96 lg:static lg:w-80 xl:w-96 flex-shrink-0 overflow-y-auto bg-[var(--surface)] shadow-2xl lg:shadow-none">
                                 <LeadDrawer
                                     lead={activeLead}
                                     onClose={() => setActiveLead(null)}

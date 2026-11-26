@@ -3,7 +3,9 @@ import { prisma } from "../../lib/prisma";
 import { runGraphPipeline, CampaignPausedError, CampaignPipelineBusyError, NoSenderError } from "./orchestration.graph";
 import { verifySenderDomainDnsInternal, getCachedDnsStatus } from "../senderDomain/senderDomain.services";
 import { verifyMailboxConnection, verifyMailboxDns } from "../senderMailbox/senderMailbox.services";
+import { validateSequenceSteps } from "../sequences/sequence.service";
 import { createLinkedInProvider } from "../../lib/linkedIn";
+import { resolveCampaignMailboxIds } from "../../lib/send/campaign-mailbox-pool";
 import { logger } from "../../lib/logger";
 import { redis } from "../../lib/ioredis";
 import type { ResumePoint } from "./orchestration.types";
@@ -230,6 +232,35 @@ async function assertMailboxDnsValid(
     }
 }
 
+async function assertCampaignMailboxesReady(
+    campaign: {
+        senderMailboxId?: string | null;
+        senderMailboxes?: ReadonlyArray<{ id: string }> | null;
+    },
+    triggeredBy: string,
+    mode: "launching" | "resuming",
+): Promise<void> {
+    const mailboxIds = resolveCampaignMailboxIds(campaign);
+    if (mailboxIds.length === 0) return;
+
+    let connectedCount = 0;
+    for (const mailboxId of mailboxIds) {
+        await assertMailboxDnsValid(mailboxId, triggeredBy);
+        const mailboxCheck = await verifyMailboxConnection(mailboxId, triggeredBy).catch(() => ({
+            connected: false,
+        }));
+        if (mailboxCheck.connected) {
+            connectedCount++;
+        }
+    }
+
+    if (connectedCount === 0) {
+        throw new Error(
+            `Campaign sender mailbox connection failed. Please re-authenticate your mailbox before ${mode}.`,
+        );
+    }
+}
+
 function classifyCampaignError(err: unknown): { code: string; message: string } {
     const rawMessage = err instanceof Error ? err.message : String(err);
     const normalized = rawMessage.toLowerCase();
@@ -265,26 +296,38 @@ function classifyCampaignError(err: unknown): { code: string; message: string } 
     } else if (normalized.includes("no leads") || normalized.includes("has no leads")) {
         code = "NO_LEADS";
         message = `No Leads: This campaign has no leads. Add at least one lead before launching.`;
-    } else if (normalized.includes("no sequence") || normalized.includes("has no sequence")) {
+    } else if (normalized.includes("no sequence") || normalized.includes("has no sequence") || normalized.includes("sequence step")) {
         code = "NO_SEQUENCE";
-        message = `No Sequence: This campaign has no email sequence steps. Add at least one step before launching.`;
+        message = rawMessage.includes("—") ? `No Sequence: ${rawMessage.split("—").slice(1).join("—").trim()}` : `No Sequence: This campaign has no email sequence steps. Add at least one step before launching.`;
     }
 
     return { code, message };
 }
 
 async function preflightCheck(campaignId: string): Promise<void> {
-    const [leadCount, stepCount] = await Promise.all([
+    const [leadCount, sequenceSteps] = await Promise.all([
         prisma.lead.count({ where: { campaignId, deletedAt: null } }),
-        prisma.sequenceStep.count({ where: { campaignId } }),
+        prisma.sequenceStep.findMany({
+            where: { campaignId },
+            orderBy: { stepIndex: "asc" },
+            select: {
+                stepIndex: true,
+                channel: true,
+                trigger: true,
+                delayDays: true,
+                subjectTemplate: true,
+                messageTemplate: true,
+            },
+        }),
     ]);
 
     if (leadCount === 0) {
         throw new Error(`Campaign has no leads — add at least one lead before launching.`);
     }
 
-    if (stepCount === 0) {
-        throw new Error(`Campaign has no sequence steps — add at least one email step before launching.`);
+    const sequenceError = validateSequenceSteps(sequenceSteps);
+    if (sequenceError) {
+        throw new Error(`Campaign has no sequence steps — ${sequenceError}`);
     }
 }
 
@@ -426,7 +469,11 @@ async function lockResume(campaignId: string, triggeredBy: string): Promise<Resu
                 select: { currentNode: true },
             });
 
-            const rawResumeFrom = checkpoint?.currentNode ?? campaign.previousStatus;
+            const normalizedNode =
+                checkpoint?.currentNode === "QUALIFYING"
+                    ? "RESEARCHING"
+                    : checkpoint?.currentNode;
+            const rawResumeFrom = normalizedNode ?? campaign.previousStatus;
 
             if (!isResumePoint(rawResumeFrom)) {
                 throw new CampaignResumeError(
@@ -457,9 +504,10 @@ async function lockResume(campaignId: string, triggeredBy: string): Promise<Resu
                 }
             }
 
+            const targetStatus = resumeFrom === "REVIEW" ? "QUEUED" : resumeFrom;
             const updated = await tx.campaign.updateMany({
                 where: { id: campaignId, status: "PAUSED" },
-                data: { status: "QUEUED", previousStatus: null },
+                data: { status: targetStatus, previousStatus: null },
             });
 
             if (updated.count === 0) {
@@ -481,7 +529,12 @@ export async function runCampaign(
 
     const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
-        select: { name: true, senderDomainId: true, senderMailboxId: true },
+        select: {
+            name: true,
+            senderDomainId: true,
+            senderMailboxId: true,
+            senderMailboxes: { select: { id: true } },
+        },
     });
 
     if (!campaign) throw new CampaignNotFoundError(campaignId);
@@ -500,13 +553,7 @@ export async function runCampaign(
             await assertSenderDomainDnsValid(campaign.senderDomainId, triggeredBy);
         }
 
-        if (campaign.senderMailboxId) {
-            await assertMailboxDnsValid(campaign.senderMailboxId, triggeredBy);
-            const mailboxCheck = await verifyMailboxConnection(campaign.senderMailboxId, triggeredBy).catch(() => ({ connected: false }));
-            if (!mailboxCheck.connected) {
-                throw new Error("Campaign sender mailbox connection failed. Please re-authenticate your mailbox before launching.");
-            }
-        }
+        await assertCampaignMailboxesReady(campaign, triggeredBy, "launching");
 
         const linkedinHandle = await createLinkedInProvider(campaignId).catch(() => null);
         if (linkedinHandle) {
@@ -699,7 +746,11 @@ export async function resumeCampaign(
     try {
         const campaignForChecks = await prisma.campaign.findUnique({
             where: { id: campaignId },
-            select: { senderDomainId: true, senderMailboxId: true },
+            select: {
+                senderDomainId: true,
+                senderMailboxId: true,
+                senderMailboxes: { select: { id: true } },
+            },
         });
 
         if (!campaignForChecks) throw new CampaignNotFoundError(campaignId);
@@ -710,13 +761,7 @@ export async function resumeCampaign(
             await assertSenderDomainDnsValid(campaignForChecks.senderDomainId, triggeredBy);
         }
 
-        if (campaignForChecks.senderMailboxId) {
-            await assertMailboxDnsValid(campaignForChecks.senderMailboxId, triggeredBy);
-            const mailboxCheck = await verifyMailboxConnection(campaignForChecks.senderMailboxId, triggeredBy).catch(() => ({ connected: false }));
-            if (!mailboxCheck.connected) {
-                throw new Error("Campaign sender mailbox connection failed. Please re-authenticate your mailbox before resuming.");
-            }
-        }
+        await assertCampaignMailboxesReady(campaignForChecks, triggeredBy, "resuming");
 
         const linkedinHandle = await createLinkedInProvider(campaignId).catch(() => null);
         if (linkedinHandle) {

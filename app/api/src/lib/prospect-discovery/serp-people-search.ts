@@ -1,7 +1,8 @@
+import { createHash } from "crypto";
 import { serperSearch, type SerperResult } from "../serper";
 import { callGemini, MODELS, parseSafeJson } from "../../modules/gemini/gemini.client";
 import { logger } from "../logger";
-import { isRealPerson } from "./shared";
+import { isRealPerson, extractLinkedInSlug } from "./shared";
 
 export interface SerpPersonLead {
     id: string;
@@ -22,6 +23,7 @@ export interface SerpPersonLead {
 }
 
 interface GeminiExtractedPerson {
+    itemIndex?: number;
     firstName?: string;
     lastName?: string;
     title?: string;
@@ -29,6 +31,29 @@ interface GeminiExtractedPerson {
     website?: string;
     location?: string;
     linkedinUrl?: string;
+}
+
+export function buildSerpPersonExternalId(params: {
+    firstName: string;
+    lastName: string;
+    companyName: string;
+    title?: string;
+    linkedinUrl?: string | null;
+}): string {
+    const slug = params.linkedinUrl ? extractLinkedInSlug(params.linkedinUrl) : null;
+    if (slug) {
+        return `li:${slug.toLowerCase()}`;
+    }
+
+    const raw = [
+        params.companyName.trim().toLowerCase(),
+        params.firstName.trim().toLowerCase(),
+        params.lastName.trim().toLowerCase(),
+        (params.title ?? "").trim().toLowerCase(),
+    ].join("|");
+
+    const hash = createHash("sha256").update(raw).digest("hex").slice(0, 24);
+    return `serp:${hash}`;
 }
 
 async function extractRealPeopleWithGemini(
@@ -50,6 +75,7 @@ async function extractRealPeopleWithGemini(
                 "Extract real human decision-maker profiles from Google SERP search results.",
                 "Return ONLY a JSON array of objects: [",
                 "  {",
+                "    \"itemIndex\": 1,",
                 "    \"firstName\": \"John\",",
                 "    \"lastName\": \"Doe\",",
                 "    \"title\": \"VP of Sales\",",
@@ -59,7 +85,7 @@ async function extractRealPeopleWithGemini(
                 "    \"linkedinUrl\": \"https://www.linkedin.com/in/johndoe\"",
                 "  }",
                 "]",
-                "Never invent fake names like 'Prospect', 'Unknown', or 'Company'. Only extract real people mentioned in the search results.",
+                "Set itemIndex to the 1-based Item number the profile came from. Never invent fake names like 'Prospect', 'Unknown', or 'Company'. Only extract real people mentioned in the search results.",
             ].join(" "),
             userPrompt: `Extract real people from these search results:\n\n${textPayload}`,
             metadata: { source: "gemini-people-extractor" },
@@ -75,16 +101,33 @@ async function extractRealPeopleWithGemini(
                 : [];
 
         const validResults: SerpPersonLead[] = [];
-        list.forEach((p, idx) => {
+        list.forEach((p) => {
             const fn = p.firstName || "";
             const ln = p.lastName || "";
             const cn = p.companyName || "";
             const tt = p.title || "Decision Maker";
 
             if (isRealPerson(fn, ln, cn, tt)) {
+                const matchedItem =
+                    typeof p.itemIndex === "number" && p.itemIndex >= 1 && p.itemIndex <= items.length
+                        ? items[p.itemIndex - 1]
+                        : items.find(
+                              (it) =>
+                                  it.title?.toLowerCase().includes(fn.toLowerCase()) &&
+                                  it.title?.toLowerCase().includes(ln.toLowerCase()),
+                          );
+                const resolvedLinkedIn = p.linkedinUrl || matchedItem?.link || null;
+                const externalId = buildSerpPersonExternalId({
+                    firstName: fn,
+                    lastName: ln,
+                    companyName: cn,
+                    title: tt,
+                    linkedinUrl: resolvedLinkedIn,
+                });
+
                 validResults.push({
-                    id: `serp-lead-${idx}`,
-                    externalId: `serp-${idx}`,
+                    id: externalId,
+                    externalId,
                     firstName: fn,
                     lastName: ln,
                     companyName: cn,
@@ -94,7 +137,7 @@ async function extractRealPeopleWithGemini(
                     emailStatus: "UNVERIFIED",
                     seniority: "Executive",
                     location: p.location || defaultLocation,
-                    linkedinUrl: p.linkedinUrl || items[idx]?.link || null,
+                    linkedinUrl: resolvedLinkedIn,
                     qualificationScore: 0.9,
                     source: "SERP_XRAY",
                     signals: [
@@ -111,10 +154,10 @@ async function extractRealPeopleWithGemini(
     }
 }
 
-function extractPeopleByTitleParsing(items: SerperResult[], defaultLocation: string): SerpPersonLead[] {
+export function extractPeopleByTitleParsing(items: SerperResult[], defaultLocation: string): SerpPersonLead[] {
     const results: SerpPersonLead[] = [];
 
-    items.forEach((item, idx) => {
+    items.forEach((item) => {
         if (!item.title || !item.link) return;
 
         const cleanTitle = item.title.replace(/\s*\|\s*LinkedIn$/i, "").replace(/\s*-\s*LinkedIn$/i, "").trim();
@@ -128,9 +171,17 @@ function extractPeopleByTitleParsing(items: SerperResult[], defaultLocation: str
         const companyName = parts[2]?.trim() || "";
 
         if (isRealPerson(firstName, lastName, companyName, jobTitle)) {
+            const externalId = buildSerpPersonExternalId({
+                firstName,
+                lastName,
+                companyName,
+                title: jobTitle,
+                linkedinUrl: item.link,
+            });
+
             results.push({
-                id: `serp-lead-${idx}`,
-                externalId: `serp-${idx}`,
+                id: externalId,
+                externalId,
                 firstName,
                 lastName,
                 companyName,
@@ -158,12 +209,13 @@ export async function searchSerpPeople(params: {
     titles?: string[];
     locations?: string[];
     industries?: string[];
+    numResults?: number;
 }): Promise<SerpPersonLead[]> {
     const titleQuery = params.titles?.length
-        ? `"${params.titles.join('" OR "')}"`
+        ? `("${params.titles.join('" OR "')}")`
         : params.q
             ? `"${params.q}"`
-            : '"CEO" OR "Founder" OR "VP Sales"';
+            : '("CEO" OR "Founder" OR "VP Sales")';
     const locationQuery = params.locations?.length ? `"${params.locations[0]}"` : "";
     const industryQuery = params.industries?.length ? `"${params.industries[0]}"` : "";
 
@@ -172,10 +224,10 @@ export async function searchSerpPeople(params: {
 
     let items: SerperResult[];
     try {
-        items = await serperSearch(query, "search", 15);
+        items = await serperSearch(query, "search", params.numResults ?? 15);
     } catch (err) {
         logger.warn({ err, query }, "[prospecting] SERP people search failed");
-        return [];
+        throw err;
     }
 
     if (items.length === 0) return [];

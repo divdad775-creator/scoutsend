@@ -1,5 +1,5 @@
 import pLimit from "p-limit";
-import { embedText } from "@/app/api/src/modules/gemini/gemini.client";
+import { embedText, embedTexts } from "@/app/api/src/modules/gemini/gemini.client";
 import { CompanySignals, ICPProfile } from "./extract-signals";
 import { ApolloOrg } from "./apolloCompanies";
 import { logger } from "@/app/api/src/lib/logger";
@@ -239,47 +239,65 @@ export async function rerankBySimilarity(
 
     const startedAt = Date.now();
     let embedFailures = 0;
-    const limit = pLimit(EMBED_CONCURRENCY);
 
-    const ranked = await Promise.all(
-        candidates.map((org) =>
-            limit(async (): Promise<RankedOrg> => {
-                const orgText = [org.name, org.short_description, org.industry, ...(org.keywords ?? [])]
-                    .filter(Boolean)
-                    .join(" ");
-
-                const haystack = orgSearchableText(org);
-                const industry = industryMatchScore(org, deterministicIcp.industries);
-                const keyword = textOverlapScore(haystack, deterministicIcp.keywords);
-                const technology = textOverlapScore(haystack, deterministicIcp.techStack);
-                const employee = employeeMatchScore(org, deterministicIcp.employeeRanges);
-                const completeness = completenessScore(org);
-
-                let embedding = 0;
-                try {
-                    const vec = await embedText(orgText);
-                    embedding = toUnitScore(cosine(icpVec, vec));
-                } catch (err) {
-                    embedFailures += 1;
-                    logger.warn(
-                        { orgId: org.id, name: org.name, err },
-                        "[lookalike.rerank] Company embedding failed — scored as 0 for embedding component"
-                    );
-                }
-
-                return {
-                    ...org,
-                    embeddingScore: Math.round(embedding * 100),
-                    industryScore: Math.round(industry * 100),
-                    keywordScore: Math.round(keyword * 100),
-                    employeeScore: Math.round(employee * 100),
-                    technologyScore: Math.round(technology * 100),
-                    completenessScore: Math.round(completeness * 100),
-                    similarityScore: blendScore({ embedding, industry, keyword, employee, technology, completeness }),
-                };
-            })
-        )
+    const orgTexts = candidates.map((org) =>
+        [org.name, org.short_description, org.industry, ...(org.keywords ?? [])]
+            .filter(Boolean)
+            .join(" ")
     );
+
+    let candidateVectors: Array<number[] | null> = new Array(candidates.length).fill(null);
+    try {
+        const batched = await embedTexts(orgTexts);
+        candidateVectors = orgTexts.map((_, idx) =>
+            batched[idx] && batched[idx].length > 0 ? batched[idx] : null
+        );
+    } catch (batchErr) {
+        logger.warn(
+            { err: batchErr, candidateCount: candidates.length },
+            "[lookalike.rerank] Batch embedding failed — falling back to bounded concurrent embedText"
+        );
+        const limit = pLimit(EMBED_CONCURRENCY);
+        candidateVectors = await Promise.all(
+            orgTexts.map((text) =>
+                limit(async (): Promise<number[] | null> => {
+                    try {
+                        return await embedText(text);
+                    } catch {
+                        return null;
+                    }
+                })
+            )
+        );
+    }
+
+    const ranked: RankedOrg[] = candidates.map((org, idx) => {
+        const haystack = orgSearchableText(org);
+        const industry = industryMatchScore(org, deterministicIcp.industries);
+        const keyword = textOverlapScore(haystack, deterministicIcp.keywords);
+        const technology = textOverlapScore(haystack, deterministicIcp.techStack);
+        const employee = employeeMatchScore(org, deterministicIcp.employeeRanges);
+        const completeness = completenessScore(org);
+
+        const vec = candidateVectors[idx];
+        let embedding = 0;
+        if (vec && vec.length > 0) {
+            embedding = toUnitScore(cosine(icpVec, vec));
+        } else {
+            embedFailures += 1;
+        }
+
+        return {
+            ...org,
+            embeddingScore: Math.round(embedding * 100),
+            industryScore: Math.round(industry * 100),
+            keywordScore: Math.round(keyword * 100),
+            employeeScore: Math.round(employee * 100),
+            technologyScore: Math.round(technology * 100),
+            completenessScore: Math.round(completeness * 100),
+            similarityScore: blendScore({ embedding, industry, keyword, employee, technology, completeness }),
+        };
+    });
 
     logger.info(
         {

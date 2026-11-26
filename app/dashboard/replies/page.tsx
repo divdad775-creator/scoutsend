@@ -301,8 +301,10 @@ export default function RepliesPage() {
                 <div
                     ref={listRef}
                     className={[
-                        "flex flex-col overflow-y-auto flex-shrink-0 transition-all duration-200",
-                        selectedReply ? "w-[380px] border-r border-[var(--border)]" : "flex-1",
+                        "flex-col overflow-y-auto flex-shrink-0 transition-all duration-200",
+                        selectedReply
+                            ? "hidden lg:flex lg:w-[380px] border-r border-[var(--border)]"
+                            : "flex flex-1",
                     ].join(" ")}
                 >
                     {initialLoading ? (

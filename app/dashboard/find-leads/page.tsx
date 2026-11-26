@@ -41,6 +41,21 @@ const AI_COPILOT_PRESETS = [
 
 const JOB_TITLE_PRESETS = ["Founder", "CEO", "VP Sales", "Head of Growth", "CTO", "CMO", "Director of Business Development"];
 const SENIORITY_LEVELS = ["Owner", "C-Suite", "VP", "Director", "Manager"];
+const COMPANY_SIZE_PRESETS = [
+  { id: "1,10", label: "1–10" },
+  { id: "11,50", label: "11–50" },
+  { id: "51,200", label: "51–200" },
+  { id: "201,500", label: "201–500" },
+  { id: "501,1000", label: "501–1k" },
+];
+const INDUSTRY_PRESETS = [
+  "Software / SaaS",
+  "FinTech",
+  "Healthcare",
+  "E-commerce",
+  "AI & Data",
+  "Information Technology",
+];
 const FUNDING_STAGES = ["seed", "series_a", "series_b", "series_c"];
 const TECH_PRESETS = ["HubSpot", "Salesforce", "React", "AWS", "Shopify"];
 
@@ -56,8 +71,8 @@ const PAGE_SIZE = 25;
 
 export default function FindLeadsPage() {
   const [query, setQuery] = useState("");
-  const [selectedTitles, setSelectedTitles] = useState<string[]>(["Founder", "CEO"]);
-  const [selectedSeniorities, setSelectedSeniorities] = useState<string[]>(["C-Suite"]);
+  const [selectedTitles, setSelectedTitles] = useState<string[]>([]);
+  const [selectedSeniorities, setSelectedSeniorities] = useState<string[]>([]);
   const [selectedCompanySizes, setSelectedCompanySizes] = useState<string[]>([]);
   const [selectedIndustry, setSelectedIndustry] = useState<string>("");
   const [selectedFundingStages, setSelectedFundingStages] = useState<string[]>([]);
@@ -74,6 +89,7 @@ export default function FindLeadsPage() {
   const [enrichingIds, setEnrichingIds] = useState<Set<string>>(new Set());
   const [previewProspect, setPreviewProspect] = useState<Prospect | null>(null);
   const [batchEnriching, setBatchEnriching] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const { toasts, addToast, dismiss } = useToast();
   const showToast = useCallback((text: string, type: "success" | "info" | "error" = "info") => {
@@ -125,16 +141,20 @@ export default function FindLeadsPage() {
   ]);
 
   useEffect(() => {
-    searchProspects(page);
+    const timer = setTimeout(() => {
+      searchProspects(page);
+    }, 350);
+    return () => clearTimeout(timer);
   }, [page, searchProspects]);
 
   useEffect(() => {
     fetch("/api/campaigns")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data && Array.isArray(data.data)) {
-          setCampaigns(data.data.map((c: any) => ({ id: c.id, name: c.name })));
-          if (data.data.length > 0) setSelectedCampaignId(data.data[0].id);
+        const list = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+        if (list.length > 0) {
+          setCampaigns(list.map((c: any) => ({ id: c.id, name: c.name })));
+          setSelectedCampaignId(list[0].id);
         }
       })
       .catch(() => { });
@@ -189,6 +209,24 @@ export default function FindLeadsPage() {
     setSelectedTech((prev) =>
       prev.includes(tech) ? prev.filter((t) => t !== tech) : [...prev, tech]
     );
+  };
+
+  const toggleCompanySize = (range: string) => {
+    setSelectedCompanySizes((prev) =>
+      prev.includes(range) ? prev.filter((r) => r !== range) : [...prev, range]
+    );
+  };
+
+  const clearAllFilters = () => {
+    setQuery("");
+    setSelectedTitles([]);
+    setSelectedSeniorities([]);
+    setSelectedCompanySizes([]);
+    setSelectedIndustry("");
+    setSelectedFundingStages([]);
+    setSelectedSignals([]);
+    setSelectedTech([]);
+    setPage(1);
   };
 
   const toggleSelectAll = () => {
@@ -332,18 +370,40 @@ export default function FindLeadsPage() {
     <div className="flex h-full w-full overflow-hidden bg-[var(--background)] relative">
       <ToastRegion toasts={toasts} onDismiss={dismiss} />
 
-      <aside className="w-80 flex-shrink-0 border-r border-[var(--border)] bg-[var(--surface)] p-5 overflow-y-auto space-y-6">
+      {filtersOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-xs lg:hidden"
+          onClick={() => setFiltersOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside
+        className={`w-80 flex-shrink-0 border-r border-[var(--border)] bg-[var(--surface)] p-5 overflow-y-auto space-y-6 fixed inset-y-0 left-0 z-40 transition-transform duration-200 lg:static lg:translate-x-0 ${
+          filtersOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
         <div>
           <div className="flex items-center justify-between mb-1">
             <h2 className="text-base font-bold text-[var(--text-primary)] font-display tracking-tight">
               Lead Discovery
             </h2>
-            <span className="px-2 py-0.5 rounded-full bg-[var(--red-glow)] text-[var(--red-text)] text-[10px] font-bold border border-[var(--border-red)]">
-              275M+ Contacts
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded-full bg-[var(--red-glow)] text-[var(--red-text)] text-[10px] font-bold border border-[var(--border-red)]">
+                275M+ Contacts
+              </span>
+              <button
+                type="button"
+                onClick={() => setFiltersOpen(false)}
+                className="lg:hidden p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="Close filters"
+              >
+                ✕
+              </button>
+            </div>
           </div>
           <p className="text-xs text-[var(--text-secondary)]">
-            Amplemarket-inspired AI sales intelligence & intent radar
+            Real-time B2B buying intelligence &amp; intent radar
           </p>
         </div>
 
@@ -497,22 +557,83 @@ export default function FindLeadsPage() {
           </div>
         </div>
 
-        <button
-          onClick={handleFilterSearch}
-          disabled={loading}
-          className="w-full py-3 rounded-xl bg-[var(--red)] hover:bg-[var(--red-dim)] text-white text-sm font-semibold active:scale-[0.98] transition-all flex items-center justify-center gap-2"
-        >
-          {loading ? (
-            <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-          ) : (
-            <span>Filter Decision Makers</span>
-          )}
-        </button>
+        <div>
+          <label className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] block mb-2">
+            Company Size (Employees)
+          </label>
+          <div className="flex flex-wrap gap-1.5">
+            {COMPANY_SIZE_PRESETS.map((size) => {
+              const active = selectedCompanySizes.includes(size.id);
+              return (
+                <button
+                  key={size.id}
+                  type="button"
+                  onClick={() => toggleCompanySize(size.id)}
+                  className={`px-2 py-1 rounded-lg text-xs font-medium border transition-all ${active
+                      ? "bg-[var(--red-glow)] border-[var(--red)] text-[var(--red-text)]"
+                      : "bg-[var(--surface-2)] border-[var(--border)] text-[var(--text-secondary)]"
+                    }`}
+                >
+                  {size.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
+          <label className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] block mb-2">
+            Industry
+          </label>
+          <select
+            value={selectedIndustry}
+            onChange={(e) => setSelectedIndustry(e.target.value)}
+            aria-label="Filter by industry"
+            className="w-full px-3 py-2 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--red)]"
+          >
+            <option value="">All Industries</option>
+            {INDUSTRY_PRESETS.map((ind) => (
+              <option key={ind} value={ind}>
+                {ind}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={clearAllFilters}
+            disabled={loading}
+            className="px-3 py-3 rounded-xl bg-[var(--surface-2)] hover:bg-[var(--surface)] border border-[var(--border)] text-[var(--text-secondary)] text-xs font-semibold transition-all"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={handleFilterSearch}
+            disabled={loading}
+            className="flex-1 py-3 rounded-xl bg-[var(--red)] hover:bg-[var(--red-dim)] text-white text-sm font-semibold active:scale-[0.98] transition-all flex items-center justify-center gap-2"
+          >
+            {loading ? (
+              <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <span>Filter Decision Makers</span>
+            )}
+          </button>
+        </div>
       </aside>
 
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
-        <header className="h-16 px-6 border-b border-[var(--border)] flex items-center justify-between bg-[var(--surface)]/50 backdrop-blur-sm flex-shrink-0">
-          <div className="flex items-center gap-4">
+        <header className="min-h-16 pl-14 pr-4 lg:px-6 py-2 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 bg-[var(--surface)]/50 backdrop-blur-sm flex-shrink-0">
+          <div className="flex items-center gap-3 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setFiltersOpen((v) => !v)}
+              className="lg:hidden px-2.5 py-1 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--surface)]"
+            >
+              Filters
+            </button>
             <h1 className="text-base font-semibold text-[var(--text-primary)]">
               Explore Available Leads
             </h1>

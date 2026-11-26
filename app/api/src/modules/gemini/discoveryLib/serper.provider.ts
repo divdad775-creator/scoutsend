@@ -1,7 +1,7 @@
 import { logger } from "../../../lib/logger";
 import { serperSearch } from "../../../lib/serper";
 import type { SerperResult } from "../../../lib/serper";
-import { circuitBreakerAllow } from "./circuit.breaker";
+import { circuitBreakerAllow, circuitBreakerFailure, circuitBreakerSuccess } from "./circuit.breaker";
 import pLimit from "p-limit";
 
 const CB = "serper";
@@ -10,6 +10,10 @@ const DEFAULT_LIMITER_KEY = "__default__";
 const MAX_DOMAIN_LIMITERS = 1_000;
 
 type DomainLimiter = ReturnType<typeof pLimit>;
+
+export interface SerperSignalSearchOptions {
+    throwOnError?: boolean;
+}
 
 const domainLimiters = new Map<string, DomainLimiter>();
 
@@ -50,6 +54,7 @@ function getDomainLimiter(query: string): DomainLimiter {
 async function guardedSearch(
     query: string,
     type: "search" | "news",
+    options?: SerperSignalSearchOptions,
 ): Promise<SerperResult[]> {
     const normalizedQuery = query.trim();
 
@@ -62,24 +67,32 @@ async function guardedSearch(
             { query: normalizedQuery, type },
             "[discovery/serper] Circuit breaker open",
         );
-
+        if (options?.throwOnError) {
+            throw new Error("[discovery/serper] Circuit breaker open for serper");
+        }
         return [];
     }
 
     try {
-        return await serperSearch(normalizedQuery, type);
+        const results = await serperSearch(normalizedQuery, type);
+        await circuitBreakerSuccess(CB);
+        return results;
     } catch (err) {
+        await circuitBreakerFailure(CB);
         logger.warn(
             { err, query: normalizedQuery, type },
             "[discovery/serper] Search failed",
         );
-
+        if (options?.throwOnError) {
+            throw err;
+        }
         return [];
     }
 }
 
 export async function searchAtsPostings(
     queries: string[],
+    options?: SerperSignalSearchOptions,
 ): Promise<SerperResult[]> {
     if (queries.length === 0) {
         return [];
@@ -101,7 +114,7 @@ export async function searchAtsPostings(
         uniqueQueries.map((query) => {
             const limiter = getDomainLimiter(query);
 
-            return limiter(() => guardedSearch(query, "search"));
+            return limiter(() => guardedSearch(query, "search", options));
         }),
     );
 
@@ -124,14 +137,16 @@ export async function searchAtsPostings(
 
 export async function searchHiringSignals(
     query: string,
+    options?: SerperSignalSearchOptions,
 ): Promise<SerperResult[]> {
-    return guardedSearch(query, "search");
+    return guardedSearch(query, "search", options);
 }
 
 export async function searchFundingSignals(
     industry: string,
     region: string,
     year: number,
+    options?: SerperSignalSearchOptions,
 ): Promise<SerperResult[]> {
     const normalizedIndustry = industry.trim();
     const normalizedRegion = region.trim();
@@ -147,6 +162,7 @@ export async function searchFundingSignals(
     return guardedSearch(
         `${normalizedIndustry} raised funding "Series" OR "seed round" ${regionClause} ${year}`.trim(),
         "news",
+        options,
     );
 }
 
@@ -154,6 +170,7 @@ export async function searchGrowthSignals(
     industry: string,
     region: string,
     year: number,
+    options?: SerperSignalSearchOptions,
 ): Promise<SerperResult[]> {
     const normalizedIndustry = industry.trim();
     const normalizedRegion = region.trim();
@@ -169,5 +186,6 @@ export async function searchGrowthSignals(
     return guardedSearch(
         `${normalizedIndustry} expansion "opened" OR "launched" OR "growing" ${regionClause} ${year}`.trim(),
         "news",
+        options,
     );
 }

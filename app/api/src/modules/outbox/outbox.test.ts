@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import {
   buildEmailSendIdempotencyKey,
+  buildSendIntentAuthorizedOutboxKey,
+  buildSendIntentDispatchOutboxKey,
   buildCrmSyncIdempotencyKey,
   buildWebhookIdempotencyKey,
   buildReplyClassifiedIdempotencyKey,
@@ -137,6 +139,23 @@ console.log("Running Outbox Unit Tests...");
   assert.equal(emailPayload.outreachMessageId, "msg_999");
   assert.equal("email" in emailPayload, false, "Payload must NOT contain raw email addresses (PII minimal)");
   assert.equal("prompt" in emailPayload, false, "Payload must NOT contain LLM prompts");
+
+  const replyDispatchPayload: OutboxEventMap["SEND_INTENT_DISPATCH_REQUESTED"] = {
+    sendIntentId: "si_001",
+    operationId: "op_001",
+    organizationId: "org_001",
+    targetType: "REPLY",
+    replyId: "rep_001",
+    leadId: "lead_001",
+    campaignId: "camp_001",
+    mailboxId: "mb_001",
+    idempotencyKey: "idemp_reply_001",
+    attemptGeneration: 1,
+  };
+  assert.equal(replyDispatchPayload.targetType, "REPLY");
+  assert.equal(replyDispatchPayload.replyId, "rep_001");
+  assert.equal(buildSendIntentAuthorizedOutboxKey("op_001"), "op_001:AUTHORIZED");
+  assert.equal(buildSendIntentDispatchOutboxKey("si_001", 2), "send_intent:dispatch:si_001:g2");
 
   console.log("  ✓ Outbox payload contract verified PII-minimal and strongly typed");
 }

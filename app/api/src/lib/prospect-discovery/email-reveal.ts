@@ -166,6 +166,8 @@ export async function resolveEmailForProspect(params: {
     website?: string;
     currentEmail?: string | null;
     linkedinUrl?: string | null;
+    userId?: string;
+    orgId?: string;
 }): Promise<EmailRevealResult> {
     const {
         externalId,
@@ -175,6 +177,8 @@ export async function resolveEmailForProspect(params: {
         website = "",
         currentEmail = null,
         linkedinUrl = null,
+        userId,
+        orgId,
     } = params;
 
     const domain = resolveDomain(website, currentEmail, companyName);
@@ -182,13 +186,19 @@ export async function resolveEmailForProspect(params: {
     let resolvedEmail: string | null = null;
     let source = "UNVERIFIED_PATTERN";
 
-    // 1. Existing local/company evidence: Infer pattern from company sibling
-    if (domain && firstName) {
+    const providerVerifiedSources = new Set([
+        "APOLLO_PAID_REVEAL",
+        "SERP_SEARCH_VERIFIED",
+    ]);
+
+    // 1. Existing local/company evidence: Infer pattern from company sibling (tenant-scoped)
+    if (domain && firstName && (userId || orgId)) {
         const localSibling = await prisma.lead.findFirst({
             where: {
                 domain,
                 email: { not: null },
                 deletedAt: null,
+                campaign: orgId ? { orgId } : { createdById: userId },
             },
             select: { email: true, firstName: true, lastName: true },
         });
@@ -219,13 +229,25 @@ export async function resolveEmailForProspect(params: {
             if (cached === null) {
                 return { email: null, emailStatus: "NOT_FOUND", source: "EXHAUSTED_CACHED", mxValid: false, isRoleAccount: false };
             }
-            const emailPrefix = cached.split("@")[0]?.toLowerCase() || "";
+            let cachedEmail = cached;
+            let cachedSource = "CACHED";
+            if (cached.startsWith("{")) {
+                try {
+                    const parsed = JSON.parse(cached) as { email?: string; source?: string };
+                    if (parsed.email) cachedEmail = parsed.email;
+                    if (parsed.source) cachedSource = parsed.source;
+                } catch {
+                    // legacy plain string cache entry
+                }
+            }
+            const emailPrefix = cachedEmail.split("@")[0]?.toLowerCase() || "";
             const isRoleAccount = ROLE_ACCOUNT_PREFIXES.has(emailPrefix);
-            const hasMx = await verifyMxRecord(cached.split("@")[1] || domain);
+            const hasMx = await verifyMxRecord(cachedEmail.split("@")[1] || domain);
+            const isVerified = !isRoleAccount && hasMx && providerVerifiedSources.has(cachedSource);
             return {
-                email: cached,
-                emailStatus: isRoleAccount || !hasMx ? "UNVERIFIED" : "VERIFIED",
-                source: "CACHED",
+                email: cachedEmail,
+                emailStatus: isVerified ? "VERIFIED" : "UNVERIFIED",
+                source: cachedSource,
                 mxValid: hasMx,
                 isRoleAccount,
             };
@@ -280,7 +302,11 @@ export async function resolveEmailForProspect(params: {
     }
 
     if (cacheKey) {
-        await cacheSetNullable(cacheKey, resolvedEmail, REVEAL_CACHE_TTL_S);
+        await cacheSetNullable(
+            cacheKey,
+            resolvedEmail ? JSON.stringify({ email: resolvedEmail, source }) : null,
+            REVEAL_CACHE_TTL_S,
+        );
     }
 
     if (!resolvedEmail) {
@@ -294,11 +320,6 @@ export async function resolveEmailForProspect(params: {
 
     // MX records only prove domain infrastructure, NOT specific mailbox existence.
     // Only verified provider lookups with explicit mailbox evidence yield VERIFIED.
-    const providerVerifiedSources = new Set([
-        "APOLLO_PAID_REVEAL",
-        "SERP_SEARCH_VERIFIED",
-    ]);
-
     const isVerified =
         !isRoleAccount &&
         hasMx &&

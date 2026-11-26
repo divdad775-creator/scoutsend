@@ -1,7 +1,5 @@
 import { z } from "zod";
 import { Prisma, OrgRole } from "@prisma/client";
-import dns from "node:dns/promises";
-import { getDomain } from "tldts";
 
 import { prisma } from "../../lib/prisma";
 import {
@@ -10,12 +8,42 @@ import {
   ConflictError,
 } from "../../lib/errors";
 import { logger } from "../../lib/logger";
+import {
+  DNS_LOOKUP_TIMEOUT_MS,
+  TRANSIENT_DNS_CODES,
+  COMMON_DKIM_SELECTORS,
+  DnsResolver,
+  DnsFieldResult,
+  DkimVerificationResult,
+  defaultDnsResolver,
+  isTransientDnsError,
+  withDnsTimeout,
+  getParentDomain,
+  checkSpf,
+  checkDkim,
+  verifyDkimForDomain,
+  checkDmarc,
+} from "../../lib/domains/dkim-verification";
 
 import {
   createSenderDomainSchema,
   updateSenderDomainSchema,
   getSenderDomainsQuerySchema,
 } from "./senderDomain.schema";
+
+export {
+  DNS_LOOKUP_TIMEOUT_MS,
+  TRANSIENT_DNS_CODES,
+  COMMON_DKIM_SELECTORS,
+  isTransientDnsError,
+  withDnsTimeout,
+  getParentDomain,
+  checkSpf,
+  checkDkim,
+  verifyDkimForDomain,
+  checkDmarc,
+};
+export type { DnsResolver, DnsFieldResult, DkimVerificationResult };
 
 // ─── Role constants ───────────────────────────────────────────────────────────
 const WRITE_ROLES: OrgRole[] = [OrgRole.OWNER, OrgRole.ADMIN, OrgRole.MEMBER];
@@ -30,72 +58,17 @@ const DOMAIN_INCLUDE = {
   },
 } satisfies Prisma.SenderDomainInclude;
 
-// ─── DNS constants ────────────────────────────────────────────────────────────
-export const DNS_LOOKUP_TIMEOUT_MS = 5000;
-
-export const TRANSIENT_DNS_CODES = new Set([
-  "ETIMEOUT",
-  "ESERVFAIL",
-  "ECONNREFUSED",
-  "EREFUSED",
-  "ECANCELLED",
-]);
-
-// ─── DNS resolver interface (enables injection in tests) ──────────────────────
-export interface DnsResolver {
-  resolveTxt(hostname: string): Promise<string[][]>;
-}
-
-/** Production resolver: delegates directly to node:dns/promises */
-const defaultDnsResolver: DnsResolver = {
-  resolveTxt: (hostname) => dns.resolveTxt(hostname),
-};
-
 // ─── Internal types ───────────────────────────────────────────────────────────
-export type DnsFieldResult = {
-  value: boolean | null;
-  checked: boolean;
-};
-
-type DnsVerifiableDomain = {
+export type DnsVerifiableDomain = {
   id: string;
   domain: string;
   dkimSelector: string | null;
   spfValid: boolean | null;
   dkimValid: boolean | null;
   dmarcValid: boolean | null;
+  orgId?: string | null;
+  createdById?: string;
 };
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-export function isTransientDnsError(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException)?.code;
-  return code !== undefined && TRANSIENT_DNS_CODES.has(code);
-}
-
-export async function withDnsTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string
-): Promise<T> {
-  let timer: NodeJS.Timeout;
-
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(
-        Object.assign(
-          new Error(`${label} timed out after ${ms}ms`),
-          { code: "ETIMEOUT" }
-        )
-      );
-    }, ms);
-  });
-
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    clearTimeout(timer!);
-  }
-}
 
 // ─── Authorization ────────────────────────────────────────────────────────────
 async function getDomainOrThrow(
@@ -314,136 +287,54 @@ export async function resetDailyCount(
   });
 }
 
-// ─── Public-suffix-aware DMARC parent walk ────────────────────────────────────
-export function getParentDomain(domain: string): string | null {
-  const orgDomain = getDomain(domain);
-  if (!orgDomain || domain === orgDomain) return null;
-  const labels = domain.split(".");
-  if (labels.length <= 2) return null;
-  const parent = labels.slice(1).join(".");
-  const parentOrgDomain = getDomain(parent);
-  if (!parentOrgDomain || parentOrgDomain !== orgDomain) return null;
-  return parent;
+export interface DomainDnsPersistence {
+  updateDomainDns(id: string, data: Prisma.SenderDomainUpdateInput): Promise<unknown>;
+  syncMatchingMailboxesDns(
+    domain: { domain: string; orgId?: string | null; createdById?: string },
+    data: Prisma.SenderMailboxUpdateManyMutationInput
+  ): Promise<unknown>;
 }
 
-// ─── DNS check primitives (exported for unit testing with injected resolver) ──
-export async function checkSpf(
-  domain: string,
-  resolver: DnsResolver = defaultDnsResolver
-): Promise<DnsFieldResult> {
-  try {
-    const records = await withDnsTimeout(
-      resolver.resolveTxt(domain),
-      DNS_LOOKUP_TIMEOUT_MS,
-      "SPF lookup"
-    );
-
-    // RFC 7208 §3.2: a domain SHOULD publish exactly one SPF record.
-    // We validate that at least one TXT record is a valid SPF record
-    // starting with "v=spf1". We do NOT enforce "exactly one" here because
-    // DNS can return multiple chunks per record; checking for presence is
-    // the correct authoritative validation.
-    const spfRecords = records.filter((chunks) =>
-      chunks.join("").toLowerCase().startsWith("v=spf1")
-    );
-
-    return { value: spfRecords.length > 0, checked: true };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-
-    if (isTransientDnsError(err)) {
-      logger.warn({ err, domain, record: "SPF", code }, "[dns] transient lookup failure, keeping prior value");
-      return { value: null, checked: false };
-    }
-
-    logger.debug({ err, domain, record: "SPF", code }, "[dns] no valid record found");
-    return { value: false, checked: true };
-  }
-}
-
-export async function checkDkim(
-  domain: string,
-  selector: string,
-  resolver: DnsResolver = defaultDnsResolver
-): Promise<DnsFieldResult> {
-  try {
-    const records = await withDnsTimeout(
-      resolver.resolveTxt(`${selector}._domainkey.${domain}`),
-      DNS_LOOKUP_TIMEOUT_MS,
-      "DKIM lookup"
-    );
-
-    const value = records.some((chunks) =>
-      chunks.join("").toLowerCase().includes("v=dkim1")
-    );
-
-    return { value, checked: true };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-
-    if (isTransientDnsError(err)) {
-      logger.warn({ err, domain, record: "DKIM", selector, code }, "[dns] transient lookup failure, keeping prior value");
-      return { value: null, checked: false };
-    }
-
-    logger.debug({ err, domain, record: "DKIM", selector, code }, "[dns] no valid record found");
-    return { value: false, checked: true };
-  }
-}
-
-export async function checkDmarc(
-  domain: string,
-  resolver: DnsResolver = defaultDnsResolver
-): Promise<DnsFieldResult> {
-  try {
-    const records = await withDnsTimeout(
-      resolver.resolveTxt(`_dmarc.${domain}`),
-      DNS_LOOKUP_TIMEOUT_MS,
-      "DMARC lookup"
-    );
-
-    const value = records.some((chunks) =>
-      chunks.join("").toLowerCase().startsWith("v=dmarc1")
-    );
-
-    return { value, checked: true };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-
-    if (isTransientDnsError(err)) {
-      logger.warn({ err, domain, record: "DMARC", code }, "[dns] transient lookup failure, keeping prior value");
-      return { value: null, checked: false };
-    }
-
-    const parent = getParentDomain(domain);
-
-    if (!parent) {
-      logger.debug({ err, domain, record: "DMARC", code }, "[dns] no valid record found");
-      return { value: false, checked: true };
-    }
-
-    // Recursive org-domain DMARC inheritance (public-suffix-safe)
-    return checkDmarc(parent, resolver);
-  }
-}
+const defaultDomainDnsPersistence: DomainDnsPersistence = {
+  updateDomainDns: (id, data) =>
+    prisma.senderDomain.update({ where: { id }, data }),
+  syncMatchingMailboxesDns: (domain, data) => {
+    const scopeClauses: Prisma.SenderMailboxWhereInput[] = [];
+    if (domain.orgId) scopeClauses.push({ orgId: domain.orgId });
+    if (domain.createdById) scopeClauses.push({ createdById: domain.createdById });
+    const scopeWhere: Prisma.SenderMailboxWhereInput =
+      scopeClauses.length > 0 ? { OR: scopeClauses } : { orgId: null };
+    return prisma.senderMailbox.updateMany({
+      where: {
+        ...scopeWhere,
+        emailAddress: { endsWith: `@${domain.domain}`, mode: "insensitive" },
+      },
+      data,
+    });
+  },
+};
 
 // ─── Verification orchestration ───────────────────────────────────────────────
-async function runDnsVerification(
+export async function runDnsVerification(
   domain: DnsVerifiableDomain,
-  resolver: DnsResolver = defaultDnsResolver
+  resolver: DnsResolver = defaultDnsResolver,
+  persistence: DomainDnsPersistence = defaultDomainDnsPersistence
 ) {
-  const selector = domain.dkimSelector ?? "default";
-
   const [spfResult, dkimResult, dmarcResult] = await Promise.allSettled([
     checkSpf(domain.domain, resolver),
-    checkDkim(domain.domain, selector, resolver),
+    verifyDkimForDomain(domain.domain, domain.dkimSelector, resolver),
     checkDmarc(domain.domain, resolver),
   ]);
 
   const fallback: DnsFieldResult = { value: null, checked: false };
+  const dkimFallback: DkimVerificationResult = {
+    value: null,
+    checked: false,
+    selector: null,
+  };
 
   const spf = spfResult.status === "fulfilled" ? spfResult.value : fallback;
-  const dkim = dkimResult.status === "fulfilled" ? dkimResult.value : fallback;
+  const dkim = dkimResult.status === "fulfilled" ? dkimResult.value : dkimFallback;
   const dmarc = dmarcResult.status === "fulfilled" ? dmarcResult.value : fallback;
 
   if (spfResult.status === "rejected") {
@@ -459,23 +350,35 @@ async function runDnsVerification(
   }
 
   const dnsCheckedAt = new Date();
+  const discoveredSelector = dkim.value === true && dkim.selector ? dkim.selector : null;
+  const discoveredPublicKey = dkim.value === true && dkim.publicKey ? dkim.publicKey : null;
 
   const updateData: Prisma.SenderDomainUpdateInput = {
     dnsCheckedAt,
     ...(spf.value !== null && { spfValid: spf.value }),
     ...(dkim.value !== null && { dkimValid: dkim.value }),
     ...(dmarc.value !== null && { dmarcValid: dmarc.value }),
+    ...(discoveredSelector && { dkimSelector: discoveredSelector }),
+    ...(dkim.value !== null && { dkimPublicKey: discoveredPublicKey }),
   };
 
-  await prisma.senderDomain.update({
-    where: { id: domain.id },
-    data: updateData,
-  });
+  await persistence.updateDomainDns(domain.id, updateData);
+
+  const mailboxUpdateData: Prisma.SenderMailboxUpdateManyMutationInput = {
+    dnsCheckedAt,
+    ...(spf.value !== null && { spfValid: spf.value }),
+    ...(dkim.value !== null && { dkimValid: dkim.value }),
+    ...(dmarc.value !== null && { dmarcValid: dmarc.value }),
+    ...(discoveredSelector && { dkimSelector: discoveredSelector }),
+  };
+  await persistence.syncMatchingMailboxesDns(domain, mailboxUpdateData);
 
   return {
     spfValid: spf.value ?? domain.spfValid ?? false,
     dkimValid: dkim.value ?? domain.dkimValid ?? false,
     dmarcValid: dmarc.value ?? domain.dmarcValid ?? false,
+    dkimSelector: discoveredSelector ?? domain.dkimSelector ?? null,
+    dkimPublicKey: discoveredPublicKey,
     dnsCheckedAt,
     inconclusive: {
       spf: !spf.checked,
@@ -487,13 +390,17 @@ async function runDnsVerification(
 
 // ─── Public DNS verification entry points ─────────────────────────────────────
 
-/** User-triggered verification — enforces full ownership check. */
+/** User-triggered verification — enforces full ownership check unless SYSTEM. */
 export async function verifySenderDomainDns(
   id: string,
   userId: string,
   orgId?: string
 ) {
-  const domain = await getDomainOrThrow(id, userId, orgId);
+  const domain =
+    userId === "SYSTEM"
+      ? await prisma.senderDomain.findUnique({ where: { id } })
+      : await getDomainOrThrow(id, userId, orgId);
+  if (!domain) throw new NotFoundError("Sender domain");
   return runDnsVerification(domain);
 }
 

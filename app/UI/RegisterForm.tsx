@@ -2,6 +2,7 @@
 
 import { useState, useId } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { InputField } from "../components/input";
 import { PasswordField } from "../components/passwordField";
 import { GoogleButton } from "../components/GoogleButton";
@@ -103,7 +104,7 @@ export function RegisterForm() {
             <AuthToggle current="register" />
 
             <form onSubmit={handleSubmit} noValidate style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <InputField
                         id={`${id}-fname`}
                         label="First name"
@@ -158,6 +159,8 @@ export function RegisterForm() {
                             id={`${id}-agree`}
                             type="checkbox"
                             checked={agree}
+                            aria-invalid={Boolean(touched.agree && errors.agree)}
+                            aria-describedby={touched.agree && errors.agree ? `${id}-agree-error` : undefined}
                             onChange={(e) => {
                                 setAgree(e.target.checked);
                                 if (touched.agree) touch("agree", { agree: e.target.checked });
@@ -166,13 +169,13 @@ export function RegisterForm() {
                         />
                         <label htmlFor={`${id}-agree`} style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.5, cursor: "pointer" }}>
                             I agree to ScoutSend&apos;s{" "}
-                            <a href="/terms" style={{ color: "var(--red)", textDecoration: "none" }}>Terms of Service</a>{" "}
+                            <Link href="/terms" style={{ color: "var(--red)", textDecoration: "none" }}>Terms of Service</Link>{" "}
                             and{" "}
-                            <a href="/privacy" style={{ color: "var(--red)", textDecoration: "none" }}>Privacy Policy</a>
+                            <Link href="/privacy" style={{ color: "var(--red)", textDecoration: "none" }}>Privacy Policy</Link>
                         </label>
                     </div>
                     {touched.agree && errors.agree && (
-                        <p style={{ fontSize: 12, color: "var(--danger-text)", marginTop: 5 }}>{errors.agree}</p>
+                        <p id={`${id}-agree-error`} role="alert" style={{ fontSize: 12, color: "var(--danger-text)", marginTop: 5 }}>{errors.agree}</p>
                     )}
                 </div>
 

@@ -258,10 +258,17 @@ export async function startCampaignScheduler(): Promise<void> {
     },
     {
       name: "reconcile-outbox",
-      pattern: "4,9,14,19,24,29,34,39,44,49,54,59 * * * *",
+      pattern: "* * * * *",
       jobId: "reconcile-outbox-tick",
       queue: maintenanceQueue,
-      priority: JOB_PRIORITY.NORMAL,
+      priority: JOB_PRIORITY.HIGH,
+    },
+    {
+      name: "retry-not-found-enrichment",
+      pattern: "0 */6 * * *",
+      jobId: "retry-not-found-enrichment-tick",
+      queue: maintenanceQueue,
+      priority: JOB_PRIORITY.LOW,
     },
   ];
 

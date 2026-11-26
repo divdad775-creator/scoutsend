@@ -265,6 +265,54 @@ function CampaignsPageInner() {
         setActionLoading((p) => ({ ...p, [campaignId]: true }));
         setActionError((p) => ({ ...p, [campaignId]: "" }));
         try {
+            if (action === "run") {
+                const preflightRes = await fetch(`/api/campaigns/${campaignId}/preflight`);
+                if (preflightRes.ok) {
+                    const preflight = await preflightRes.json().catch(() => null);
+                    if (preflight && !preflight.ready) {
+                        const targetCampaign = campaigns.find((item) => item.id === campaignId);
+                        if (!preflight.checks?.sender?.configured || !preflight.checks?.sender?.valid) {
+                            const code = !preflight.checks?.sender?.configured ? "NO_SENDER_CONFIGURED" : "SENDER_UNHEALTHY";
+                            const msg = !preflight.checks?.sender?.configured
+                                ? "No sender configured"
+                                : "Sender is not healthy";
+                            setGuidedModal({
+                                open: true,
+                                campaignId,
+                                campaignName: targetCampaign?.name,
+                                error: `[${code}] ${msg}`,
+                            });
+                            return;
+                        }
+                        if (!preflight.checks?.sequence?.valid) {
+                            setActionError((p) => ({
+                                ...p,
+                                [campaignId]: `[NO_SEQUENCE] ${preflight.checks?.sequence?.error || "Configure sequence steps before launching"}`,
+                            }));
+                            return;
+                        }
+                        if (!preflight.checks?.leads?.valid) {
+                            setActionError((p) => ({
+                                ...p,
+                                [campaignId]: `[NO_LEADS] No leads in campaign`,
+                            }));
+                            return;
+                        }
+                        if (!preflight.checks?.dns?.valid) {
+                            const missing = [
+                                !preflight.checks.dns.spf && "SPF",
+                                !preflight.checks.dns.dkim && "DKIM",
+                                !preflight.checks.dns.dmarc && "DMARC",
+                            ].filter(Boolean).join(", ");
+                            setActionError((p) => ({
+                                ...p,
+                                [campaignId]: `[DNS_RECORD_MISSING] DNS records missing or invalid (${missing})`,
+                            }));
+                            return;
+                        }
+                    }
+                }
+            }
             const res = await fetch(`/api/campaigns/${campaignId}/${action}`, {
                 method: "POST",
             });
@@ -272,13 +320,6 @@ function CampaignsPageInner() {
                 const d = await res.json().catch(() => ({}));
                 const errorMsg = d?.error ?? "Action failed";
                 setActionError((p) => ({ ...p, [campaignId]: errorMsg }));
-                const targetCampaign = campaigns.find((c) => c.id === campaignId);
-                setGuidedModal({
-                    open: true,
-                    campaignId,
-                    campaignName: targetCampaign?.name ?? "Campaign",
-                    error: errorMsg,
-                });
                 return;
             }
             await loadCampaigns();
@@ -420,15 +461,42 @@ function CampaignsPageInner() {
 
                             <div className="bg-[var(--navy-mid)] border border-[var(--border)] rounded-2xl p-6 flex flex-col justify-between hover:border-[var(--border-red)] transition-all duration-200 shadow-lg group">
                                 <div className="space-y-4">
+                                    <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 group-hover:scale-110 transition-transform duration-200">
+                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" />
+                                            <polyline points="22,6 12,13 2,6" />
+                                        </svg>
+                                    </div>
+                                    <div className="space-y-1">
+                                        <span className="text-[10px] font-bold text-amber-400 uppercase tracking-widest">Step 2</span>
+                                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">Connect Mailbox</h3>
+                                        <p className="text-xs text-[var(--text-muted)] leading-relaxed">Link your Google Workspace, Microsoft 365, or custom SMTP/IMAP mailbox to dispatch and track replies.</p>
+                                    </div>
+                                </div>
+                                <div className="pt-6">
+                                    <Link
+                                        href="/dashboard/mailboxes"
+                                        className="inline-flex items-center gap-1 text-xs font-semibold px-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-red)] transition-colors"
+                                    >
+                                        Connect Mailbox
+                                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                            <line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" />
+                                        </svg>
+                                    </Link>
+                                </div>
+                            </div>
+
+                            <div className="bg-[var(--navy-mid)] border border-[var(--border)] rounded-2xl p-6 flex flex-col justify-between hover:border-[var(--border-red)] transition-all duration-200 shadow-lg group">
+                                <div className="space-y-4">
                                     <div className="w-10 h-10 rounded-xl bg-[var(--red-glow)] border border-[var(--border-red)]/20 flex items-center justify-center text-[var(--red-text)] group-hover:scale-110 transition-transform duration-200">
                                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                             <circle cx="12" cy="12" r="10" /><circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="2" />
                                         </svg>
                                     </div>
                                     <div className="space-y-1">
-                                        <span className="text-[10px] font-bold text-[var(--red-text)] uppercase tracking-widest">Step 2</span>
-                                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">Create Campaign</h3>
-                                        <p className="text-xs text-[var(--text-muted)] leading-relaxed">Specify your Ideal Customer Profile (ICP), target regions, and industries to guide the AI agent.</p>
+                                        <span className="text-[10px] font-bold text-[var(--red-text)] uppercase tracking-widest">Step 3</span>
+                                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">Launch AI Campaign</h3>
+                                        <p className="text-xs text-[var(--text-muted)] leading-relaxed">Specify your Ideal Customer Profile (ICP), target regions, and industries to launch your AI outreach agent.</p>
                                     </div>
                                 </div>
                                 <div className="pt-6">
@@ -441,26 +509,6 @@ function CampaignsPageInner() {
                                             <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
                                         </svg>
                                     </button>
-                                </div>
-                            </div>
-
-                            <div className="bg-[var(--navy-mid)] border border-[var(--border)] rounded-2xl p-6 flex flex-col justify-between hover:border-[var(--border-red)] transition-all duration-200 shadow-lg group opacity-85">
-                                <div className="space-y-4">
-                                    <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 group-hover:scale-110 transition-transform duration-200">
-                                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                            <polygon points="12 2 2 7 12 12 22 7 12 2" /><polyline points="2 17 12 22 22 17" /><polyline points="2 12 12 17 22 12" />
-                                        </svg>
-                                    </div>
-                                    <div className="space-y-1">
-                                        <span className="text-[10px] font-bold text-amber-400 uppercase tracking-widest">Step 3</span>
-                                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">AI Auto-pilot</h3>
-                                        <p className="text-xs text-[var(--text-muted)] leading-relaxed">The agent automatically discovers leads, enriches their profiles via PDL/Proxycurl, and drafts personalized sequences.</p>
-                                    </div>
-                                </div>
-                                <div className="pt-6">
-                                    <span className="text-xs font-semibold text-[var(--text-muted)] bg-[var(--surface-2)] px-2.5 py-1 rounded-lg border border-[var(--border)]">
-                                        Pending Step 2
-                                    </span>
                                 </div>
                             </div>
                         </div>
@@ -549,7 +597,27 @@ function CampaignsPageInner() {
 
                                                     <td className="px-4 py-3 whitespace-nowrap">
                                                         <CampaignBadge status={c.status as CampaignStatus} />
-                                                        {c.status === "FAILED" && (() => {
+                                                        {rowError ? (() => {
+                                                            const codeMatch = rowError.match(/^\[([A-Z_]+)\]\s*(.*)$/);
+                                                            const code = codeMatch?.[1] ?? null;
+                                                            const text = codeMatch?.[2] || rowError;
+                                                            const fixHref =
+                                                                code === "NO_SEQUENCE"
+                                                                    ? `/dashboard/campaigns/${c.id}?tab=sequence`
+                                                                    : code === "NO_LEADS"
+                                                                        ? `/dashboard/campaigns/${c.id}?tab=discovery`
+                                                                        : code === "DNS_RECORD_MISSING"
+                                                                            ? `/dashboard/domains`
+                                                                            : `/dashboard/campaigns/${c.id}`;
+                                                            return (
+                                                                <p className="text-[10px] text-[var(--red-text)] mt-1 font-medium whitespace-normal max-w-[240px]">
+                                                                    {text}{" "}
+                                                                    <Link href={fixHref} className="underline font-semibold hover:opacity-80">
+                                                                        Fix →
+                                                                    </Link>
+                                                                </p>
+                                                            );
+                                                        })() : c.status === "FAILED" && (() => {
                                                             const job = c.queueJobs?.[0];
                                                             const lastErr = job?.errorMessage ?? null;
                                                             const explicitCode = ((job as any)?.result as any)?.errorClass ?? null;
@@ -585,7 +653,7 @@ function CampaignsPageInner() {
                                                     </td>
 
                                                     <td className="px-4 py-3">
-                                                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150">
+                                                        <div className="flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 transition-opacity duration-150">
                                                             {canRun && (
                                                                 <button
                                                                     onClick={() => runAction(c.id, "run")}

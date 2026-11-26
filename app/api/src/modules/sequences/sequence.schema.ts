@@ -18,15 +18,12 @@ const CHANNEL_ALLOWED_TRIGGERS: Record<Channel, StepTrigger[]> = {
 };
 
 const CHANNELS_REQUIRING_MESSAGE = new Set<Channel>([
-    "EMAIL",
+
     "LINKEDIN_MESSAGE",
     "LINKEDIN_INMAIL",
     "LINKEDIN_POST_CONNECT",
 ]);
 
-const CHANNELS_REQUIRING_SUBJECT = new Set<Channel>([
-    "EMAIL",
-]);
 
 // ── Step schema ──────────────────────────────────────────────────────────────
 
@@ -55,13 +52,7 @@ export const sequenceStepSchema = z
                 path: ["messageTemplate"],
             });
         }
-        if (CHANNELS_REQUIRING_SUBJECT.has(step.channel) && !step.subjectTemplate?.trim()) {
-            ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: "Email steps require a subject",
-                path: ["subjectTemplate"],
-            });
-        }
+
     });
 
 // ── Upsert schema ────────────────────────────────────────────────────────────

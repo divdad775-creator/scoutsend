@@ -1,15 +1,16 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { runIcpRefinementAgent, RefinedICP } from "./icp.refinementAgent";
-import { runResearchAgent } from "./gemini.agent";
+import { runProspectResearchAgent } from "./gemini.agent";
 import { runGenerateAgent } from "./generate.agent";
 import { runReviewAgent, ReviewSummary, RejectionReason } from "./review.agent";
 import { runSendAgent } from "./send.agent";
+import { hasConfiguredEmailMailbox } from "../../lib/send/campaign-mailbox-pool";
 import { logger } from "../../lib/logger";
 import { redis } from "../../lib/ioredis";
 import { randomUUID } from "crypto";
 import type { ResumePoint } from "./orchestration.types";
-import { runBatchLeadScoringAgent } from "./lead-scoring.agent";
+import { runBatchLeadScoringAgent, type BatchLeadScoringMap } from "./lead-scoring.agent";
 
 const ICP_TIMEOUT_MS = 3 * 60_000;
 const QUALIFY_TIMEOUT_MS = 10 * 60_000;
@@ -217,21 +218,49 @@ export const icpRefinerNode: NodeFunction = async (state) => {
     return { icpDescription: result.icpDescription };
 };
 
-export const qualifierNode: NodeFunction = async (state) => {
-    logger.info({ campaignId: state.campaignId }, "[graph] qualifierNode start");
+export interface QualifierDeps {
+    prismaClient?: Pick<typeof prisma, "campaign" | "lead">;
+    scoreLeads?: (
+        leadIds: string[],
+        icpDescription: string,
+        force: boolean,
+        qualificationThreshold?: number,
+    ) => Promise<BatchLeadScoringMap>;
+}
 
-    const campaign = await prisma.campaign.findUnique({
-        where: { id: state.campaignId },
+export interface QualifierStageResult {
+    requestedCount: number;
+    qualifiedCount: number;
+    disqualifiedCount: number;
+    unscoredCount: number;
+    diagnostics?: BatchLeadScoringMap["diagnostics"];
+}
+
+/**
+ * Qualification stage. Throws if any pre-existing lead is still unscored after the
+ * scorer's full recovery chain, so the graph can never proceed with unqualified leads.
+ */
+export async function runQualifierStage(
+    campaignId: string,
+    deps: QualifierDeps = {},
+): Promise<QualifierStageResult> {
+    const db = deps.prismaClient ?? prisma;
+    const scoreLeads = deps.scoreLeads ?? runBatchLeadScoringAgent;
+
+    logger.info({ campaignId }, "[graph] qualifierNode start");
+
+    const campaign = await db.campaign.findUnique({
+        where: { id: campaignId },
         select: { icpDescription: true, qualificationThreshold: true },
     });
 
     if (!campaign) {
-        throw new Error(`Campaign ${state.campaignId} not found`);
+        throw new Error(`Campaign ${campaignId} not found`);
     }
 
-    const unscoredLeads = await prisma.lead.findMany({
+    const unscoredLeads = await db.lead.findMany({
         where: {
-            campaignId: state.campaignId,
+            campaignId,
             deletedAt: null,
             OR: [
                 { qualificationScore: null },
@@ -241,34 +270,94 @@ export const qualifierNode: NodeFunction = async (state) => {
         select: { id: true },
     });
 
-    if (unscoredLeads.length > 0) {
-        const leadIds = unscoredLeads.map((l) => l.id);
-        logger.info(
-            { campaignId: state.campaignId, leadCount: leadIds.length },
-            "[graph] qualifierNode scoring unscored leads prior to research",
-        );
-        await runBatchLeadScoringAgent(
-            leadIds,
-            campaign.icpDescription,
-            false,
-            campaign.qualificationThreshold ?? undefined,
-        );
-    } else {
-        logger.info(
-            { campaignId: state.campaignId },
-            "[graph] qualifierNode no unscored leads to qualify",
-        );
+    if (unscoredLeads.length === 0) {
+        logger.info({ campaignId }, "[graph] qualifierNode no unscored leads to qualify");
+        logger.info({ campaignId }, "[graph] qualifierNode complete");
+        return {
+            requestedCount: 0,
+            qualifiedCount: 0,
+            disqualifiedCount: 0,
+            unscoredCount: 0,
+        };
     }
 
-    logger.info({ campaignId: state.campaignId }, "[graph] qualifierNode complete");
+    const leadIds = unscoredLeads.map((l) => l.id);
+    logger.info(
+        { campaignId, leadCount: leadIds.length },
+        "[graph] qualifierNode scoring unscored leads prior to research",
+    );
 
+    const scoringMap = await scoreLeads(
+        leadIds,
+        campaign.icpDescription,
+        false,
+        campaign.qualificationThreshold ?? undefined,
+    );
+
+    const unscoredIds = scoringMap.unscoredLeadIds ?? [];
+    const diagnostics = scoringMap.diagnostics;
+    const qualifiedCount = Object.values(scoringMap).filter(Boolean).length;
+    const disqualifiedCount = Object.values(scoringMap).filter((v) => v === false).length;
+
+    logger.info(
+        {
+            campaignId,
+            requestedCount: leadIds.length,
+            qualifiedCount,
+            disqualifiedCount,
+            unscoredCount: unscoredIds.length,
+            ...(diagnostics
+                ? {
+                      thinDisqualifiedCount: diagnostics.thinDisqualifiedCount,
+                      heuristicFallbackCount: diagnostics.heuristicFallbackCount,
+                      staleRecoveredCount: diagnostics.staleRecoveredCount,
+                      dbErrorCount: diagnostics.dbErrorCount,
+                  }
+                : {}),
+        },
+        "[graph] qualifierNode batch scoring diagnostics",
+    );
+
+    if (unscoredIds.length > 0) {
+        const stillUnscoredCount = await db.lead.count({
+            where: {
+                campaignId,
+                id: { in: unscoredIds },
+                deletedAt: null,
+                OR: [
+                    { qualificationScore: null },
+                    { recommendedAction: null },
+                ],
+            },
+        });
+
+        if (stillUnscoredCount > 0) {
+            throw new Error(
+                `[qualifier] Failed to qualify ${stillUnscoredCount} of ${leadIds.length} pre-existing leads in campaign ${campaignId} (dbErrors=${diagnostics?.dbErrorCount ?? 0}, staleSkipped=${diagnostics?.staleSkippedCount ?? 0}). Halting pipeline so unscored leads do not silently bypass qualification.`,
+            );
+        }
+    }
+
+    logger.info({ campaignId }, "[graph] qualifierNode complete");
+
+    return {
+        requestedCount: leadIds.length,
+        qualifiedCount,
+        disqualifiedCount,
+        unscoredCount: unscoredIds.length,
+        diagnostics,
+    };
+}
+
+export const qualifierNode: NodeFunction = async (state) => {
+    await runQualifierStage(state.campaignId);
     return {};
 };
 
 export const researcherNode: NodeFunction = async (state) => {
     logger.info({ campaignId: state.campaignId }, "[graph] researcherNode start");
 
-    await runResearchAgent(state.campaignId);
+    await runProspectResearchAgent(state.campaignId);
 
     logger.info({ campaignId: state.campaignId }, "[graph] researcherNode complete");
 
@@ -377,7 +466,12 @@ export async function postReviewRouter(
 ): Promise<PostReviewRoute> {
     const campaign = await prisma.campaign.findUnique({
         where: { id: state.campaignId },
-        select: { status: true, senderMailboxId: true, linkedInAccountId: true },
+        select: {
+            status: true,
+            senderMailboxId: true,
+            senderMailboxes: { select: { id: true }, take: 1 },
+            linkedInAccountId: true,
+        },
     });
 
     if (campaign?.status === "REVIEW") {
@@ -385,12 +479,14 @@ export async function postReviewRouter(
         return "humanGate";
     }
 
-    if (!campaign?.senderMailboxId && !campaign?.linkedInAccountId) {
+    const hasEmailMailbox = campaign ? hasConfiguredEmailMailbox(campaign) : false;
+
+    if (!hasEmailMailbox && !campaign?.linkedInAccountId) {
         logger.warn({ campaignId: state.campaignId }, "[graph] postReviewRouter → noSender");
         return "noSender";
     }
 
-    if (!campaign?.senderMailboxId) {
+    if (!hasEmailMailbox) {
         logger.info({ campaignId: state.campaignId }, "[graph] postReviewRouter → linkedInOnly");
         return "linkedInOnly";
     }
@@ -560,6 +656,46 @@ async function _runGraphPipeline(
         logger.info({ campaignId }, "[graph] LinkedIn-only campaign queued for outreach scheduler");
         return state.reviewSummary!;
     }
+
+    const [approvedCount, pendingDraftCount] = await Promise.all([
+        prisma.outreachMessage.count({
+            where: {
+                lead: { campaignId, deletedAt: null },
+                approvalStatus: "APPROVED",
+                deliveryState: "QUEUED",
+                OR: [{ complianceStatus: null }, { complianceStatus: { not: "BLOCKED" } }],
+            },
+        }),
+        prisma.outreachMessage.count({
+            where: {
+                lead: { campaignId, deletedAt: null },
+                OR: [
+                    { approvalStatus: "PENDING", deliveryState: "DRAFT" },
+                    { approvalStatus: "APPROVED", deliveryState: "QUEUED", complianceStatus: "BLOCKED" },
+                ],
+            },
+        }),
+    ]);
+
+    if (approvedCount === 0 && pendingDraftCount > 0) {
+        await prisma.campaign.update({
+            where: { id: campaignId },
+            data: { status: "REVIEW" },
+        });
+        logger.info({ campaignId, pendingDraftCount }, "[graph] Pipeline complete — pending drafts awaiting human review");
+        return state.reviewSummary!;
+    }
+
+    if (approvedCount === 0) {
+        throw new Error(
+            "No outreach messages could be generated or approved for this campaign's leads. Ensure leads have valid verified email addresses and qualify against the campaign ICP."
+        );
+    }
+
+    await prisma.campaign.update({
+        where: { id: campaignId },
+        data: { status: "QUEUED" },
+    });
 
     state = applyPatch(state, await runNode("SENDER", campaignId, () => withTimeout(() => senderNode(state), SEND_TIMEOUT_MS, signal)));
 

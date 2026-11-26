@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { Channel, StepTrigger } from "@prisma/client";
+import {
+  CatchAllPolicy,
+  Channel,
+  OutreachApprovalMode,
+  StepTrigger,
+  TemplateStyle,
+} from "@prisma/client";
 
 const sendHour = z.number().int().min(0).max(23, {
   message: "Hour must be between 0 and 23",
@@ -36,8 +42,13 @@ const campaignBase = z.object({
   followUpMaxSteps: z.number().int().min(0).max(10).optional(),
   sendWindowStart: sendHour.optional(),
   sendWindowEnd: sendHour.optional(),
-  sendWindowDays: z.array(z.number().int().min(1).max(7)).optional(),
+  sendWindowDays: z.array(z.number().int().min(0).max(7)).optional(),
   autoSendRepliesEnabled: z.boolean().optional(),
+  outreachApprovalMode: z.nativeEnum(OutreachApprovalMode).optional(),
+  inboundEnabled: z.boolean().optional(),
+  requireVerifiedEmailForGeneration: z.boolean().optional(),
+  catchAllPolicy: z.nativeEnum(CatchAllPolicy).optional(),
+  templateStyle: z.nativeEnum(TemplateStyle).optional(),
   timezone: z.string().optional().refine(
     (tz) => {
       if (!tz) return true;

@@ -104,6 +104,27 @@ function isProviderMap(value: unknown): value is ProviderMap {
   });
 }
 
+function isPatternProviderSource(source: unknown): boolean {
+  return source === "pattern_fallback" || source === "pattern";
+}
+
+function shouldOverwriteEntry(
+  existingValue: unknown,
+  existingEntry: ProviderEntry | undefined,
+  newEntry: ProviderEntry,
+  forceRefresh: boolean
+): boolean {
+  if (existingValue == null) return true;
+  if (isPatternProviderSource(newEntry.source)) return false;
+  if (forceRefresh) return true;
+  const existingConfidence = getConfidence(existingEntry);
+  const newConfidence = getConfidence(newEntry);
+  return (
+    newConfidence !== undefined &&
+    (existingConfidence === undefined || newConfidence > existingConfidence)
+  );
+}
+
 function getConfidence(entry: ProviderEntry | undefined): number | undefined {
   return entry && typeof entry.confidence === "number" ? entry.confidence : undefined;
 }
@@ -437,6 +458,7 @@ export async function runEnrichmentWaterfall(
 
   const companyProviderName = company?.provider ?? "company";
   const personProviderName = person?.provider ?? "person";
+  const forceRefresh = Boolean(options.force);
   const now = new Date().toISOString();
 
   const {
@@ -500,12 +522,12 @@ export async function runEnrichmentWaterfall(
         const mergedMap: ProviderMap = { ...existingMap };
         for (const [field, entry] of Object.entries(providerMap)) {
           const stampedEntry: ProviderEntry = { ...entry, retrievedAt: entry.retrievedAt ?? now };
-          const existingConfidence = getConfidence(existingMap[field]);
-          const newConfidence = getConfidence(stampedEntry);
-          const shouldOverwrite =
-            merged[field] == null ||
-            (newConfidence !== undefined &&
-              (existingConfidence === undefined || newConfidence > existingConfidence));
+          const shouldOverwrite = shouldOverwriteEntry(
+            merged[field],
+            existingMap[field],
+            stampedEntry,
+            forceRefresh
+          );
           if (shouldOverwrite) {
             const previousValue = merged[field];
             if (previousValue !== stampedEntry.value) {
@@ -594,12 +616,12 @@ export async function runEnrichmentWaterfall(
         const mergedMap: ProviderMap = { ...existingMap };
         for (const [field, entry] of Object.entries(providerMap)) {
           const stampedEntry: ProviderEntry = { ...entry, retrievedAt: entry.retrievedAt ?? now };
-          const existingConfidence = getConfidence(existingMap[field]);
-          const newConfidence = getConfidence(stampedEntry);
-          const shouldOverwrite =
-            merged[field] == null ||
-            (newConfidence !== undefined &&
-              (existingConfidence === undefined || newConfidence > existingConfidence));
+          const shouldOverwrite = shouldOverwriteEntry(
+            merged[field],
+            existingMap[field],
+            stampedEntry,
+            forceRefresh
+          );
           if (shouldOverwrite) {
             const previousValue = merged[field];
             if (previousValue !== stampedEntry.value) {
@@ -636,7 +658,10 @@ export async function runEnrichmentWaterfall(
           } satisfies ProviderMeta,
         };
 
-        if (!current.email && person.email) scalarUpdates.email = person.email;
+        const emailSource = isPlainObject(providerMap.email) ? providerMap.email.source : undefined;
+        if (!current.email && person.email && !isPatternProviderSource(emailSource)) {
+          scalarUpdates.email = person.email;
+        }
         if (!current.linkedinUrl && person.linkedinUrl) scalarUpdates.linkedinUrl = person.linkedinUrl;
         if (!current.firstName && person.firstName) scalarUpdates.firstName = person.firstName;
         if (!current.lastName && person.lastName) scalarUpdates.lastName = person.lastName;
@@ -647,12 +672,14 @@ export async function runEnrichmentWaterfall(
           newValue: string | undefined
         ) => {
           if (!newValue) return;
-          const newConfidence = getConfidence(providerMap[key]);
-          const existingConfidence = getConfidence(existingMap[key]);
-          if (!currentValue) {
+          const entry = providerMap[key];
+          if (isPatternProviderSource(entry?.source)) return;
+          if (!currentValue || forceRefresh) {
             scalarUpdates[key] = newValue;
             return;
           }
+          const newConfidence = getConfidence(entry);
+          const existingConfidence = getConfidence(existingMap[key]);
           if (
             newConfidence !== undefined &&
             (existingConfidence === undefined || newConfidence > existingConfidence)

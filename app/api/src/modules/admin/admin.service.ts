@@ -259,3 +259,79 @@ export async function deleteUser(targetId: string, requesterId: string): Promise
     }
     await prisma.user.delete({ where: { id: targetId } });
 }
+
+// ── Provider Health ──────────────────────────────────────────────────
+
+/** Known vendor + capability groups whose Redis block keys we scan. */
+const PROVIDER_SCAN_PATTERNS = [
+    "kv:blocked:*",
+    "kv:auth-blocked:*",
+    "kv:cap-blocked:*",
+    "kv:rate-blocked:*",
+] as const;
+
+export interface ProviderBlock {
+    key: string;
+    vendor: string;
+    blockType: "service" | "auth" | "capacity" | "rate";
+    capability: string | null;
+    ttlSeconds: number;
+}
+
+export interface ProviderHealthReport {
+    healthy: boolean;
+    blocks: ProviderBlock[];
+    checkedAt: string;
+}
+
+function parseBlockKey(key: string): Pick<ProviderBlock, "vendor" | "blockType" | "capability"> {
+    // kv:auth-blocked:apollo:AbCdEfGh   → vendor=apollo, blockType=auth
+    // kv:cap-blocked:apollo:search:AbCdEfGh → vendor=apollo, blockType=capacity, capability=search
+    // kv:rate-blocked:hunter:email:AbCdEfGh → vendor=hunter, blockType=rate, capability=email
+    // kv:blocked:apollo-search:AbCdEfGh → vendor=apollo-search, blockType=service
+    const parts = key.split(":");
+    if (parts[1] === "auth-blocked") {
+        return { vendor: parts[2] ?? "unknown", blockType: "auth", capability: null };
+    }
+    if (parts[1] === "cap-blocked") {
+        return { vendor: parts[2] ?? "unknown", blockType: "capacity", capability: parts[3] ?? null };
+    }
+    if (parts[1] === "rate-blocked") {
+        return { vendor: parts[2] ?? "unknown", blockType: "rate", capability: parts[3] ?? null };
+    }
+    // kv:blocked:service:suffix
+    return { vendor: parts[2] ?? "unknown", blockType: "service", capability: null };
+}
+
+export async function getProviderHealth(): Promise<ProviderHealthReport> {
+    const blocks: ProviderBlock[] = [];
+
+    for (const pattern of PROVIDER_SCAN_PATTERNS) {
+        let cursor = "0";
+        do {
+            const [nextCursor, keys] = await redis.scan(
+                cursor,
+                "MATCH",
+                pattern,
+                "COUNT",
+                100,
+            );
+            cursor = nextCursor;
+            for (const key of keys) {
+                const ttl = await redis.ttl(key);
+                if (ttl <= 0) continue; // expired or no TTL
+                const parsed = parseBlockKey(key);
+                blocks.push({ key, ...parsed, ttlSeconds: ttl });
+            }
+        } while (cursor !== "0");
+    }
+
+    // Sort by TTL descending (longest block first)
+    blocks.sort((a, b) => b.ttlSeconds - a.ttlSeconds);
+
+    return {
+        healthy: blocks.length === 0,
+        blocks,
+        checkedAt: new Date().toISOString(),
+    };
+}

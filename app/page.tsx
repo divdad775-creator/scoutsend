@@ -371,9 +371,8 @@ function ClayWaterfallSpreadsheetDemo() {
             <button
               key={s.label}
               onClick={() => setActiveStep(idx)}
-              className={`relative px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors z-10 ${
-                activeStep === idx ? "text-white font-bold" : "text-secondary hover:text-primary"
-              }`}
+              className={`relative px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors z-10 ${activeStep === idx ? "text-white font-bold" : "text-secondary hover:text-primary"
+                }`}
             >
               {activeStep === idx && (
                 <motion.div
@@ -407,9 +406,8 @@ function ClayWaterfallSpreadsheetDemo() {
                 onMouseEnter={() => setHoveredRow(i)}
                 onMouseLeave={() => setHoveredRow(null)}
                 whileHover={{ backgroundColor: "rgba(99, 102, 241, 0.08)" }}
-                className={`border-b border-subtle/60 transition-colors cursor-pointer ${
-                  hoveredRow === i ? "bg-indigo-500/10" : ""
-                }`}
+                className={`border-b border-subtle/60 transition-colors cursor-pointer ${hoveredRow === i ? "bg-indigo-500/10" : ""
+                  }`}
               >
                 <td className="p-3">
                   <div className="font-semibold text-primary flex items-center gap-1.5">
@@ -452,6 +450,15 @@ function ClayWaterfallSpreadsheetDemo() {
 function Nav() {
   const [scrolled, setScrolled] = useState(false);
   const [activeSection, setActiveSection] = useState("features");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const navItems = [
+    { id: "features", label: "Capabilities", href: "#features" },
+    { id: "pipeline", label: "AI Pipeline", href: "#pipeline" },
+    { id: "playbooks", label: "Playbooks", href: "#playbooks" },
+    { id: "deliverability", label: "Deliverability", href: "#deliverability" },
+    { id: "pricing", label: "Pricing", href: "/pricing" },
+  ];
 
   useEffect(() => {
     const fn = () => setScrolled(window.scrollY > 20);
@@ -462,15 +469,15 @@ function Nav() {
   return (
     <header className="fixed top-0 left-0 right-0 z-50 pt-4 px-4 pointer-events-none transition-all duration-300">
       <nav
-        className={`max-w-6xl mx-auto px-5 py-3 rounded-2xl pointer-events-auto transition-all duration-300 flex items-center justify-between ${
-          scrolled
-            ? "bg-surface/90 border border-subtle backdrop-blur-2xl shadow-2xl shadow-black/40"
-            : "bg-surface/60 border border-subtle/50 backdrop-blur-xl"
-        }`}
+        aria-label="Primary"
+        className={`max-w-6xl mx-auto px-4 sm:px-5 py-3 rounded-2xl pointer-events-auto transition-all duration-300 flex items-center justify-between ${scrolled
+          ? "bg-surface/90 border border-subtle backdrop-blur-2xl shadow-2xl shadow-black/40"
+          : "bg-surface/60 border border-subtle/50 backdrop-blur-xl"
+          }`}
       >
-        <Link href="/" className="flex items-center gap-3 group">
+        <Link href="/" className="flex items-center gap-2.5 sm:gap-3 group">
           <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-lg shadow-indigo-500/25 group-hover:scale-105 transition-transform duration-200">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <circle cx="12" cy="12" r="10" stroke="#fff" strokeWidth="1.5" />
               <circle cx="12" cy="12" r="5" stroke="#fff" strokeWidth="1.5" />
               <circle cx="12" cy="12" r="1.5" fill="#fff" />
@@ -484,20 +491,13 @@ function Nav() {
         </Link>
 
         <div className="hidden md:flex items-center gap-1 bg-surface-2/70 p-1 rounded-xl border border-subtle/60 relative">
-          {[
-            { id: "features", label: "Capabilities", href: "#features" },
-            { id: "pipeline", label: "AI Pipeline", href: "#pipeline" },
-            { id: "playbooks", label: "Playbooks", href: "#playbooks" },
-            { id: "deliverability", label: "Deliverability", href: "#deliverability" },
-            { id: "pricing", label: "Pricing", href: "#pricing" },
-          ].map((item) => (
+          {navItems.map((item) => (
             <a
               key={item.id}
               href={item.href}
               onClick={() => setActiveSection(item.id)}
-              className={`relative px-3.5 py-1.5 rounded-lg text-xs font-semibold font-display transition-colors ${
-                activeSection === item.id ? "text-primary font-bold" : "text-muted hover:text-primary"
-              }`}
+              className={`relative px-3.5 py-1.5 rounded-lg text-xs font-semibold font-display transition-colors ${activeSection === item.id ? "text-primary font-bold" : "text-muted hover:text-primary"
+                }`}
             >
               {activeSection === item.id && (
                 <motion.div
@@ -511,22 +511,61 @@ function Nav() {
           ))}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <Link
             href="/auth/login"
-            className="px-4 py-2 rounded-xl text-xs font-semibold font-display text-secondary hover:text-primary hover:bg-surface-2 transition-all duration-200 hidden sm:inline-flex"
+            className="px-3 sm:px-4 py-2 rounded-xl text-xs font-semibold font-display text-secondary hover:text-primary hover:bg-surface-2 transition-all duration-200 inline-flex"
           >
             Sign in
           </Link>
           <MagneticButton
             onClick={() => window.location.href = "/auth/register"}
-            className="px-4 py-2 rounded-xl text-xs font-bold font-display text-white bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-600 hover:from-indigo-600 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold font-display text-white bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-600 hover:from-indigo-600 hover:to-violet-700 shadow-lg shadow-indigo-500/25 flex items-center gap-1.5 cursor-pointer"
           >
             <span>Start free</span>
-            <ChevronRight className="w-3.5 h-3.5" />
+            <ChevronRight className="w-3.5 h-3.5 hidden sm:inline" />
           </MagneticButton>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-label="Toggle navigation menu"
+            aria-expanded={mobileMenuOpen}
+            className="md:hidden p-2 rounded-xl bg-surface-2 border border-subtle text-primary"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+              {mobileMenuOpen ? (
+                <>
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </>
+              ) : (
+                <>
+                  <line x1="3" y1="7" x2="21" y2="7" />
+                  <line x1="3" y1="12" x2="21" y2="12" />
+                  <line x1="3" y1="17" x2="21" y2="17" />
+                </>
+              )}
+            </svg>
+          </button>
         </div>
       </nav>
+      {mobileMenuOpen && (
+        <div className="md:hidden max-w-6xl mx-auto mt-2 p-3 rounded-2xl bg-surface/95 border border-subtle backdrop-blur-2xl shadow-2xl pointer-events-auto flex flex-col gap-1">
+          {navItems.map((item) => (
+            <a
+              key={item.id}
+              href={item.href}
+              onClick={() => {
+                setActiveSection(item.id);
+                setMobileMenuOpen(false);
+              }}
+              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold font-display text-secondary hover:text-primary hover:bg-surface-2 transition-colors"
+            >
+              {item.label}
+            </a>
+          ))}
+        </div>
+      )}
     </header>
   );
 }
@@ -751,9 +790,8 @@ function PipelineSection() {
             <button
               key={i}
               onClick={() => setActiveStep(i)}
-              className={`relative p-4 rounded-xl border text-left transition-colors cursor-pointer flex flex-col items-center justify-center gap-2 ${
-                activeStep === i ? "border-red shadow-lg" : "bg-surface/60 border-subtle hover:bg-surface"
-              }`}
+              className={`relative p-4 rounded-xl border text-left transition-colors cursor-pointer flex flex-col items-center justify-center gap-2 ${activeStep === i ? "border-red shadow-lg" : "bg-surface/60 border-subtle hover:bg-surface"
+                }`}
             >
               {activeStep === i && (
                 <motion.div
@@ -1122,7 +1160,7 @@ function GtmPlaybooksSection() {
   const current = playbooks[activePlaybook];
 
   return (
-    <section className="py-[100px]" style={{ background: "var(--surface-2)" }}>
+    <section id="playbooks" className="py-[100px]" style={{ background: "var(--surface-2)" }}>
       <div className="max-w-7xl mx-auto px-6">
         <motion.div
           initial={{ opacity: 0, y: 16 }}
@@ -1147,9 +1185,8 @@ function GtmPlaybooksSection() {
             <button
               key={idx}
               onClick={() => setActivePlaybook(idx)}
-              className={`relative p-5 rounded-2xl border text-left transition-colors cursor-pointer ${
-                activePlaybook === idx ? "border-red shadow-lg" : "bg-surface/60 border-subtle hover:bg-surface"
-              }`}
+              className={`relative p-5 rounded-2xl border text-left transition-colors cursor-pointer ${activePlaybook === idx ? "border-red shadow-lg" : "bg-surface/60 border-subtle hover:bg-surface"
+                }`}
             >
               {activePlaybook === idx && (
                 <motion.div
@@ -1211,18 +1248,18 @@ function GtmPlaybooksSection() {
 
 function CTASection() {
   return (
-    <section id="pricing" className="py-[100px]" style={{ background: "var(--surface-2)" }}>
+    <section id="cta" className="py-[100px]" style={{ background: "var(--surface-2)" }}>
       <div className="max-w-4xl mx-auto px-6 text-center">
         <motion.div
           initial={{ opacity: 0, y: 16 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
           transition={{ duration: 0.5 }}
+          className="p-7 sm:p-12 md:px-12 md:py-16"
           style={{
             background: "linear-gradient(135deg, var(--surface) 0%, var(--red-glow) 100%)",
             border: "1px solid var(--border-red)",
             borderRadius: 24,
-            padding: "72px 48px",
             position: "relative",
             overflow: "hidden",
           }}
@@ -1275,7 +1312,7 @@ function Footer() {
         { label: "Features", href: "#features" },
         { label: "Pipeline", href: "#pipeline" },
         { label: "Deliverability", href: "#deliverability" },
-        { label: "Pricing", href: "#pricing" },
+        { label: "Pricing", href: "/pricing" },
         { label: "Lead Discovery", href: "/dashboard/find-leads" },
       ],
     },
@@ -1283,20 +1320,18 @@ function Footer() {
       heading: "Company",
       links: [
         { label: "About", href: "/about" },
-        { label: "Blog", href: "/blog" },
-        { label: "Careers", href: "/careers" },
-        { label: "Press", href: "/press" },
-        { label: "Legal", href: "/legal" },
+        { label: "Support & Help", href: "/support" },
+        { label: "Privacy Policy", href: "/privacy" },
+        { label: "Terms of Service", href: "/terms" },
       ],
     },
     {
-      heading: "Resources",
+      heading: "Platform",
       links: [
-        { label: "Documentation", href: "/docs" },
-        { label: "API Reference", href: "/docs/api" },
-        { label: "Status", href: "https://status.scoutsend.io" },
-        { label: "Community", href: "/community" },
-        { label: "Support", href: "/support" },
+        { label: "Dashboard", href: "/dashboard" },
+        { label: "Campaigns", href: "/dashboard/campaigns" },
+        { label: "Mailboxes", href: "/dashboard/mailboxes" },
+        { label: "Sender Domains", href: "/dashboard/domains" },
       ],
     },
   ];

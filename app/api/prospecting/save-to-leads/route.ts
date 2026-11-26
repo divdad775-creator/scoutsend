@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { EmailStatus } from "@prisma/client";
 import { prisma } from "../../src/lib/prisma";
 import { getServerSession } from "../../src/lib/session";
+import { upsertCompany, extractDomain } from "../../src/lib/company/company.upsert";
+import { emailToDomain } from "../../src/modules/gemini/discoveryLib/discovery";
 
 export async function POST(req: Request) {
   try {
@@ -87,19 +89,38 @@ export async function POST(req: Request) {
 
         if (existing) continue;
 
-        const emailStatus: EmailStatus = p.email ? EmailStatus.FOUND : EmailStatus.NOT_ATTEMPTED;
+        const normalizedEmail = p.email ? String(p.email).trim().toLowerCase() : null;
+        const domain =
+          extractDomain(p.website ?? undefined) ??
+          (normalizedEmail ? emailToDomain(normalizedEmail) : null);
+
+        let companyId: string | null = null;
+        if (p.companyName) {
+          companyId = await upsertCompany({
+            name: p.companyName,
+            website: p.website || undefined,
+          }).catch(() => null);
+        }
+
+        const emailStatus: EmailStatus = normalizedEmail ? EmailStatus.FOUND : EmailStatus.NOT_ATTEMPTED;
 
         await prisma.lead.create({
           data: {
             campaignId: targetCampaignId,
+            companyId,
+            externalId: typeof p.externalId === "string" && !p.externalId.startsWith("lead-") ? p.externalId : null,
             firstName: p.firstName || null,
             lastName: p.lastName || null,
-            email: p.email ? p.email.toLowerCase() : null,
+            email: normalizedEmail,
             emailStatus,
             emailVerified: p.emailStatus === "VERIFIED",
+            ...(normalizedEmail
+              ? { emailSource: p.emailStatus === "VERIFIED" ? "APOLLO_SEARCH" : "WEBSITE_PATTERN" }
+              : {}),
             title: p.title || null,
             companyName: p.companyName,
             website: p.website || null,
+            domain: domain || null,
             linkedinUrl: p.linkedinUrl || null,
             qualificationScore: p.qualificationScore || 0.75,
             qualificationReason: "Discovered via Apollo B2B Lead Search",

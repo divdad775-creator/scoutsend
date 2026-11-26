@@ -87,6 +87,20 @@ function classifyError(err: unknown): ProviderFailureReason {
   return "provider_error";
 }
 
+const PROVIDER_CONFIDENCE: Record<string, number> = {
+  apollo: 0.9,
+  pdl: 0.85,
+  hunter: 0.8,
+  proxycurl: 0.8,
+  crunchbase: 0.75,
+  harvestapi: 0.75,
+  pattern_fallback: 0.25,
+};
+
+function getProviderConfidence(source: string): number {
+  return PROVIDER_CONFIDENCE[source.toLowerCase()] ?? 0.7;
+}
+
 function mergeInto<T extends object>(
   merged: Partial<T>,
   providerMap: ProviderMap,
@@ -94,6 +108,7 @@ function mergeInto<T extends object>(
   fields: (keyof Omit<T, "source">)[]
 ): number {
   const now = new Date().toISOString();
+  const confidence = getProviderConfidence(result.source);
   let added = 0;
   for (const field of fields) {
     const key = field as keyof T;
@@ -103,6 +118,7 @@ function mergeInto<T extends object>(
         value: result[key],
         source: result.source,
         fetchedAt: now,
+        confidence,
       };
       added++;
     }
@@ -176,7 +192,8 @@ export async function enrichCompanyWaterfall(
   }
 
   logger.debug({ domain, attemptLog }, "[enrichment-registry] company waterfall complete");
-  return { ...merged, providerMap } as MergedCompanyResult;
+  const primaryProvider = Object.values(providerMap)[0]?.source;
+  return { ...merged, providerMap, provider: primaryProvider } as MergedCompanyResult;
 }
 
 export async function enrichPersonWaterfall(
@@ -225,7 +242,8 @@ export async function enrichPersonWaterfall(
   }
 
   logger.debug({ params, attemptLog }, "[enrichment-registry] person waterfall complete");
-  return { ...merged, providerMap } as MergedPersonResult;
+  const primaryProvider = Object.values(providerMap)[0]?.source;
+  return { ...merged, providerMap, provider: primaryProvider } as MergedPersonResult;
 }
 
 let _initialized = false;

@@ -6,7 +6,12 @@ import {
   createCampaignSchema,
   updateCampaignSchema,
 } from "./campaign.schema";
-import { campaignQueue } from "../gemini/campaign.scheduler";
+import { enqueueCampaignRun } from "./enqueue-campaign-run";
+import { validateSequenceSteps } from "../sequences/sequence.service";
+import { verifySenderDomainDnsInternal } from "../senderDomain/senderDomain.services";
+import { verifyMailboxDns } from "../senderMailbox/senderMailbox.services";
+import { hasConfiguredEmailMailbox } from "../../lib/send/campaign-mailbox-pool";
+import { logger } from "../../lib/logger";
 
 export async function createCampaign(
   data: z.infer<typeof createCampaignSchema>,
@@ -44,6 +49,8 @@ export async function getCampaigns(orgId: string) {
       createdById: true,
       deletedAt: true,
       dailySendLimit: true,
+      outreachApprovalMode: true,
+      autoSendRepliesEnabled: true,
       targetIndustry: true,
       targetRegion: true,
       senderDomain: {
@@ -194,6 +201,7 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
       status: true,
       name: true,
       senderMailboxId: true,
+      senderMailboxes: { select: { id: true } },
       senderDomainId: true,
       linkedInAccountId: true,
     },
@@ -228,7 +236,7 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
   }
 
   if (
-    !campaign.senderMailboxId &&
+    !hasConfiguredEmailMailbox(campaign) &&
     !campaign.senderDomainId &&
     !campaign.linkedInAccountId
   ) {
@@ -238,18 +246,9 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
     );
   }
 
-  const jobId = `run-pipeline-${id}`;
-  await campaignQueue.add(
-    "run-pipeline",
-    { campaignId: id, triggeredBy: userId },
-    {
-      jobId,
-      removeOnComplete: { age: 300 },
-      removeOnFail: { age: 3600 },
-    }
-  );
+  const { jobId, state } = await enqueueCampaignRun(id, userId);
 
-  return { campaignId: id, jobId, status: campaign.status };
+  return { campaignId: id, jobId, state, status: campaign.status };
 }
 
 const PAUSABLE_STATUSES = ["RESEARCHING", "GENERATING", "REVIEW", "QUEUED", "SENDING"] as const;
@@ -414,6 +413,23 @@ export async function getCampaignPreflight(id: string, orgId: string) {
           id: true,
           health: true,
           emailAddress: true,
+          spfValid: true,
+          dkimValid: true,
+          dmarcValid: true,
+          dkimSelector: true,
+          dnsCheckedAt: true,
+        }
+      },
+      senderMailboxes: {
+        select: {
+          id: true,
+          health: true,
+          emailAddress: true,
+          spfValid: true,
+          dkimValid: true,
+          dmarcValid: true,
+          dkimSelector: true,
+          dnsCheckedAt: true,
         }
       },
       senderDomain: {
@@ -424,6 +440,9 @@ export async function getCampaignPreflight(id: string, orgId: string) {
           spfValid: true,
           dkimValid: true,
           dmarcValid: true,
+          dkimSelector: true,
+          dkimPublicKey: true,
+          dnsCheckedAt: true,
         }
       },
       linkedInAccount: {
@@ -439,25 +458,141 @@ export async function getCampaignPreflight(id: string, orgId: string) {
     throw new NotFoundError("Campaign");
   }
 
-  const [leadCount, stepCount] = await Promise.all([
+  const [leadCount, sequenceSteps] = await Promise.all([
     prisma.lead.count({ where: { campaignId: id, deletedAt: null } }),
-    prisma.sequenceStep.count({ where: { campaignId: id } }),
+    prisma.sequenceStep.findMany({
+      where: { campaignId: id },
+      orderBy: { stepIndex: "asc" },
+      select: {
+        stepIndex: true,
+        channel: true,
+        trigger: true,
+        delayDays: true,
+        subjectTemplate: true,
+        messageTemplate: true,
+      },
+    }),
   ]);
 
+  const sequenceError = validateSequenceSteps(sequenceSteps);
+
+  // If cached DNS state on the domain or mailbox is missing, invalid, or still using the
+  // default selector / missing dkimPublicKey, run live DNS verification so preflight reflects
+  // current DNS state and persists the discovered selector + public key to PostgreSQL.
+  const DNS_STALE_MS = 24 * 60 * 60 * 1000;
+  let domainDns = campaign.senderDomain
+    ? {
+      spfValid: !!campaign.senderDomain.spfValid,
+      dkimValid: !!campaign.senderDomain.dkimValid,
+      dmarcValid: !!campaign.senderDomain.dmarcValid,
+      dkimSelector: campaign.senderDomain.dkimSelector,
+    }
+    : null;
+
+  const configuredMailboxes = (() => {
+    const seen = new Set<string>();
+    const list: NonNullable<typeof campaign.senderMailbox>[] = [];
+    for (const mb of [campaign.senderMailbox, ...(campaign.senderMailboxes ?? [])]) {
+      if (mb && !seen.has(mb.id)) {
+        seen.add(mb.id);
+        list.push(mb);
+      }
+    }
+    return list;
+  })();
+  const primaryMailbox = campaign.senderMailbox ?? configuredMailboxes[0] ?? null;
+
+  let mailboxDns = primaryMailbox
+    ? {
+      spfValid: !!primaryMailbox.spfValid,
+      dkimValid: !!primaryMailbox.dkimValid,
+      dmarcValid: !!primaryMailbox.dmarcValid,
+      dkimSelector: primaryMailbox.dkimSelector,
+    }
+    : null;
+
+  if (campaign.senderDomain) {
+    const isStale =
+      !campaign.senderDomain.dnsCheckedAt ||
+      Date.now() - new Date(campaign.senderDomain.dnsCheckedAt).getTime() > DNS_STALE_MS;
+    const needsDomainRefresh =
+      isStale ||
+      !campaign.senderDomain.spfValid ||
+      !campaign.senderDomain.dkimValid ||
+      !campaign.senderDomain.dmarcValid ||
+      !campaign.senderDomain.dkimSelector ||
+      campaign.senderDomain.dkimSelector === "default" ||
+      !campaign.senderDomain.dkimPublicKey ||
+      (primaryMailbox &&
+        (!primaryMailbox.dkimSelector ||
+          primaryMailbox.dkimSelector === "default" ||
+          primaryMailbox.dkimSelector !== campaign.senderDomain.dkimSelector ||
+          !primaryMailbox.dkimValid));
+
+    if (needsDomainRefresh) {
+      try {
+        const live = await verifySenderDomainDnsInternal(campaign.senderDomain.id);
+        domainDns = {
+          spfValid: live.spfValid,
+          dkimValid: live.dkimValid,
+          dmarcValid: live.dmarcValid,
+          dkimSelector: live.dkimSelector,
+        };
+        if (mailboxDns) {
+          mailboxDns = {
+            spfValid: live.spfValid,
+            dkimValid: live.dkimValid,
+            dmarcValid: live.dmarcValid,
+            dkimSelector: live.dkimSelector,
+          };
+        }
+      } catch (err) {
+        logger.warn({ err, campaignId: id, domainId: campaign.senderDomain.id }, "[preflight] Live domain DNS refresh failed; falling back to cached state");
+      }
+    }
+  } else if (primaryMailbox) {
+    const isStale =
+      !primaryMailbox.dnsCheckedAt ||
+      Date.now() - new Date(primaryMailbox.dnsCheckedAt).getTime() > DNS_STALE_MS;
+    const needsMailboxRefresh =
+      isStale ||
+      !primaryMailbox.spfValid ||
+      !primaryMailbox.dkimValid ||
+      !primaryMailbox.dmarcValid ||
+      !primaryMailbox.dkimSelector ||
+      primaryMailbox.dkimSelector === "default";
+
+    if (needsMailboxRefresh) {
+      try {
+        const live = await verifyMailboxDns(primaryMailbox.id, "SYSTEM");
+        mailboxDns = {
+          spfValid: live.spfValid,
+          dkimValid: live.dkimValid,
+          dmarcValid: live.dmarcValid,
+          dkimSelector: live.dkimSelector,
+        };
+      } catch (err) {
+        logger.warn({ err, campaignId: id, mailboxId: primaryMailbox.id }, "[preflight] Live mailbox DNS refresh failed; falling back to cached state");
+      }
+    }
+  }
+
+  const hasMailboxPool = configuredMailboxes.length > 0;
   const checks = {
     leads: {
       valid: leadCount > 0,
       count: leadCount,
     },
     sequence: {
-      valid: stepCount > 0,
-      count: stepCount,
+      valid: sequenceError === null,
+      count: sequenceSteps.length,
+      error: sequenceError,
     },
     sender: {
-      configured: !!(campaign.senderMailboxId || campaign.senderDomainId || campaign.linkedInAccountId),
-      type: campaign.senderMailboxId ? "mailbox" : campaign.senderDomainId ? "domain" : campaign.linkedInAccountId ? "linkedin" : "none",
+      configured: !!(hasMailboxPool || campaign.senderDomainId || campaign.linkedInAccountId),
+      type: hasMailboxPool ? "mailbox" : campaign.senderDomainId ? "domain" : campaign.linkedInAccountId ? "linkedin" : "none",
       valid: false,
-      details: null as any,
+      details: null as Record<string, unknown> | null,
     },
     dns: {
       valid: false,
@@ -467,30 +602,34 @@ export async function getCampaignPreflight(id: string, orgId: string) {
     }
   };
 
-  if (campaign.senderMailbox) {
-    const mailbox = campaign.senderMailbox;
-    const healthOk = mailbox.health === "HEALTHY" || mailbox.health === "WARNING";
+  if (primaryMailbox) {
+    const eligibleMailboxes = configuredMailboxes.filter(
+      (mb) => mb.health === "HEALTHY" || mb.health === "WARNING",
+    );
+    const displayMailbox = eligibleMailboxes[0] ?? primaryMailbox;
+    const healthOk = eligibleMailboxes.length > 0;
     checks.sender.valid = healthOk;
-    checks.sender.details = { id: mailbox.id, email: mailbox.emailAddress, health: mailbox.health };
-    if (campaign.senderDomain) {
-      checks.dns.spf = !!campaign.senderDomain.spfValid;
-      checks.dns.dkim = !!campaign.senderDomain.dkimValid;
-      checks.dns.dmarc = !!campaign.senderDomain.dmarcValid;
+    checks.sender.details = {
+      id: displayMailbox.id,
+      email: displayMailbox.emailAddress,
+      health: displayMailbox.health,
+      poolSize: configuredMailboxes.length,
+    };
+    const effectiveDns = domainDns ?? mailboxDns;
+    if (effectiveDns) {
+      checks.dns.spf = !!effectiveDns.spfValid;
+      checks.dns.dkim = !!effectiveDns.dkimValid;
+      checks.dns.dmarc = !!effectiveDns.dmarcValid;
       checks.dns.valid = checks.dns.spf && checks.dns.dkim && checks.dns.dmarc;
-    } else {
-      checks.dns.spf = false;
-      checks.dns.dkim = false;
-      checks.dns.dmarc = false;
-      checks.dns.valid = false;
     }
-  } else if (campaign.senderDomain) {
+  } else if (campaign.senderDomain && domainDns) {
     const domain = campaign.senderDomain;
     const healthOk = domain.health === "HEALTHY" || domain.health === "WARNING";
     checks.sender.valid = healthOk;
     checks.sender.details = { id: domain.id, domain: domain.domain, health: domain.health };
-    checks.dns.spf = !!domain.spfValid;
-    checks.dns.dkim = !!domain.dkimValid;
-    checks.dns.dmarc = !!domain.dmarcValid;
+    checks.dns.spf = !!domainDns.spfValid;
+    checks.dns.dkim = !!domainDns.dkimValid;
+    checks.dns.dmarc = !!domainDns.dmarcValid;
     checks.dns.valid = checks.dns.spf && checks.dns.dkim && checks.dns.dmarc;
   } else if (campaign.linkedInAccount) {
     checks.sender.valid = true;

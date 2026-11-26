@@ -18,7 +18,23 @@ import type { TransitionAuthority, FencingProof } from "../state/transition-stat
 import type { SendIntentState } from "../state/state-transition-registry";
 import { randomUUID, createHash } from "crypto";
 
-const DEFAULT_INTENT_LEASE_TTL_MS = 60_000; // 60 seconds
+export const DEFAULT_INTENT_LEASE_TTL_MS = 60_000; // 60 seconds
+export const EXPIRED_LEASE_PROVIDER_CALL_WINDOW_MS = 5_000; // conservative crash-before-wire window
+
+/**
+ * Shared heuristic used by both stale-lease recovery and dispatch workers:
+ * returns true ONLY when no prior attempt could plausibly have reached the provider.
+ */
+export function isExpiredLeaseSafelyRetryable(
+  lastAttemptAt: Date | null | undefined,
+  leaseExpiresAt: Date | null | undefined,
+): boolean {
+  if (!lastAttemptAt || !leaseExpiresAt) {
+    return true;
+  }
+  const msFromAttemptToExpiry = leaseExpiresAt.getTime() - lastAttemptAt.getTime();
+  return msFromAttemptToExpiry <= EXPIRED_LEASE_PROVIDER_CALL_WINDOW_MS;
+}
 
 export function buildDurableIdempotencyKey(orgId: string, sendIntentId: string): string {
   return createHash("sha256")
@@ -42,11 +58,18 @@ export interface SendIntentLease {
   leaseVersion: number;
   leaseExpiresAt: Date;
   version: number;
+  priorStatus?: string;
+  isExpiredTakeover?: boolean;
+  priorAttemptAt?: Date | null;
+  priorLeaseExpiresAt?: Date | null;
 }
 
 export type ClaimSendIntentResult =
   | { granted: true; lease: SendIntentLease }
-  | { granted: false; reason: "ALREADY_TERMINAL" | "LEASE_HELD" | "INTENT_NOT_FOUND" | "CAS_CONFLICT" };
+  | {
+    granted: false;
+    reason: "ALREADY_TERMINAL" | "NON_DISPATCHABLE" | "LEASE_HELD" | "INTENT_NOT_FOUND" | "CAS_CONFLICT";
+  };
 
 /**
  * Claim execution lease for a PENDING or EXPIRED SendIntent.
@@ -73,6 +96,8 @@ export async function claimSendIntentLease(params: {
         fencingEpoch: true,
         leaseVersion: true,
         leaseExpiresAt: true,
+        lastAttemptAt: true,
+        attemptCount: true,
       },
     });
 
@@ -80,8 +105,12 @@ export async function claimSendIntentLease(params: {
       return { granted: false, reason: "INTENT_NOT_FOUND" } as const;
     }
 
-    if (intent.status === "SENT" || intent.status === "FAILED") {
+    if (intent.status === "SENT" || intent.status === "ACCEPTED" || intent.status === "FAILED") {
       return { granted: false, reason: "ALREADY_TERMINAL" } as const;
+    }
+
+    if (intent.status !== "PENDING" && intent.status !== "DISPATCHING") {
+      return { granted: false, reason: "NON_DISPATCHABLE" } as const;
     }
 
     // Check existing lease
@@ -105,12 +134,18 @@ export async function claimSendIntentLease(params: {
           leaseVersion: intent.leaseVersion,
           leaseExpiresAt: intent.leaseExpiresAt,
           version: intent.version,
+          priorStatus: intent.status,
+          isExpiredTakeover: false,
+          priorAttemptAt: intent.lastAttemptAt,
+          priorLeaseExpiresAt: intent.leaseExpiresAt,
         },
       } as const;
     }
 
     // Takeover or Fresh Claim
-    const isTakeover = intent.leaseExpiresAt && intent.leaseExpiresAt <= now && intent.claimedBy !== workerId;
+    const isTakeover = Boolean(
+      intent.leaseExpiresAt && intent.leaseExpiresAt <= now && intent.claimedBy !== workerId,
+    );
     const nextFencingEpoch = isTakeover ? intent.fencingEpoch + 1 : intent.fencingEpoch;
     const nextLeaseVersion = 1;
 
@@ -185,6 +220,10 @@ export async function claimSendIntentLease(params: {
         leaseVersion: nextLeaseVersion,
         leaseExpiresAt,
         version: nextVersion,
+        priorStatus: intent.status,
+        isExpiredTakeover: isTakeover || (intent.status === "DISPATCHING" && intent.attemptCount > 0),
+        priorAttemptAt: intent.lastAttemptAt,
+        priorLeaseExpiresAt: intent.leaseExpiresAt,
       },
     } as const;
   });
@@ -345,7 +384,7 @@ export async function transitionSendIntent(params: {
 
 export async function findStaleIntents(
   olderThanMinutes: number = 15,
-): Promise<Array<{ id: string; idempotencyKey: string; outreachMessageId: string; status: string; provider: string | null; leaseExpiresAt: Date | null }>> {
+): Promise<Array<{ id: string; idempotencyKey: string; outreachMessageId: string | null; replyId: string | null; status: string; provider: string | null; leaseExpiresAt: Date | null }>> {
   const cutoff = new Date(Date.now() - olderThanMinutes * 60_000);
 
   return prisma.sendIntent.findMany({
@@ -357,6 +396,7 @@ export async function findStaleIntents(
       id: true,
       idempotencyKey: true,
       outreachMessageId: true,
+      replyId: true,
       status: true,
       provider: true,
       leaseExpiresAt: true,

@@ -4,6 +4,7 @@ import { logger } from "../../lib/logger";
 import {
     getSystemHealth,
     getPlatformStats,
+    getProviderHealth,
     suspendUser,
     deleteUser,
 } from "./admin.service";
@@ -61,6 +62,19 @@ export async function deleteUserHandler(
         await deleteUser(id, requesterId);
         logger.info({ targetId: id, requesterId }, "[admin] user deleted");
         res.status(204).send();
+    } catch (err) {
+        next(err);
+    }
+}
+
+export async function providerHealth(
+    _req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+): Promise<void> {
+    try {
+        const report = await getProviderHealth();
+        res.json(report);
     } catch (err) {
         next(err);
     }

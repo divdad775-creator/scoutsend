@@ -41,7 +41,14 @@ export class ProxycurlProvider implements EnrichmentProvider {
     lastName?: string;
     domain?: string;
   }): Promise<PersonEnrichResult | null> {
-    if (!process.env.PROXYCURL_API_KEY || !params.linkedinUrl) return null;
+    // Proxycurl (Nubela) discontinued service in 2025; disabled by default unless explicitly forced.
+    if (
+      process.env.ENABLE_LEGACY_PROXYCURL !== "true" ||
+      !process.env.PROXYCURL_API_KEY ||
+      !params.linkedinUrl
+    ) {
+      return null;
+    }
     try {
       const response = await pcGet("", {
         linkedin_profile_url: params.linkedinUrl,
@@ -58,9 +65,8 @@ export class ProxycurlProvider implements EnrichmentProvider {
         firstName: data.first_name ?? undefined,
         lastName: data.last_name ?? undefined,
         title: data.occupation ?? latestExp?.title ?? undefined,
-        department: latestExp?.company ?? undefined,
         linkedinUrl: params.linkedinUrl,
-        email: (Array.isArray(data.personal_emails) ? data.personal_emails[0] : undefined) ?? data.work_email ?? undefined,
+        email: data.work_email ?? (Array.isArray(data.personal_emails) ? data.personal_emails[0] : undefined) ?? undefined,
         phone: Array.isArray(data.personal_numbers) ? data.personal_numbers[0] : undefined,
         source: "proxycurl",
       };

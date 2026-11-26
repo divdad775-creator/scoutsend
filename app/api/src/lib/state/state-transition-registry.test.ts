@@ -78,6 +78,10 @@ describe("StateTransitionRegistry — SendIntent", () => {
     );
   });
 
+  test("DISPATCHING → PENDING is legal (pre-wire stale lease reclaim)", () => {
+    assert.doesNotThrow(() => validateTransition("SendIntent", "DISPATCHING", "PENDING"));
+  });
+
   test("DISPATCHING → UNKNOWN is legal", () => {
     assert.doesNotThrow(() => validateTransition("SendIntent", "DISPATCHING", "UNKNOWN"));
   });
@@ -205,6 +209,46 @@ describe("StateTransitionRegistry — Lead", () => {
   test("CONVERTED → anything is illegal (terminal)", () => {
     assert.throws(
       () => validateTransition("Lead", "CONVERTED", "SENT"),
+      IllegalStateTransitionError,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OutreachMessage (Unified + Legacy SENDING Preservation)
+// ---------------------------------------------------------------------------
+describe("StateTransitionRegistry — OutreachMessage", () => {
+  test("QUEUED → AUTHORIZED → DISPATCHING → SENT is legal", () => {
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "QUEUED", "AUTHORIZED"));
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "AUTHORIZED", "DISPATCHING"));
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "DISPATCHING", "SENT"));
+  });
+
+  test("DISPATCHING → AUTHORIZED and AUTHORIZED → FAILED are legal", () => {
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "DISPATCHING", "AUTHORIZED"));
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "AUTHORIZED", "FAILED"));
+  });
+
+  test("preserves legacy SENDING → QUEUED and SENDING → SENT transitions during migration", () => {
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "SENDING", "QUEUED"));
+    assert.doesNotThrow(() => validateTransition("OutreachMessage", "SENDING", "SENT"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reply (Reply Draft Delivery State Machine)
+// ---------------------------------------------------------------------------
+describe("StateTransitionRegistry — Reply", () => {
+  test("DRAFT → AUTHORIZED → DISPATCHING → SENT is legal", () => {
+    assert.doesNotThrow(() => validateTransition("Reply", "DRAFT", "AUTHORIZED"));
+    assert.doesNotThrow(() => validateTransition("Reply", "AUTHORIZED", "DISPATCHING"));
+    assert.doesNotThrow(() => validateTransition("Reply", "DISPATCHING", "SENT"));
+  });
+
+  test("FAILED → AUTHORIZED is legal (retry) and SENT → FAILED is illegal (terminal)", () => {
+    assert.doesNotThrow(() => validateTransition("Reply", "FAILED", "AUTHORIZED"));
+    assert.throws(
+      () => validateTransition("Reply", "SENT", "FAILED"),
       IllegalStateTransitionError,
     );
   });

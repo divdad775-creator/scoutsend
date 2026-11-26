@@ -1,22 +1,26 @@
 import type { PipelineStage } from "./types";
 
 const STAGE_STYLES: Record<PipelineStage | string, string> = {
-    PROSPECT:       "bg-gray-50 text-gray-600 ring-1 ring-inset ring-gray-200",
-    ENGAGED:        "bg-amber-50 text-amber-700",
-    HOT:            "bg-orange-50 text-orange-700",
-    MEETING_BOOKED: "bg-emerald-50 text-emerald-700",
-    DISQUALIFIED:   "bg-gray-50 text-gray-400 ring-1 ring-inset ring-gray-200",
+    PROSPECT:       "bg-[var(--surface-2)] text-[var(--text-secondary)] border border-[var(--border)]",
+    QUALIFIED:      "bg-[var(--red-glow)] text-[var(--red-text)] border border-[var(--border-red)]",
+    OUTREACH:       "bg-[var(--accent-glow)] text-[var(--accent)] border border-[var(--accent)]/25",
+    ENGAGED:        "bg-[var(--warning-bg)] text-[var(--warning-text)] border border-[var(--warning-border)]",
+    HOT:            "bg-[var(--danger-bg)] text-[var(--danger-text)] border border-[var(--danger-border)]",
+    MEETING_BOOKED: "bg-[var(--success-bg)] text-[var(--success-text)] border border-[var(--success-border)]",
+    DISQUALIFIED:   "bg-[var(--surface-2)] text-[var(--text-muted)] border border-[var(--border)]",
 };
 
 const STAGE_LABELS: Record<PipelineStage | string, string> = {
     PROSPECT:       "Prospect",
-    ENGAGED:        "Contacted",
+    QUALIFIED:      "Qualified",
+    OUTREACH:       "Outreach",
+    ENGAGED:        "Engaged",
     HOT:            "Hot",
     MEETING_BOOKED: "Meeting booked",
     DISQUALIFIED:   "Disqualified",
 };
 
-const DEFAULT_STYLE = "bg-gray-50 text-gray-600 ring-1 ring-inset ring-gray-200";
+const DEFAULT_STYLE = "bg-[var(--surface-2)] text-[var(--text-secondary)] border border-[var(--border)]";
 
 interface StageBadgeProps {
     stage: string | null | undefined;

@@ -1,25 +1,31 @@
-import { randomUUID } from "crypto";
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { createOutboxEvent, buildEmailSendIdempotencyKey } from "../outbox/outbox.service";
 import {
   createOutreachMessageSchema,
   editOutreachMessageSchema,
   getOutreachMessagesQuerySchema,
 } from "./message.schema";
-import { campaignQueue } from "../gemini/campaign.scheduler";
+import { sendQueue } from "../gemini/campaign.queue";
 import { NotFoundError, ConflictError } from "../../lib/errors";
 import { createLearningEvent } from "../learning/learning.service";
 import { LEARNING_EVENT_TYPES, LEARNING_OUTCOMES } from "../../lib/constants";
 import { logger } from "../../lib/logger";
-import { createMailProvider, MailboxCredentials, SendResult, OutlookCredentials } from "../../lib/mail";
-import { decryptMailboxCredentials, encryptJson } from "../../lib/mail/crypto";
-import { buildListUnsubscribeHeaders, renderEmailTemplate, TemplateStyle } from "../../lib/emailTemplate";
-import { getBrandSettingsOrDefault } from "../brandSettings/brandsettings.service";
-import { reserveDailyCapacity } from "../../lib/daily-quota";
-import { redis } from "../../lib/ioredis";
 import { CacheService } from "../../lib/cache";
+import {
+  auditMessage as auditMessageService,
+  checkUnsubscribeFooterPresent,
+} from "../../lib/compliance/compliance.service";
+import {
+  authorizeAndCreateSendIntent,
+  buildSendIdempotencyKey,
+  checkMailboxQuota,
+  sweepOutboxEvents,
+} from "../../lib/send";
+import { transitionState } from "../../lib/state/transition-state";
+
+const DEFAULT_UNSUBSCRIBE_FOOTER =
+  "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
 
 function campaignAccessFilter(
   userId: string,
@@ -28,32 +34,137 @@ function campaignAccessFilter(
   if (orgId) return { OR: [{ createdById: userId }, { orgId }] };
   return { createdById: userId };
 }
-import { recalculateDomainHealth, recalculateMailboxHealth } from "../Deliverybilityevents/deliverbility.service";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
-
-const GREETING_RE = /^(?:Hi|Hello|Hey|Dear)\b.{0,60}[,.]?\s*$/im;
-const CLOSING_RE = /^(?:Best|Regards|Sincerely|Cheers|Thanks|Thank you|Kind regards|Warm regards)[,.]?\s*$/im;
-
-function parseBody(raw: string) {
-  const lines = raw.split("\n").map((l) => l.trim()).filter(Boolean);
-  const greetingIdx = lines.findIndex((l) => GREETING_RE.test(l));
-  if (greetingIdx !== -1) {
-    const reversedClosingIdx = [...lines].reverse().findIndex((l) => CLOSING_RE.test(l));
-    const closingIdx = reversedClosingIdx >= 0 ? lines.length - 1 - reversedClosingIdx : -1;
-    const bodyStart = greetingIdx + 1;
-    const bodyEnd = closingIdx > bodyStart ? closingIdx : lines.length;
-    return {
-      greeting: lines[greetingIdx],
-      opening: "",
-      body: lines.slice(bodyStart, bodyEnd).join("\n"),
-      ctaText: "Let's connect",
-      closing: closingIdx > 0 ? lines.slice(closingIdx).join("\n") : "Best,",
-    };
+function extractLeadCountry(leadEd: Record<string, unknown>): string | null {
+  if (typeof leadEd.country === "string" && leadEd.country.trim().length > 0) {
+    return leadEd.country.trim();
   }
-  return { greeting: "Hi there,", opening: "", body: raw, ctaText: "Let's connect", closing: "Best," };
+  if (typeof leadEd.countryCode === "string" && leadEd.countryCode.trim().length > 0) {
+    return leadEd.countryCode.trim();
+  }
+  return null;
+}
+
+async function evaluateMessageComplianceForOperator(
+  db: Pick<typeof prisma, "brandSettings" | "consentRecord">,
+  params: {
+    subject: string;
+    body: string;
+    existingEnrichmentData: unknown;
+    leadEmail: string | null;
+    leadEnrichmentData: unknown;
+    campaignCreatedById: string;
+    autoAppendFooterIfMissing: boolean;
+  },
+): Promise<{
+  finalBody: string;
+  complianceStatus: "PASSED" | "WARNED" | "BLOCKED";
+  enrichmentData: Prisma.InputJsonValue;
+  blockingViolations: string[];
+}> {
+  const [brandSettings, consentRecord] = await Promise.all([
+    db.brandSettings.findUnique({
+      where: { userId: params.campaignCreatedById },
+      select: { unsubscribeText: true },
+    }),
+    params.leadEmail
+      ? db.consentRecord.findFirst({
+          where: { email: params.leadEmail, revokedAt: null },
+          select: { basis: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const unsubscribeFooter =
+    brandSettings?.unsubscribeText?.trim() || DEFAULT_UNSUBSCRIBE_FOOTER;
+
+  const finalBody =
+    params.autoAppendFooterIfMissing &&
+    checkUnsubscribeFooterPresent(params.body, unsubscribeFooter) !== null
+      ? `${params.body.trimEnd()}\n\n${unsubscribeFooter}`
+      : params.body;
+
+  const leadEd = isPlainObject(params.leadEnrichmentData) ? params.leadEnrichmentData : {};
+  const leadCountry = extractLeadCountry(leadEd);
+  const consentBasis =
+    (consentRecord?.basis as string | undefined) ??
+    (typeof leadEd.consentBasis === "string" ? leadEd.consentBasis : null);
+
+  const audit = auditMessageService(
+    params.subject,
+    finalBody,
+    leadCountry,
+    consentBasis,
+    unsubscribeFooter,
+  );
+
+  const blockingViolations = audit.violations
+    .filter((v) => v.severity === "block")
+    .map((v) => (v.detail !== undefined ? `${v.code}:${v.detail}` : v.code));
+  const warningViolations = audit.violations
+    .filter((v) => v.severity === "warn")
+    .map((v) => (v.detail !== undefined ? `${v.code}:${v.detail}` : v.code));
+
+  const existingEd = isPlainObject(params.existingEnrichmentData)
+    ? { ...params.existingEnrichmentData }
+    : {};
+
+  if (blockingViolations.length > 0) {
+    existingEd.complianceViolations = blockingViolations;
+    existingEd.complianceBlockedAt = new Date().toISOString();
+  } else {
+    delete existingEd.complianceViolations;
+    delete existingEd.complianceBlockedAt;
+  }
+
+  if (warningViolations.length > 0) {
+    existingEd.complianceWarnings = warningViolations;
+  } else {
+    delete existingEd.complianceWarnings;
+  }
+  existingEd.compliancePolicyVersion = audit.policyVersion;
+
+  const complianceStatus = audit.blocked
+    ? "BLOCKED"
+    : warningViolations.length > 0
+      ? "WARNED"
+      : "PASSED";
+
+  return {
+    finalBody,
+    complianceStatus,
+    enrichmentData: existingEd as Prisma.InputJsonValue,
+    blockingViolations,
+  };
+}
+
+async function enqueueSendBatchForCampaign(campaignId: string): Promise<void> {
+  const jobId = `send-batch-${campaignId}`;
+  const existingJob = await sendQueue.getJob(jobId);
+  if (existingJob) {
+    const state = await existingJob.getState().catch(() => "unknown");
+    if (state === "completed" || state === "failed") {
+      await existingJob.remove().catch(() => null);
+    } else {
+      return;
+    }
+  }
+  await sendQueue.add(
+    "send-batch",
+    { campaignId },
+    {
+      jobId,
+      priority: 1,
+      removeOnComplete: { age: 300 },
+      removeOnFail: { age: 3600 },
+    },
+  );
 }
 
 const outreachMessageInclude = {
@@ -209,6 +320,16 @@ export async function editOutreachMessage(
       originalSubject: true,
       originalBody: true,
       approvalStatus: true,
+      enrichmentData: true,
+      lead: {
+        select: {
+          email: true,
+          enrichmentData: true,
+          campaign: {
+            select: { createdById: true },
+          },
+        },
+      },
     },
   });
 
@@ -216,6 +337,19 @@ export async function editOutreachMessage(
   if (existing.approvalStatus === "APPROVED") {
     throw new ConflictError("Cannot edit an approved message");
   }
+
+  const nextSubject = data.subject ?? existing.subject;
+  const nextBody = data.body ?? existing.body;
+
+  const compliance = await evaluateMessageComplianceForOperator(prisma, {
+    subject: nextSubject,
+    body: nextBody,
+    existingEnrichmentData: existing.enrichmentData,
+    leadEmail: existing.lead.email,
+    leadEnrichmentData: existing.lead.enrichmentData,
+    campaignCreatedById: existing.lead.campaign.createdById,
+    autoAppendFooterIfMissing: false,
+  });
 
   const updated = await prisma.outreachMessage.updateMany({
     where: {
@@ -229,6 +363,8 @@ export async function editOutreachMessage(
       originalSubject: existing.originalSubject ?? existing.subject,
       originalBody: existing.originalBody ?? existing.body,
       diffVector: buildDiffVector(existing, data),
+      complianceStatus: compliance.complianceStatus,
+      enrichmentData: compliance.enrichmentData,
     },
   });
 
@@ -258,11 +394,22 @@ export async function approveOutreachMessage(id: string, approverId: string, org
         originalBody: true,
         spamRiskScore: true,
         personalizationScore: true,
+        enrichmentData: true,
         lead: {
           select: {
+            email: true,
+            enrichmentData: true,
             campaignId: true,
             campaign: {
-              select: { icpDescription: true, targetIndustry: true, targetRegion: true, orgId: true },
+              select: {
+                id: true,
+                status: true,
+                createdById: true,
+                icpDescription: true,
+                targetIndustry: true,
+                targetRegion: true,
+                orgId: true,
+              },
             },
           },
         },
@@ -274,12 +421,31 @@ export async function approveOutreachMessage(id: string, approverId: string, org
       throw new ConflictError(`Message is already ${existing.approvalStatus.toLowerCase()}`);
     }
 
+    const compliance = await evaluateMessageComplianceForOperator(tx, {
+      subject: existing.subject,
+      body: existing.body,
+      existingEnrichmentData: existing.enrichmentData,
+      leadEmail: existing.lead.email,
+      leadEnrichmentData: existing.lead.enrichmentData,
+      campaignCreatedById: existing.lead.campaign.createdById,
+      autoAppendFooterIfMissing: true,
+    });
+
+    if (compliance.complianceStatus === "BLOCKED") {
+      throw new ConflictError(
+        `Message cannot be approved due to compliance violations: ${compliance.blockingViolations.join(", ")}`,
+      );
+    }
+
     const updated = await tx.outreachMessage.updateMany({
       where: { id, approvalStatus: "PENDING" },
       data: {
+        body: compliance.finalBody,
         approvalStatus: "APPROVED",
         approvedById: approverId,
         deliveryState: "QUEUED",
+        complianceStatus: compliance.complianceStatus,
+        enrichmentData: compliance.enrichmentData,
       },
     });
 
@@ -295,12 +461,17 @@ export async function approveOutreachMessage(id: string, approverId: string, org
     const campaignId = existing.lead?.campaignId ?? message.lead.campaignId;
 
     if (campaignId) {
+      // Only transition REVIEW or PAUSED campaigns to QUEUED; preserve SENDING and COMPLETED
+      // so active or completed follow-up campaigns do not regress to QUEUED.
       await tx.campaign.updateMany({
         where: {
           id: campaignId,
-          status: { in: ["REVIEW", "PAUSED", "SENDING", "COMPLETED"] },
+          status: { in: ["REVIEW", "PAUSED"] },
         },
-        data: { status: "QUEUED" },
+        data: {
+          status: "QUEUED",
+          version: { increment: 1 },
+        },
       });
     }
 
@@ -309,7 +480,10 @@ export async function approveOutreachMessage(id: string, approverId: string, org
       (existing.originalSubject != null && existing.originalSubject !== existing.subject) ||
       (existing.originalBody != null && existing.originalBody !== existing.body);
 
-    const diff: Record<string, { from: string; to: string }> = {};
+    const diff: {
+      subject?: { from: string; to: string };
+      body?: { from: string; to: string };
+    } = {};
     if (wasEdited) {
       if (existing.originalSubject && existing.originalSubject !== existing.subject) {
         diff.subject = { from: existing.originalSubject, to: existing.subject };
@@ -335,7 +509,7 @@ export async function approveOutreachMessage(id: string, approverId: string, org
       subject: result.existing.subject,
       body: result.existing.body,
     }),
-    diffVector: result.wasEdited ? result.diff as any : undefined,
+    diffVector: result.wasEdited ? result.diff : undefined,
     outcome: result.wasEdited
       ? LEARNING_OUTCOMES.EDITED_AND_APPROVED
       : LEARNING_OUTCOMES.APPROVED,
@@ -357,19 +531,9 @@ export async function approveOutreachMessage(id: string, approverId: string, org
   );
 
   if (result.campaignId) {
-    const jobId = `send-batch-${result.campaignId}`;
-    const existingJob = await campaignQueue.getJob(jobId);
-    if (!existingJob) {
-      await campaignQueue.add(
-        "send-batch",
-        { campaignId: result.campaignId },
-        {
-          jobId,
-          removeOnComplete: { age: 300 },
-          removeOnFail: { age: 3600 },
-        }
-      );
-    }
+    await enqueueSendBatchForCampaign(result.campaignId).catch((err) =>
+      logger.warn({ err, campaignId: result.campaignId }, "[message.service] Failed to enqueue send-batch on sendQueue"),
+    );
   }
 
   if (result.campaignId) {
@@ -577,13 +741,16 @@ export async function sendOutreachMessage(id: string, userId: string, orgId?: st
     include: {
       lead: {
         select: {
+          id: true,
           email: true,
+          enrichmentData: true,
           firstName: true,
           companyName: true,
           website: true,
           campaign: {
             include: {
               senderMailbox: true,
+              senderMailboxes: true,
               createdBy: { select: { id: true } },
             },
           },
@@ -595,10 +762,8 @@ export async function sendOutreachMessage(id: string, userId: string, orgId?: st
   if (!message) throw new NotFoundError("Message");
 
   const campaign = message.lead.campaign;
-  const mailbox = campaign.senderMailbox;
-
-  if (!mailbox) {
-    throw new ConflictError("No sender mailbox configured for this campaign");
+  if (!campaign.orgId) {
+    throw new ConflictError("Campaign is missing required organization context");
   }
 
   const email = message.lead.email;
@@ -606,108 +771,149 @@ export async function sendOutreachMessage(id: string, userId: string, orgId?: st
     throw new ConflictError("Lead has no valid email address");
   }
 
-  const claimToken = `manual_${Date.now()}_${randomUUID()}`;
-  const claimed = await prisma.outreachMessage.updateMany({
-    where: {
-      id,
-      approvalStatus: "APPROVED",
-      deliveryState: { in: ["QUEUED", "FAILED"] },
-      claimToken: null,
-    },
-    data: { deliveryState: "SENDING", claimToken },
+  // Build deduplicated candidate mailbox pool (assigned mailbox -> M:N pool -> legacy senderMailbox)
+  const candidateMailboxesMap = new Map<string, NonNullable<typeof campaign.senderMailbox>>();
+  for (const mb of [
+    ...campaign.senderMailboxes,
+    ...(campaign.senderMailbox ? [campaign.senderMailbox] : []),
+  ]) {
+    if (mb && !candidateMailboxesMap.has(mb.id)) {
+      candidateMailboxesMap.set(mb.id, mb);
+    }
+  }
+  const candidateMailboxes = Array.from(candidateMailboxesMap.values());
+  if (message.senderMailboxId && candidateMailboxesMap.has(message.senderMailboxId)) {
+    const preferred = candidateMailboxesMap.get(message.senderMailboxId)!;
+    candidateMailboxes.sort((a, b) => (a.id === preferred.id ? -1 : b.id === preferred.id ? 1 : 0));
+  }
+
+  if (candidateMailboxes.length === 0) {
+    throw new ConflictError("No sender mailbox configured for this campaign");
+  }
+
+  let chosenMailbox: NonNullable<typeof campaign.senderMailbox> | null = null;
+  for (const mb of candidateMailboxes) {
+    if (mb.health === "BLOCKED") continue;
+    const quota = await prisma.$transaction((tx) =>
+      checkMailboxQuota({ mailboxId: mb.id, tx }),
+    );
+    if (quota.allowed) {
+      chosenMailbox = mb;
+      break;
+    }
+  }
+
+  if (!chosenMailbox) {
+    const anyHealthy = candidateMailboxes.some((mb) => mb.health !== "BLOCKED");
+    throw new ConflictError(
+      anyHealthy
+        ? "Daily send limit reached for all configured sender mailboxes"
+        : "Sender mailbox is blocked — message cannot be sent",
+    );
+  }
+
+  // Ensure compliance is audited and clean before authorizing send
+  const compliance = await evaluateMessageComplianceForOperator(prisma, {
+    subject: message.subject,
+    body: message.body,
+    existingEnrichmentData: message.enrichmentData,
+    leadEmail: message.lead.email,
+    leadEnrichmentData: message.lead.enrichmentData,
+    campaignCreatedById: campaign.createdBy.id,
+    autoAppendFooterIfMissing: true,
   });
 
-  if (claimed.count === 0) {
-    throw new ConflictError("Message is already being sent or is not eligible");
+  if (compliance.complianceStatus === "BLOCKED") {
+    throw new ConflictError(
+      `Message is blocked by compliance gate: ${compliance.blockingViolations.join(", ")}`,
+    );
   }
 
-  const reservation = await reserveDailyCapacity(prisma, "SenderMailbox", mailbox.id, 1, mailbox.dailyLimit);
-
-  if (!reservation) {
+  let currentVersion = message.version;
+  if (
+    compliance.finalBody !== message.body ||
+    compliance.complianceStatus !== message.complianceStatus
+  ) {
     await prisma.outreachMessage.update({
-      where: { id },
-      data: { deliveryState: "QUEUED", claimToken: null },
-    });
-    throw new ConflictError("Daily send limit reached for this mailbox");
-  }
-
-  let rawCreds: MailboxCredentials;
-  try {
-    rawCreds = decryptMailboxCredentials<MailboxCredentials>(mailbox.credentials, `mailbox:${mailbox.id}`);
-  } catch (err) {
-    await prisma.outreachMessage.update({
-      where: { id },
-      data: { deliveryState: "FAILED", claimToken: null, lastError: "Credential decryption failed" },
-    });
-    await prisma.senderMailbox.update({
-      where: { id: mailbox.id },
-      data: { currentSent: { decrement: 1 } },
-      select: { id: true },
-    }).catch(() => null);
-    logger.error({ messageId: id, err }, "[message.service] Mailbox credential decryption failed");
-    throw new ConflictError("Mailbox credentials are invalid or corrupted");
-  }
-
-  const provider = createMailProvider(rawCreds, {
-    outlook: {
-      mailboxId: mailbox.id,
-      redis,
-      onTokenRotation: async (newRefreshToken: string) => {
-        if (rawCreds.type === "OUTLOOK" && newRefreshToken !== (rawCreds as OutlookCredentials).refreshToken) {
-          const rotated: OutlookCredentials = { ...(rawCreds as OutlookCredentials), refreshToken: newRefreshToken };
-          await prisma.senderMailbox.update({
-            where: { id: mailbox.id },
-            data: { credentials: encryptJson(rotated) },
-            select: { id: true },
-          });
-        }
-      },
-    },
-  });
-
-  const brand = await getBrandSettingsOrDefault(campaign.createdBy.id);
-  const fromAddress = `${brand.senderName} <${mailbox.emailAddress}>`;
-
-  const content = parseBody(message.body);
-  const { html, text } = renderEmailTemplate(
-    brand,
-    {
-      subject: message.subject,
-      greeting: content.greeting,
-      opening: content.opening,
-      body: content.body,
-      ctaText: content.ctaText,
-      closing: content.closing,
-      ctaUrl: message.lead.website ?? undefined,
-      messageId: message.id,
-    },
-    { style: (campaign.templateStyle as TemplateStyle | undefined) ?? "BRANDED" },
-  );
-
-  // Enqueue via Transactional Outbox — Atomically commit message state & OutboxEvent
-  await prisma.$transaction(async (tx) => {
-    await tx.outreachMessage.update({
-      where: { id },
+      where: { id: message.id },
       data: {
-        deliveryState: "QUEUED",
-        claimToken: null,
+        body: compliance.finalBody,
+        complianceStatus: compliance.complianceStatus,
+        enrichmentData: compliance.enrichmentData,
       },
     });
+  }
 
-    await createOutboxEvent(tx, {
-      organizationId: campaign.orgId ?? "org_default",
-      eventType: "EMAIL_SEND_REQUESTED",
-      aggregateType: "OutreachMessage",
-      aggregateId: id,
-      idempotencyKey: buildEmailSendIdempotencyKey(id),
-      payload: {
-        outreachMessageId: id,
-        leadId: message.lead.email ? message.lead.email : id,
-        campaignId: campaign.id,
-        senderMailboxId: mailbox.id,
+  if (message.deliveryState === "FAILED") {
+    const resetRes = await transitionState(prisma, {
+      model: "OutreachMessage",
+      entityId: message.id,
+      expectedState: "FAILED",
+      expectedVersion: currentVersion,
+      nextState: "QUEUED",
+      authority: {
+        actorType: "OPERATOR",
+        actorId: userId,
       },
     });
+    if (!resetRes.success) {
+      throw new ConflictError("Message state changed concurrently; please refresh and retry");
+    }
+    currentVersion = resetRes.newVersion;
+  }
+
+  if (campaign.status === "REVIEW" || campaign.status === "PAUSED") {
+    await prisma.campaign.updateMany({
+      where: { id: campaign.id, status: { in: ["REVIEW", "PAUSED"] } },
+      data: { status: "QUEUED", version: { increment: 1 } },
+    });
+  }
+
+  const priorAttempts = await prisma.sendIntent.count({
+    where: {
+      outreachMessageId: message.id,
+      targetType: "OUTREACH_MESSAGE",
+    },
   });
+  const attemptGeneration = priorAttempts + 1;
+  const sequenceStep = message.followUpStep ?? 1;
+  const idempotencyKey = buildSendIdempotencyKey(
+    message.lead.id,
+    sequenceStep,
+    `${message.id}:v${currentVersion}:g${attemptGeneration}`,
+  );
+  const operationId = `op:manual:${message.id}:g${attemptGeneration}`;
+
+  let authResult;
+  try {
+    authResult = await authorizeAndCreateSendIntent({
+      operationId,
+      organizationId: campaign.orgId,
+      targetType: "OUTREACH_MESSAGE",
+      outreachMessageId: message.id,
+      leadId: message.lead.id,
+      campaignId: campaign.id,
+      mailboxId: chosenMailbox.id,
+      sequenceStep,
+      idempotencyKey,
+      attemptGeneration,
+      expectedMessageVersion: currentVersion,
+      allowCompletedCampaign: campaign.status === "COMPLETED",
+      actorType: "OPERATOR",
+      actorId: userId,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ConflictError(`Send authorization rejected: ${msg}`);
+  }
+
+  if (!authResult.success) {
+    throw new ConflictError(`Send authorization rejected: ${authResult.reason}`);
+  }
+
+  await sweepOutboxEvents().catch((err) =>
+    logger.warn({ err, messageId: id }, "[message.service] Non-fatal: immediate outbox relay sweep failed; maintenance sweeper will retry"),
+  );
 
   return prisma.outreachMessage.findUniqueOrThrow({
     where: { id },

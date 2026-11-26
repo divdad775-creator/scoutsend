@@ -26,6 +26,8 @@ export async function POST(req: Request) {
       website,
       currentEmail,
       linkedinUrl,
+      userId: session.userId,
+      orgId: (session as any).orgId,
     });
 
     return NextResponse.json({ success: true, ...result });

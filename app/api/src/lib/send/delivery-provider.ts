@@ -47,11 +47,34 @@ const TIMEOUT_PATTERNS = [
   "econnreset",
   "econnrefused",
   "econnaborted",
+  "esocket",
+  "epipe",
   "socket hang up",
   "timeout",
+  "timed out",
   "network error",
   "fetch failed",
   "aborted",
+];
+
+// Mid-flight network/timeout failures where SMTP/HTTP request transmission state is ambiguous.
+// Note: ECONNREFUSED means TCP handshake never occurred (safe definitive failure on dispatch),
+// whereas ETIMEDOUT / ECONNRESET / socket hang up may have occurred after server acceptance.
+const AMBIGUOUS_DELIVERY_PATTERNS = [
+  "etimedout",
+  "econnreset",
+  "econnaborted",
+  "esocket",
+  "epipe",
+  "socket hang up",
+  "timeout",
+  "timed out",
+  "network error",
+  "fetch failed",
+  "aborted",
+  "502 bad gateway",
+  "504 gateway",
+  "eai_again",
 ];
 
 const TRANSIENT_PATTERNS = [
@@ -65,6 +88,11 @@ const TRANSIENT_PATTERNS = [
   "service unavailable",
   "too many connections",
 ];
+
+export function isAmbiguousDeliveryError(error: string): boolean {
+  const lower = error.toLowerCase();
+  return AMBIGUOUS_DELIVERY_PATTERNS.some((p) => lower.includes(p));
+}
 
 function isTimeoutError(error: string): boolean {
   const lower = error.toLowerCase();

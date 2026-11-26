@@ -14,6 +14,7 @@ export {
   type CampaignRunState,
   type CampaignState,
   type OutreachMessageState,
+  type ReplyDraftState,
   type SendIntentState,
   type QuotaReservationState,
   type OperationState,

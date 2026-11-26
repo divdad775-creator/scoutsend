@@ -42,18 +42,20 @@ async function persistSingleLead(
         tx,
     );
 
+    const orConditions: Prisma.LeadWhereInput[] = [{ linkedinUrl: lead.profileUrl }];
+    if (lead.firstName && lead.lastName) {
+        orConditions.push({
+            companyId,
+            firstName: lead.firstName,
+            lastName: lead.lastName,
+        });
+    }
+
     const existingLead = await tx.lead.findFirst({
         where: {
             campaignId,
-            OR: [
-                { linkedinUrl: lead.profileUrl },
-                {
-                    companyId,
-                    ...(lead.firstName && lead.lastName
-                        ? { firstName: lead.firstName, lastName: lead.lastName }
-                        : {}),
-                },
-            ],
+            deletedAt: null,
+            OR: orConditions,
         },
         select: { id: true },
     });

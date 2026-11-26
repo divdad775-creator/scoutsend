@@ -23,7 +23,7 @@ import {
 import { insertLead } from "./discoveryLib/insert.service";
 import { qualifyAndEnqueue, resolveQualificationThreshold } from "./discoveryLib/ranking";
 import { reportProgress, reportCompleted } from "./discoveryLib/progress.service";
-import { normaliseName, emailToDomain } from "./discoveryLib/discovery";
+import { normaliseName } from "./discoveryLib/discovery";
 import {
     INSERT_CHUNK_SIZE,
     CHECKPOINT_LEAD_INTERVAL,
@@ -218,8 +218,9 @@ export async function runMultiSourceDiscoveryAgent(campaignId: string): Promise<
                 if (seenThisRun.has(personKey) || state.resumedProcessedKeys.has(personKey)) return false;
                 seenThisRun.add(personKey);
 
-                const domain = extractDomain(lead.website) ?? (lead.email ? emailToDomain(lead.email) : null);
-                if (domain && state.existingCampaignDomains.has(domain.toLowerCase())) return false;
+                // Person-level email dedup: skip if the exact email is already in the campaign.
+                // Domain-level dedup is intentionally NOT applied — we want multiple
+                // contacts at the same company (e.g. CTO + VP Eng at acme.com).
                 if (lead.email && state.existingCampaignEmails.has(lead.email.toLowerCase())) return false;
 
                 return true;
@@ -287,7 +288,7 @@ export async function runMultiSourceDiscoveryAgent(campaignId: string): Promise<
                     state.created++;
                     state.createdLeadIds.push(outcome.leadId);
                     state.discoveredSignalsByLeadId.set(outcome.leadId, {
-                        signalType: lead.signalType.replace("_SIGNAL", ""),
+                        signalType: lead.signalType,
                         rawConfidence: lead.rawConfidence,
                         sourceWeight: lead.sourceWeight,
                         source: lead.source,

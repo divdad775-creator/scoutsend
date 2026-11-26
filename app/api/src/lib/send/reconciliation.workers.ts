@@ -23,11 +23,67 @@ export async function reconcileSendIntents(): Promise<{ processed: number; resol
   let unresolvedCount = 0;
 
   for (const intent of stale) {
+    if (!intent.outreachMessageId && !intent.replyId) continue;
+
+    // GAP-006 Fix: never touch an active worker lease before checking beginReconciliation
+    if (intent.status === "DISPATCHING" && intent.leaseExpiresAt && new Date(intent.leaseExpiresAt) >= new Date()) {
+      continue;
+    }
+
     const acquired = await beginReconciliation(intent.idempotencyKey);
     if (!acquired) continue;
 
+    if (intent.replyId) {
+      const reply = await prisma.reply.findUnique({
+        where: { id: intent.replyId },
+        select: { id: true, draftDeliveryState: true, draftExternalId: true, draftSentAt: true, version: true },
+      });
+
+      const intentRow = await prisma.sendIntent.findUnique({
+        where: { idempotencyKey: intent.idempotencyKey },
+        select: { id: true, version: true, operationId: true, organizationId: true },
+      });
+      if (!intentRow) continue;
+
+      if (reply?.draftDeliveryState === "SENT" && (reply.draftExternalId || reply.draftSentAt)) {
+        const fin = await finalizeReconciledIntent({
+          sendIntentId: intentRow.id,
+          operationId: intentRow.operationId,
+          targetType: "REPLY",
+          replyId: intent.replyId,
+          organizationId: intentRow.organizationId,
+          expectedVersion: intentRow.version,
+          nextState: "SENT",
+          quotaSettlement: "CONSUMED",
+          providerMessageId: reply.draftExternalId ?? undefined,
+        });
+        if (fin.success) resolved++;
+        continue;
+      }
+
+      if (intent.status === "DISPATCHING") {
+        await finalizeReconciledIntent({
+          sendIntentId: intentRow.id,
+          operationId: intentRow.operationId,
+          targetType: "REPLY",
+          replyId: intent.replyId,
+          organizationId: intentRow.organizationId,
+          expectedVersion: intentRow.version,
+          nextState: "FAILED",
+          quotaSettlement: "RELEASED",
+          errorMessage: "Stale DISPATCHING reply intent — lease expired",
+        });
+        resolved++;
+        continue;
+      }
+
+      await recordUnresolved(intent.idempotencyKey);
+      unresolvedCount++;
+      continue;
+    }
+
     const message = await prisma.outreachMessage.findUnique({
-      where: { id: intent.outreachMessageId },
+      where: { id: intent.outreachMessageId! },
       select: { id: true, deliveryState: true, externalMessageId: true },
     });
 
@@ -37,7 +93,7 @@ export async function reconcileSendIntents(): Promise<{ processed: number; resol
       // We must load its current version to pass the CAS proof.
       const intentRow = await prisma.sendIntent.findUnique({
         where: { idempotencyKey: intent.idempotencyKey },
-        select: { id: true, version: true, operationId: true },
+        select: { id: true, version: true, operationId: true, organizationId: true },
       });
 
       if (!intentRow) {
@@ -48,7 +104,9 @@ export async function reconcileSendIntents(): Promise<{ processed: number; resol
       const finalizeResult = await finalizeReconciledIntent({
         sendIntentId: intentRow.id,
         operationId: intentRow.operationId,
+        targetType: "OUTREACH_MESSAGE",
         outreachMessageId: intent.outreachMessageId,
+        organizationId: intentRow.organizationId,
         expectedVersion: intentRow.version,
         nextState: "SENT",
         quotaSettlement: "CONSUMED",
@@ -78,10 +136,23 @@ export async function reconcileSendIntents(): Promise<{ processed: number; resol
         continue;
       }
 
-      await recordReconciledFailed(
-        intent.idempotencyKey,
-        "Stale DISPATCHING intent — lease expired",
-      );
+      const intentRow = await prisma.sendIntent.findUnique({
+        where: { idempotencyKey: intent.idempotencyKey },
+        select: { id: true, version: true, operationId: true, organizationId: true },
+      });
+      if (intentRow) {
+        await finalizeReconciledIntent({
+          sendIntentId: intentRow.id,
+          operationId: intentRow.operationId,
+          targetType: "OUTREACH_MESSAGE",
+          outreachMessageId: intent.outreachMessageId,
+          organizationId: intentRow.organizationId,
+          expectedVersion: intentRow.version,
+          nextState: "FAILED",
+          quotaSettlement: "RELEASED",
+          errorMessage: "Stale DISPATCHING intent — lease expired",
+        });
+      }
       resolved++;
 
       // Fix 1B: Use transitionState for OutreachMessage revert so the CAS is predicated on
@@ -89,7 +160,7 @@ export async function reconcileSendIntents(): Promise<{ processed: number; resol
       // a newer delivery state written by a concurrent finalize.
       if (message && message.deliveryState === "SENDING") {
         const msgRow = await prisma.outreachMessage.findUnique({
-          where: { id: intent.outreachMessageId },
+          where: { id: intent.outreachMessageId! },
           select: { id: true, version: true },
         });
         if (msgRow) {

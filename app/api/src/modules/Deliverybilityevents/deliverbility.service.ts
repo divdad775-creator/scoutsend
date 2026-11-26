@@ -232,10 +232,8 @@ async function autoSuppressIfNeeded(
 ): Promise<void> {
   const shouldSuppress =
     eventType === DELIVERABILITY_EVENT_TYPES.HARD_BOUNCE ||
-    eventType === DELIVERABILITY_EVENT_TYPES.BOUNCE ||
     eventType === DELIVERABILITY_EVENT_TYPES.SPAM_COMPLAINT ||
     eventType === DELIVERABILITY_EVENT_TYPES.UNSUBSCRIBE ||
-    eventType === "email.bounced" ||
     eventType === "email.complained";
 
   if (!shouldSuppress) return;

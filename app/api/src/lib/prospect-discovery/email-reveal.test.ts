@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { inferAndApplyPatternFromSibling } from "./shared";
+import { inferAndApplyPatternFromSibling, resolveDomain } from "./shared";
 import { isExpectedLeadDuplicate } from "../../modules/gemini/discoveryLib/discovery";
 import { Prisma } from "@prisma/client";
 
@@ -73,5 +73,12 @@ describe("Email Reveal & Discovery Correctness Regression Tests", () => {
     assert.equal(isExpectedLeadDuplicate(externalIdErr), true);
     assert.equal(isExpectedLeadDuplicate(otherErr), false);
     assert.equal(isExpectedLeadDuplicate(randomErr), false);
+  });
+
+  test("Test D — resolveDomain only extracts explicit website/email domains and never fabricates .com guesses", () => {
+    assert.equal(resolveDomain("https://www.acme-corp.io/about", null, "Acme Corp"), "acme-corp.io");
+    assert.equal(resolveDomain(null, "jane@widgets.dev", "Widgets Inc"), "widgets.dev");
+    assert.equal(resolveDomain(null, null, "Acme Corp"), "");
+    assert.equal(resolveDomain(null, "test@example.com", "Example"), "");
   });
 });

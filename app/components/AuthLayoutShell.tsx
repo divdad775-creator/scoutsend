@@ -28,7 +28,7 @@ export function AuthLayoutShell({ children }: { children: React.ReactNode }) {
                     </svg>
                 </div>
                 <span className="auth-mobile-logo-name">
-                    Scout<span style={{ color: "#f43f5e" }}>Send</span>
+                    Scout<span style={{ color: "var(--red)" }}>Send</span>
                 </span>
             </div>
 
@@ -85,11 +85,11 @@ export function AuthLayoutShell({ children }: { children: React.ReactNode }) {
                     width: 32px;
                     height: 32px;
                     border-radius: 8px;
-                    background: #f43f5e;
+                    background: var(--red);
                     display: flex;
                     align-items: center;
                     justify-content: center;
-                    box-shadow: 0 0 14px rgba(244,63,94,0.4);
+                    box-shadow: 0 0 14px var(--red-glow);
                     flex-shrink: 0;
                 }
 

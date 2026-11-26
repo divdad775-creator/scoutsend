@@ -45,7 +45,7 @@ import {
   getCachedEnrichmentValue,
   setCachedEnrichmentValue,
 } from "../../modules/gemini/enrichment-cache";
-import { EMAIL_SOURCE } from "../../modules/gemini/email-enrichment.agent";
+import { EMAIL_SOURCE, EMAIL_STATUS } from "../../modules/gemini/email-enrichment.agent";
 import { CompanyEnrichResult, PersonEnrichResult, EnrichmentProvider } from "./types";
 
 // harvestapi/linkedin-profile-scraper — "LinkedIn Profile Scraper + Email"
@@ -74,7 +74,6 @@ function mapProfile(item: Record<string, any>): PersonEnrichResult {
     firstName: item.firstName ?? undefined,
     lastName: item.lastName ?? undefined,
     title: current?.position ?? item.headline ?? undefined,
-    department: current?.companyName ?? undefined,
     linkedinUrl: item.linkedinUrl ?? undefined,
     // NB: HarvestAPI returns `emails: string[]` (plural) — not `email`.
     email: Array.isArray(item.emails) ? item.emails[0] : undefined,
@@ -155,6 +154,7 @@ export async function applyCachedHarvestApiData(leadIds: string[]): Promise<void
       title: true,
       department: true,
       email: true,
+      emailStatus: true,
     },
   });
 
@@ -173,6 +173,9 @@ export async function applyCachedHarvestApiData(leadIds: string[]): Promise<void
     if (!lead.email && cached.email) {
       patch.email = cached.email;
       patch.emailSource = EMAIL_SOURCE.HARVESTAPI;
+      if (lead.emailStatus === EMAIL_STATUS.NOT_ATTEMPTED || lead.emailStatus === EMAIL_STATUS.NOT_FOUND) {
+        patch.emailStatus = EMAIL_STATUS.FOUND;
+      }
     }
     if (Object.keys(patch).length === 0) continue;
 

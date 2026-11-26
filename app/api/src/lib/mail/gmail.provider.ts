@@ -3,6 +3,7 @@ import { logger } from "../logger";
 import {
     GmailCredentials,
     InboundReply,
+    LookupResult,
     MailProvider,
     MessageFolder,
     ProviderCapabilities,
@@ -10,13 +11,24 @@ import {
     SendResult,
 } from "./types";
 
+function formatRfcMessageId(raw: string): string {
+    const trimmed = raw.trim().replace(/^<+|>+$/g, "");
+    return `<${trimmed}>`;
+}
+
 function makeRfc2822(params: SendEmailParams): string {
     const boundary = `----=_Part_${Date.now()}`;
+    const hasExplicitMessageId = Boolean(
+        params.headers && Object.keys(params.headers).some((k) => k.toLowerCase() === "message-id"),
+    );
     const lines: string[] = [
         `From: ${params.from}`,
         `To: ${params.to}`,
         `Subject: ${params.subject}`,
         `Date: ${new Date().toUTCString()}`,
+        ...(params.messageId && !hasExplicitMessageId
+            ? [`Message-ID: ${formatRfcMessageId(params.messageId)}`]
+            : []),
         `MIME-Version: 1.0`,
         `Content-Type: multipart/alternative; boundary="${boundary}"`,
     ];
@@ -127,6 +139,53 @@ export class GmailProvider implements MailProvider {
             const msg = err instanceof Error ? err.message : String(err);
             logger.error({ err }, "[GmailProvider] sendEmail failed");
             return { success: false, error: msg };
+        }
+    }
+
+    async lookupMessage(params: {
+        externalId?: string;
+        idempotencyKey: string;
+        messageId?: string;
+    }): Promise<LookupResult> {
+        try {
+            if (params.externalId) {
+                const res = await this.gmail.users.messages.get({
+                    userId: "me",
+                    id: params.externalId,
+                    format: "minimal",
+                });
+                if (res.data.id) {
+                    return { status: "FOUND", externalId: res.data.id };
+                }
+                return { status: "NOT_FOUND" };
+            }
+
+            if (params.messageId) {
+                const cleanId = params.messageId.trim().replace(/^<+|>+$/g, "");
+                if (!cleanId) {
+                    return { status: "UNKNOWN", error: "Empty Message-ID for Gmail lookup" };
+                }
+                const list = await this.gmail.users.messages.list({
+                    userId: "me",
+                    q: `rfc822msgid:${cleanId}`,
+                    maxResults: 1,
+                });
+                const match = list.data.messages?.[0];
+                if (match?.id) {
+                    return { status: "FOUND", externalId: match.id };
+                }
+                return { status: "NOT_FOUND" };
+            }
+
+            return { status: "UNKNOWN", error: "No lookup identifier supplied" };
+        } catch (err: unknown) {
+            const status = (err as { status?: number; code?: number })?.status ??
+                (err as { code?: number })?.code;
+            if (status === 404) {
+                return { status: "NOT_FOUND" };
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            return { status: "UNKNOWN", error: msg };
         }
     }
 

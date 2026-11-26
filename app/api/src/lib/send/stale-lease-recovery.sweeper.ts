@@ -1,59 +1,20 @@
 /**
- * Stale-Lease Recovery Sweeper  (Sprint 4 — 4.3)
+ * Stale-Lease Recovery Sweeper  (Sprint 4 — Phase 3 Polymorphic Update)
  *
  * Scans SendIntents that are stuck in DISPATCHING with an expired lease.
- * These are workers that crashed, were partitioned, or lost a GC pause race.
- *
- * Decision tree per intent:
- *
- *   leaseExpiresAt < NOW()  AND  status = DISPATCHING
- *           │
- *           ▼
- *   Was the provider call definitely NEVER made?
- *   (attemptCount <= 1  AND  lastAttemptAt is very recent — i.e. claim just happened)
- *           │
- *   ┌───────┴───────────┐
- *   │ YES               │ NO / UNCERTAIN
- *   │ (safe to retry)   │ (ambiguous — preserve quota)
- *   ▼                   ▼
- * re-claim via       UNKNOWN
- * claimSendIntentLease  +
- * (fencingEpoch++)    quota stays RESERVED
- *                     sprint-4 reconciliation resolves it
- *
- * Safety contracts:
- *  1. All state changes go through transitionState() — never raw updates.
- *  2. Lease re-claim increments fencingEpoch — permanently invalidates the stale worker.
- *  3. UNKNOWN path: quota reservation is NOT settled (RESERVED stays RESERVED).
- *  4. Sweeper runs are idempotent — double-execution produces no duplicate mutations.
- *  5. Batch size capped at SWEEP_BATCH_SIZE to prevent unbounded scan time.
+ * Safely re-claims pre-wire stalls, and routes ambiguous mid-flight stalls
+ * to UNKNOWN while preserving QuotaReservations in RESERVED state.
  */
 
 import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { transitionState } from "../state/transition-state";
-import { claimSendIntentLease } from "./send-intent.service";
-
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
+import { isExpiredLeaseSafelyRetryable } from "./send-intent.service";
+import { createOutboxEvent } from "../../modules/outbox/outbox.service";
+import type { SendTargetType } from "../../modules/outbox/outbox.types";
 
 const SWEEP_BATCH_SIZE = 50;
 const SWEEPER_WORKER_ID = "stale-lease-sweeper";
-
-/**
- * An intent is considered "safely retryable" (no provider contact possible)
- * when it was claimed less than PROVIDER_CALL_WINDOW_MS before the lease expired.
- * This covers: claim succeeded, lease TTL expired instantly before sendEmail() started.
- *
- * Any intent that's been DISPATCHING longer than this threshold must be treated
- * as potentially having reached the provider.
- */
-const PROVIDER_CALL_WINDOW_MS = 5_000; // 5 seconds — conservative
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 export interface StaleLeaseSweepResult {
   scanned: number;
@@ -62,15 +23,9 @@ export interface StaleLeaseSweepResult {
   skipped: number;
 }
 
-/**
- * Sweep expired-lease DISPATCHING SendIntents.
- * Intended to run as a periodic BullMQ repeatable job.
- */
 export async function sweepStaleLeases(): Promise<StaleLeaseSweepResult> {
   const now = new Date();
 
-  // ── Query ──────────────────────────────────────────────────────────────────
-  // Only intents with expired leases — the composite index covers this efficiently.
   const stale = await prisma.sendIntent.findMany({
     where: {
       status: "DISPATCHING",
@@ -78,8 +33,18 @@ export async function sweepStaleLeases(): Promise<StaleLeaseSweepResult> {
     },
     select: {
       id: true,
+      organizationId: true,
       operationId: true,
+      leadId: true,
+      campaignId: true,
+      mailboxId: true,
+      targetType: true,
+      outreachMessageId: true,
+      replyId: true,
       idempotencyKey: true,
+      attemptGeneration: true,
+      scheduledFor: true,
+      traceId: true,
       version: true,
       fencingEpoch: true,
       leaseVersion: true,
@@ -87,7 +52,7 @@ export async function sweepStaleLeases(): Promise<StaleLeaseSweepResult> {
       lastAttemptAt: true,
       attemptCount: true,
     },
-    orderBy: { leaseExpiresAt: "asc" }, // oldest expiry first
+    orderBy: { leaseExpiresAt: "asc" },
     take: SWEEP_BATCH_SIZE,
   });
 
@@ -107,7 +72,7 @@ export async function sweepStaleLeases(): Promise<StaleLeaseSweepResult> {
 
   for (const intent of stale) {
     try {
-      await processStaleLease(intent, now, result);
+      await processStaleLease(intent, result);
     } catch (err) {
       logger.error(
         { sendIntentId: intent.id, err },
@@ -121,14 +86,20 @@ export async function sweepStaleLeases(): Promise<StaleLeaseSweepResult> {
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Internal
-// ---------------------------------------------------------------------------
-
 type StaleIntent = {
   id: string;
+  organizationId: string | null;
   operationId: string;
+  leadId: string;
+  campaignId: string | null;
+  mailboxId: string | null;
+  targetType: SendTargetType;
+  outreachMessageId: string | null;
+  replyId: string | null;
   idempotencyKey: string;
+  attemptGeneration: number;
+  scheduledFor: Date | null;
+  traceId: string | null;
   version: number;
   fencingEpoch: number;
   leaseVersion: number;
@@ -137,40 +108,141 @@ type StaleIntent = {
   attemptCount: number;
 };
 
+async function resolveEffectiveOrgId(
+  intent: Pick<StaleIntent, "organizationId" | "campaignId" | "leadId" | "mailboxId">,
+): Promise<string> {
+  if (intent.organizationId) return intent.organizationId;
+  if (intent.campaignId) {
+    const camp = await prisma.campaign.findUnique({
+      where: { id: intent.campaignId },
+      select: { orgId: true },
+    });
+    if (camp?.orgId) return camp.orgId;
+  }
+  if (intent.leadId) {
+    const lead = await prisma.lead.findUnique({
+      where: { id: intent.leadId },
+      select: { campaign: { select: { orgId: true } } },
+    });
+    if (lead?.campaign?.orgId) return lead.campaign.orgId;
+  }
+  if (intent.mailboxId) {
+    const mailbox = await prisma.senderMailbox.findUnique({
+      where: { id: intent.mailboxId },
+      select: { orgId: true },
+    });
+    if (mailbox?.orgId) return mailbox.orgId;
+  }
+  return "org_default";
+}
+
 async function processStaleLease(
   intent: StaleIntent,
-  now: Date,
   result: StaleLeaseSweepResult,
 ): Promise<void> {
-  // ── Determine disposition ────────────────────────────────────────────────
-  //
-  // "Safely retryable" means the lease expired VERY quickly after claim.
-  // This implies the worker never had time to make the provider call.
-  //
-  // Heuristic: lease expired within PROVIDER_CALL_WINDOW_MS of lastAttemptAt.
-  // If lastAttemptAt is null or much earlier, we cannot be certain.
-  const safelyRetryable = isSafelyRetryable(intent, now);
+  const safelyRetryable = isExpiredLeaseSafelyRetryable(
+    intent.lastAttemptAt,
+    intent.leaseExpiresAt,
+  );
+  const effectiveOrgId = await resolveEffectiveOrgId(intent);
 
   if (safelyRetryable) {
-    // ── Path A: Re-claim via the existing lease service ───────────────────
-    // claimSendIntentLease() handles the fencingEpoch increment + DB update atomically.
-    const claimResult = await claimSendIntentLease({
-      sendIntentId: intent.id,
-      workerId: SWEEPER_WORKER_ID,
+    // Pre-wire stall: worker crashed before reaching provider.
+    // Reset SendIntent back to PENDING, bump fencingEpoch + attemptGeneration,
+    // clear stale lease fields, and re-emit SEND_INTENT_DISPATCH_REQUESTED cleanly.
+    const nextFencingEpoch = intent.fencingEpoch + 1;
+    const nextAttemptGeneration = intent.attemptGeneration + 1;
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      const resetTransition = await transitionState(tx, {
+        model: "SendIntent",
+        entityId: intent.id,
+        expectedState: "DISPATCHING",
+        expectedVersion: intent.version,
+        nextState: "PENDING",
+        authority: {
+          actorType: "SYSTEM",
+          actorId: SWEEPER_WORKER_ID,
+          operationId: intent.operationId,
+        },
+        fencing: {
+          fencingEpoch: intent.fencingEpoch,
+          leaseVersion: intent.leaseVersion,
+        },
+      });
+
+      if (!resetTransition.success) {
+        return { kind: "skipped" as const, reason: resetTransition.reason };
+      }
+
+      const nextVersion = resetTransition.newVersion + 1;
+      const updatedCount = await tx.$executeRaw`
+        UPDATE "SendIntent"
+        SET    "claimedBy"         = NULL,
+               "fencingEpoch"      = ${nextFencingEpoch},
+               "leaseVersion"      = 1,
+               "leaseExpiresAt"    = NULL,
+               "lastAttemptAt"     = NULL,
+               "attemptGeneration" = ${nextAttemptGeneration},
+               "version"           = ${nextVersion},
+               "updatedAt"         = NOW() AT TIME ZONE 'utc'
+        WHERE  "id"                = ${intent.id}
+          AND  "version"           = ${resetTransition.newVersion}
+      `;
+
+      if (Number(updatedCount) !== 1) {
+        throw new Error("STALE_LEASE_CAS_CONFLICT");
+      }
+
+      const outboxKey = `${intent.operationId}:RECLAIM_DISPATCH:g${nextAttemptGeneration}`;
+      const existing = await tx.outboxEvent.findUnique({
+        where: { idempotencyKey: outboxKey },
+        select: { id: true },
+      });
+
+      if (!existing) {
+        await createOutboxEvent(tx, {
+          organizationId: effectiveOrgId,
+          aggregateType: "SendIntent",
+          aggregateId: intent.id,
+          aggregateVersion: nextVersion,
+          eventType: "SEND_INTENT_DISPATCH_REQUESTED",
+          idempotencyKey: outboxKey,
+          operationId: intent.operationId,
+          payload: {
+            sendIntentId: intent.id,
+            operationId: intent.operationId,
+            organizationId: effectiveOrgId,
+            targetType: intent.targetType,
+            ...(intent.outreachMessageId ? { outreachMessageId: intent.outreachMessageId } : {}),
+            ...(intent.replyId ? { replyId: intent.replyId } : {}),
+            leadId: intent.leadId,
+            ...(intent.campaignId ? { campaignId: intent.campaignId } : {}),
+            mailboxId: intent.mailboxId ?? "",
+            idempotencyKey: intent.idempotencyKey,
+            attemptGeneration: nextAttemptGeneration,
+            ...(intent.scheduledFor ? { scheduledFor: intent.scheduledFor.toISOString() } : {}),
+            ...(intent.traceId ? { traceId: intent.traceId } : {}),
+          },
+        });
+      }
+
+      return { kind: "reclaimed" as const };
     });
 
-    if (claimResult.granted) {
+    if (outcome.kind === "reclaimed") {
       logger.info(
-        { sendIntentId: intent.id, newFencingEpoch: claimResult.lease.fencingEpoch },
-        "[stale-lease-sweeper] Stale lease reclaimed — intent re-queued for dispatch",
+        {
+          sendIntentId: intent.id,
+          newFencingEpoch: nextFencingEpoch,
+          attemptGeneration: nextAttemptGeneration,
+        },
+        "[stale-lease-sweeper] Pre-wire stale lease reset to PENDING and re-queued for dispatch",
       );
       result.reclaimed++;
-      // The intent stays in DISPATCHING. The dispatch worker will pick it up
-      // via the normal BullMQ queue on the next cycle.
     } else {
-      // Another sweeper or worker won the race — that's fine.
       logger.info(
-        { sendIntentId: intent.id, reason: claimResult.reason },
+        { sendIntentId: intent.id, reason: outcome.reason },
         "[stale-lease-sweeper] Re-claim lost race — intent already handled",
       );
       result.skipped++;
@@ -178,109 +250,81 @@ async function processStaleLease(
     return;
   }
 
-  // ── Path B: Ambiguous — route to UNKNOWN ────────────────────────────────
-  // We cannot determine whether the provider received the email.
-  // The quota reservation MUST remain RESERVED.
-  // Sprint 4.4 reconciliation will resolve the actual outcome.
+  // Ambiguous: worker held active lease long enough to potentially transmit to provider.
+  // Transition DISPATCHING -> UNKNOWN, preserve RESERVED quota, emit UNKNOWN outbox event atomically.
+  const unknownOutcome = await prisma.$transaction(async (tx) => {
+    const unknownTransition = await transitionState(tx, {
+      model: "SendIntent",
+      entityId: intent.id,
+      expectedState: "DISPATCHING",
+      expectedVersion: intent.version,
+      nextState: "UNKNOWN",
+      authority: {
+        actorType: "SYSTEM",
+        actorId: SWEEPER_WORKER_ID,
+        operationId: intent.operationId,
+      },
+      fencing: {
+        fencingEpoch: intent.fencingEpoch,
+        leaseVersion: intent.leaseVersion,
+      },
+    });
 
-  const authority = {
-    actorType: "SYSTEM",
-    actorId: "stale-lease-sweeper",
-    operationId: intent.operationId,
-  };
+    if (!unknownTransition.success) {
+      return { kind: "skipped" as const, reason: unknownTransition.reason };
+    }
 
-  const unknownTransition = await transitionState(prisma, {
-    model: "SendIntent",
-    entityId: intent.id,
-    expectedState: "DISPATCHING",
-    expectedVersion: intent.version,
-    nextState: "UNKNOWN",
-    authority,
-    // Fenced transition: must match the CURRENT fencingEpoch to prove no
-    // concurrent worker has already taken over and incremented it.
-    fencing: {
-      fencingEpoch: intent.fencingEpoch,
-      leaseVersion: intent.leaseVersion,
-    },
+    await tx.sendIntent.update({
+      where: { id: intent.id },
+      data: {
+        errorMessage: "Stale lease: provider contact ambiguous — routed to reconciliation",
+      },
+      select: { id: true },
+    });
+
+    const idempotencyKey = `${intent.operationId}:STALE_LEASE_UNKNOWN`;
+    const existing = await tx.outboxEvent.findUnique({
+      where: { idempotencyKey },
+      select: { id: true },
+    });
+
+    if (!existing) {
+      await createOutboxEvent(tx, {
+        organizationId: effectiveOrgId,
+        aggregateType: "SendIntent",
+        aggregateId: intent.id,
+        aggregateVersion: unknownTransition.newVersion,
+        eventType: "SEND_INTENT_UNKNOWN",
+        idempotencyKey,
+        operationId: intent.operationId,
+        payload: {
+          sendIntentId: intent.id,
+          operationId: intent.operationId,
+          organizationId: effectiveOrgId,
+          targetType: intent.targetType,
+          ...(intent.outreachMessageId ? { outreachMessageId: intent.outreachMessageId } : {}),
+          ...(intent.replyId ? { replyId: intent.replyId } : {}),
+          error: "Stale worker lease expired after possible provider transmission",
+          reason: "STALE_LEASE",
+        },
+      });
+    }
+
+    return { kind: "routedToUnknown" as const };
   });
 
-  if (!unknownTransition.success) {
-    // CAS conflict: concurrent worker or sweeper already handled this intent.
+  if (unknownOutcome.kind === "skipped") {
     logger.info(
-      { sendIntentId: intent.id, reason: unknownTransition.reason },
+      { sendIntentId: intent.id, reason: unknownOutcome.reason },
       "[stale-lease-sweeper] UNKNOWN transition lost race — intent already settled",
     );
     result.skipped++;
     return;
   }
 
-  // Write the reason for UNKNOWN routing (non-CAS column — safe after CAS above)
-  await (prisma as any).sendIntent.update({
-    where: { id: intent.id },
-    data: {
-      errorMessage: "Stale lease: provider contact ambiguous — routed to reconciliation",
-    },
-  }).catch((err: Error) => {
-    logger.warn(
-      { sendIntentId: intent.id, err },
-      "[stale-lease-sweeper] Failed to write errorMessage annotation — non-fatal",
-    );
-  });
-
-  // Emit an outbox event so downstream systems know reconciliation is needed.
-  const idempotencyKey = `${intent.operationId}:STALE_LEASE_UNKNOWN`;
-  await prisma.outboxEvent.upsert({
-    where: { idempotencyKey },
-    create: {
-      organizationId: "org_default",
-      aggregateType: "SendIntent",
-      aggregateId: intent.id,
-      eventType: "SEND_INTENT_UNKNOWN",
-      payload: {
-        sendIntentId: intent.id,
-        operationId: intent.operationId,
-        reason: "STALE_LEASE",
-        fencingEpoch: intent.fencingEpoch,
-      },
-      idempotencyKey,
-      operationId: intent.operationId,
-      status: "PENDING",
-    },
-    update: {}, // idempotent — already emitted
-  });
-
   logger.warn(
-    { sendIntentId: intent.id, fencingEpoch: intent.fencingEpoch },
+    { sendIntentId: intent.id, fencingEpoch: intent.fencingEpoch, targetType: intent.targetType },
     "[stale-lease-sweeper] Intent routed to UNKNOWN — quota RESERVED, awaiting reconciliation",
   );
   result.routedToUnknown++;
-}
-
-/**
- * Determines whether a stale-DISPATCHING intent is safe to retry without
- * risking a duplicate outbound.
- *
- * Returns true ONLY when:
- *   - The lease expired almost immediately after claim (worker never called the provider).
- *   - OR this is the first attempt and the lease TTL is simply too short.
- */
-function isSafelyRetryable(intent: StaleIntent, now: Date): boolean {
-  if (!intent.lastAttemptAt || !intent.leaseExpiresAt) {
-    // No record of attempt — the worker never started. Safe to retry.
-    return true;
-  }
-
-  const msFromAttemptToExpiry =
-    intent.leaseExpiresAt.getTime() - intent.lastAttemptAt.getTime();
-
-  // If the lease expired within PROVIDER_CALL_WINDOW_MS of the attempt start,
-  // the worker almost certainly never reached the provider network call.
-  if (msFromAttemptToExpiry <= PROVIDER_CALL_WINDOW_MS) {
-    return true;
-  }
-
-  // The lease was alive for a meaningful window after the claim.
-  // The provider call may have been in flight when the lease expired.
-  // Treat as ambiguous → UNKNOWN.
-  return false;
 }

@@ -16,6 +16,7 @@ import { createLearningEvent } from "../learning/learning.service";
 import { LEARNING_EVENT_TYPES, LEARNING_OUTCOMES } from "../../lib/constants";
 import { logger } from "../../lib/logger";
 import { getQualityThresholds, type QualityThresholds } from "./thresholds";
+import { checkUnsubscribeFooterPresent } from "./compliance.agent";
 
 type PersonaTier = "executive" | "director" | "ic";
 
@@ -637,6 +638,7 @@ async function processMessage(
     orgId: string | null,
     thresholds: QualityThresholds,
     unsubscribeFooter: string,
+    allowAutoApprove: boolean = true,
 ): Promise<WorkerResult> {
     const startedAt = Date.now();
     const claimToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
@@ -714,6 +716,24 @@ async function processMessage(
         }
 
         if (!needsRewrite(spamScore, personScore, thresholds)) {
+            if (!allowAutoApprove) {
+                // REVIEW_ALL governance: message passes quality thresholds but
+                // campaign requires human review for every draft. Persist scores
+                // and leave as PENDING/DRAFT so it shows up in the review queue.
+                await prisma.outreachMessage.updateMany({
+                    where: { id: message.id, approvalStatus: "PENDING", deliveryState: "DRAFT" },
+                    data: {
+                        spamRiskScore: spamScore,
+                        personalizationScore: personScore,
+                    },
+                });
+                return {
+                    status: "held",
+                    durationMs: Date.now() - startedAt,
+                    retryAttempts,
+                    timedOut,
+                };
+            }
             return {
                 status: "skipped",
                 durationMs: Date.now() - startedAt,
@@ -830,7 +850,10 @@ async function processMessage(
             const blended = blendScores(reEvaluated, rewriteHeuristic);
 
             currentSubject = rewrite.subject;
-            currentBody = rewrite.body;
+            currentBody =
+                checkUnsubscribeFooterPresent(rewrite.body, unsubscribeFooter) === null
+                    ? rewrite.body
+                    : `${rewrite.body.trimEnd()}\n\n${unsubscribeFooter.trim()}`;
             currentSpam = blended.spamRiskScore;
             currentPerson = blended.personalizationScore;
             lastImprovementNotes = rewrite.improvementNotes;
@@ -841,7 +864,11 @@ async function processMessage(
 
         const mailboxHealthy = true;
 
-        const approved = !rewriteFailed && !needsRewrite(currentSpam, currentPerson, thresholds) && mailboxHealthy;
+        const approved =
+            allowAutoApprove &&
+            !rewriteFailed &&
+            !needsRewrite(currentSpam, currentPerson, thresholds) &&
+            mailboxHealthy;
 
         // ── P0-A: Authoritative PENDING/DRAFT → APPROVED/QUEUED state transition ───
         // This transition must be protected by executeProposalOnce().
@@ -1016,12 +1043,13 @@ async function processMessage(
 export async function runQualityAgent(campaignId: string): Promise<QualitySummary> {
     const campaign = await prisma.campaign.findUnique({
         where: { id: campaignId },
-        select: { id: true, createdById: true, orgId: true },
+        select: { id: true, createdById: true, orgId: true, outreachApprovalMode: true },
     });
 
     if (!campaign) throw new Error("Campaign not found");
 
     const orgId = campaign.orgId;
+    const allowAutoApprove = (campaign.outreachApprovalMode ?? "REVIEW_BORDERLINE") !== "REVIEW_ALL";
 
     const brandSettings = await prisma.brandSettings.findUnique({
         where: { userId: campaign.createdById },
@@ -1051,7 +1079,14 @@ export async function runQualityAgent(campaignId: string): Promise<QualitySummar
             batch.map((message) =>
                 limit(async (): Promise<WorkerResult> => {
                     try {
-                        return await processMessage(message, campaignId, orgId, thresholds, unsubscribeFooter);
+                        return await processMessage(
+                            message,
+                            campaignId,
+                            orgId,
+                            thresholds,
+                            unsubscribeFooter,
+                            allowAutoApprove,
+                        );
                     } catch (err) {
                         logger.error(
                             { err, messageId: message.id, leadId: message.lead.id, campaignId },

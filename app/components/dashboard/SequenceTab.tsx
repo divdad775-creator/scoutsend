@@ -671,10 +671,7 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
 
         try {
             const res = await fetch(
-                `/ api / campaigns / ${encodeURIComponent(
-                    campaignId
-                )
-                }/sequence-steps`,
+                `/api/campaigns/${encodeURIComponent(campaignId)}/sequence-steps`,
                 { cache: "no-store" }
             );
 
@@ -730,7 +727,7 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
                     body: JSON.stringify({
                         channel: "EMAIL",
                         trigger: "AFTER_DELAY",
-                        delayDays: 3,
+                        delayDays: steps.length === 0 ? 0 : 3,
                     }),
                 }
             );

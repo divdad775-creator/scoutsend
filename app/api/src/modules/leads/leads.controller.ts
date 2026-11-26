@@ -120,13 +120,12 @@ const HEADER_ALIASES: Record<string, string> = {
   job_title: "title",
   "job title": "title",
   jobtitle: "title",
+  title: "title",
   position: "title",
   role: "title",
   occupation: "title",
   designation: "title",
 
-  // Google Maps / Apify scraper exports use "title" for the business name
-  title: "companyName",
   business_name: "companyName",
   "business name": "companyName",
   businessname: "companyName",
@@ -188,6 +187,13 @@ function normalizeHeaders(row: Record<string, string>): Record<string, string> {
     if (parts.length > 1 && !out.lastName) {
       out.lastName = parts.slice(1).join(" ");
     }
+  }
+
+  // Fallback for Google Maps / Apify place exports where "title" is the business name
+  // and no company or person name columns exist.
+  if (!out.companyName && out.title && !out.firstName && !out.lastName && !out.fullName) {
+    out.companyName = out.title;
+    delete out.title;
   }
 
   return out;
@@ -509,7 +515,7 @@ export async function importLeadsCsv(
       return;
     }
 
-    const validRows: Array<{ index: number; data: z.infer<typeof csvRowSchema> & { campaignId: string } }> = [];
+    const validRows: Array<{ index: number; hadExplicitCompanyName: boolean; data: z.infer<typeof csvRowSchema> & { campaignId: string } }> = [];
     const invalid: Array<{ row: number; reason: string }> = [];
 
     for (let i = 0; i < rows.length; i++) {
@@ -517,6 +523,7 @@ export async function importLeadsCsv(
       const normalized = fieldMappings
         ? applyFieldMappings(rows[i], fieldMappings)
         : normalizeHeaders(rows[i]);
+      const hadExplicitCompanyName = Boolean(normalized.companyName && normalized.companyName.trim().length > 0);
       const parsed = csvRowSchema.safeParse(normalized);
 
       if (!parsed.success) {
@@ -540,6 +547,7 @@ export async function importLeadsCsv(
       const { country: _country, consentBasis: _basis, ...leadFields } = parsed.data;
       validRows.push({
         index: i,
+        hadExplicitCompanyName,
         data: {
           ...leadFields,
           companyName: parsed.data.companyName!,
@@ -549,8 +557,8 @@ export async function importLeadsCsv(
       });
     }
 
-    // Try to enrich company names from homepage <title> / og:site_name (max 10s budget)
-    const rowsNeedingEnrichment = validRows.filter((r) => r.data.website);
+    // Try to enrich company names from homepage <title> / og:site_name only when companyName was not explicitly provided
+    const rowsNeedingEnrichment = validRows.filter((r) => !r.hadExplicitCompanyName && r.data.website);
     if (rowsNeedingEnrichment.length > 0) {
       const websiteLimit = pLimit(5);
       const enrichmentPromise = Promise.all(
@@ -688,7 +696,10 @@ export async function importLeadsCsv(
         const SCORE_CHUNK = 50;
         for (let ci = 0; ci < created.length; ci += SCORE_CHUNK) {
           const chunk = created.slice(ci, ci + SCORE_CHUNK);
-          const chunkHash = chunk.slice().sort().join(",").slice(0, 16);
+          const chunkHash = createHash("sha256")
+            .update(chunk.slice().sort().join(","))
+            .digest("hex")
+            .slice(0, 16);
           await leadScoringQueue.add(
             "score-lead-batch",
             { leadIds: chunk, campaignId, icpDescription },
@@ -762,16 +773,31 @@ export async function updateLead(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  let stage = "validate-request";
+
   try {
     const { id } = req.params as { id: string };
     const data = updateLeadSchema.parse(req.body);
+
+    stage = "load-existing-lead";
     const existing = await LeadService.getLeadById(id);
+
     if (!existing) {
       res.status(404).json({ error: "Lead not found" });
       return;
     }
-    await assertCampaignAccess(existing.campaignId, req.user!.userId, req.user!.orgId);
+
+    stage = "check-campaign-access";
+    await assertCampaignAccess(
+      existing.campaignId,
+      req.user!.userId,
+      req.user!.orgId
+    );
+
+    stage = "persist-lead";
     const lead = await LeadService.updateLead(id, data);
+
+    stage = "enqueue-audit";
     await logAudit({
       userId: req.user!.userId,
       action: AUDIT_EVENTS.LEAD_UPDATED,
@@ -781,12 +807,22 @@ export async function updateLead(
       ipAddress: getIp(req),
       userAgent: getUserAgent(req),
     });
+
     res.status(200).json(lead);
   } catch (error) {
+    logger.error(
+      {
+        err: error,
+        stage,
+        leadId: req.params.id,
+        correlationId: res.getHeader("X-Correlation-ID"),
+      },
+      "[leads.controller] updateLead failed"
+    );
+
     next(error);
   }
 }
-
 export async function deleteLead(
   req: AuthenticatedRequest,
   res: Response,

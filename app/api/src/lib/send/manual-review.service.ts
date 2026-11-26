@@ -29,14 +29,21 @@ export async function processOperatorReviewAction(params: {
       where: { id: sendIntentId },
       select: {
         id: true,
+        operationId: true,
+        organizationId: true,
         status: true,
         version: true,
         outreachMessageId: true,
+        replyId: true,
       },
     });
 
     if (!intent) {
       return { success: false, reason: "INTENT_NOT_FOUND" };
+    }
+
+    if (intent.organizationId && intent.organizationId !== organizationId) {
+      return { success: false, reason: "TENANT_MISMATCH" };
     }
 
     if (intent.outreachMessageId) {
@@ -59,48 +66,77 @@ export async function processOperatorReviewAction(params: {
       }
     }
 
-    if (intent.status !== "UNKNOWN") {
+    if (intent.replyId) {
+      const reply = await tx.reply.findUnique({
+        where: { id: intent.replyId },
+        select: {
+          lead: {
+            select: {
+              campaign: {
+                select: { orgId: true },
+              },
+            },
+          },
+        },
+      });
+
+      const intentOrgId = reply?.lead?.campaign?.orgId;
+      if (intentOrgId && intentOrgId !== organizationId) {
+        return { success: false, reason: "TENANT_MISMATCH" };
+      }
+    }
+
+    if (intent.status !== "UNKNOWN" && intent.status !== "HUMAN_REVIEW") {
       return { success: false, reason: `CANNOT_REVIEW_INTENT_IN_STATE_${intent.status}` };
     }
 
-    if (action === "CONFIRM_SENT") {
+    if (action === "CONFIRM_SENT" || action === "CONFIRM_NOT_SENT" || action === "CANCEL") {
+      const outcome =
+        action === "CONFIRM_SENT"
+          ? { nextState: "ACCEPTED", quotaStatus: "CONSUMED" as const }
+          : { nextState: "FAILED", quotaStatus: "RELEASED" as const };
+
+      let currentState = intent.status;
+      let currentVersion = intent.version;
+
+      if (currentState === "UNKNOWN") {
+        // SendIntent state machine routes operator resolutions from UNKNOWN through HUMAN_REVIEW.
+        const reviewRes = await transitionState(tx, {
+          model: "SendIntent",
+          entityId: sendIntentId,
+          expectedState: "UNKNOWN",
+          expectedVersion: currentVersion,
+          nextState: "HUMAN_REVIEW",
+          authority: { actorType: "OPERATOR", actorId: operatorId },
+        });
+        if (!reviewRes.success) {
+          return { success: false, reason: reviewRes.reason };
+        }
+        currentState = "HUMAN_REVIEW";
+        currentVersion = reviewRes.newVersion;
+      }
+
       const res = await transitionState(tx, {
         model: "SendIntent",
         entityId: sendIntentId,
-        expectedState: intent.status,
-        expectedVersion: intent.version,
-        nextState: "ACCEPTED",
+        expectedState: currentState,
+        expectedVersion: currentVersion,
+        nextState: outcome.nextState,
         authority: { actorType: "OPERATOR", actorId: operatorId },
       });
 
-      if (res.success) {
-        await settleQuotaReservation({
-          operationId: sendIntentId,
-          targetStatus: "CONSUMED",
-          workerId: operatorId,
-        }).catch(() => {});
+      if (!res.success) {
+        return { success: false, reason: res.reason };
       }
-      return { success: res.success, newState: "ACCEPTED" };
-    }
 
-    if (action === "CONFIRM_NOT_SENT" || action === "CANCEL") {
-      const res = await transitionState(tx, {
-        model: "SendIntent",
-        entityId: sendIntentId,
-        expectedState: intent.status,
-        expectedVersion: intent.version,
-        nextState: "FAILED",
-        authority: { actorType: "OPERATOR", actorId: operatorId },
+      await settleQuotaReservation({
+        operationId: intent.operationId,
+        targetStatus: outcome.quotaStatus,
+        workerId: operatorId,
+        tx,
       });
 
-      if (res.success) {
-        await settleQuotaReservation({
-          operationId: sendIntentId,
-          targetStatus: "RELEASED",
-          workerId: operatorId,
-        }).catch(() => {});
-      }
-      return { success: res.success, newState: "FAILED" };
+      return { success: true, newState: outcome.nextState };
     }
 
     if (action === "RETRY") {

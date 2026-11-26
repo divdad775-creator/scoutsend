@@ -8,7 +8,11 @@
 import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { validateTransition, IllegalStateTransitionError } from "../state/state-transition-registry";
-import { getDailyWindowStart } from "./send-quota.service";
+import {
+  getDailyWindowStart,
+  getQuotaWindowStart,
+  computeEffectiveDailyLimit,
+} from "./send-quota.service";
 
 describe("QuotaReservation — State Machine Transitions", () => {
   test("RESERVED → CONSUMED is legal", () => {
@@ -39,6 +43,86 @@ describe("Quota Ledger — Daily Window Calculations", () => {
     const date = new Date("2026-08-10T14:32:19.500Z");
     const windowStart = getDailyWindowStart(date);
     assert.equal(windowStart.toISOString(), "2026-08-10T00:00:00.000Z");
+  });
+
+  test("getQuotaWindowStart uses local midnight converted to UTC", () => {
+    // 2026-08-10T03:30:00Z is still 2026-08-09 20:30 in America/Los_Angeles (UTC-7)
+    const now = new Date("2026-08-10T03:30:00.000Z");
+    const laMidnightUtc = getQuotaWindowStart("America/Los_Angeles", now);
+    const tokyoMidnightUtc = getQuotaWindowStart("Asia/Tokyo", now);
+    assert.equal(laMidnightUtc.toISOString(), "2026-08-09T07:00:00.000Z");
+    assert.equal(tokyoMidnightUtc.toISOString(), "2026-08-09T15:00:00.000Z");
+  });
+});
+
+describe("Quota Ledger — Warmup & Health Effective Limits", () => {
+  const now = new Date("2026-08-10T12:00:00.000Z");
+
+  test("warmup ramp caps brand-new mailbox at minimum warmup allowance even with high dailyLimit", () => {
+    const out = computeEffectiveDailyLimit({
+      dailyLimit: 50,
+      warmupEnabled: true,
+      warmupStartedAt: now,
+      createdAt: now,
+      bounceRate: 0,
+      complaintRate: 0,
+      health: "HEALTHY",
+      now,
+    });
+    assert.equal(out.canSend, true);
+    assert.equal(out.warmupLimit, 5);
+    assert.equal(out.effectiveLimit, 5);
+  });
+
+  test("health WARNING halves effective limit and DEGRADED/BLOCKED disable sending", () => {
+    const warning = computeEffectiveDailyLimit({
+      dailyLimit: 40,
+      warmupEnabled: false,
+      createdAt: now,
+      bounceRate: 0,
+      complaintRate: 0,
+      health: "WARNING",
+      now,
+    });
+    assert.equal(warning.canSend, true);
+    assert.equal(warning.effectiveLimit, 20);
+
+    const blocked = computeEffectiveDailyLimit({
+      dailyLimit: 40,
+      warmupEnabled: false,
+      createdAt: now,
+      bounceRate: 0,
+      complaintRate: 0,
+      health: "BLOCKED",
+      now,
+    });
+    assert.equal(blocked.canSend, false);
+    assert.equal(blocked.effectiveLimit, 0);
+  });
+
+  test("high bounce rate penalizes warmup ramp progress", () => {
+    const tenDaysAgo = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const clean = computeEffectiveDailyLimit({
+      dailyLimit: 100,
+      warmupEnabled: true,
+      warmupStartedAt: tenDaysAgo,
+      createdAt: tenDaysAgo,
+      bounceRate: 0,
+      complaintRate: 0,
+      health: "HEALTHY",
+      now,
+    });
+    const penalized = computeEffectiveDailyLimit({
+      dailyLimit: 100,
+      warmupEnabled: true,
+      warmupStartedAt: tenDaysAgo,
+      createdAt: tenDaysAgo,
+      bounceRate: 0.06,
+      complaintRate: 0,
+      health: "HEALTHY",
+      now,
+    });
+    assert.ok(penalized.effectiveLimit < clean.effectiveLimit);
   });
 });
 

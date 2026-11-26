@@ -21,6 +21,16 @@ import { settleQuotaReservation, checkMailboxQuota } from "./send-quota.service"
 import { claimSendIntentLease, transitionSendIntent } from "./send-intent.service";
 import { randomUUID } from "crypto";
 
+function verifiedEmailProof(email: string, verifiedAt = new Date()) {
+  return {
+    emailVerified: true,
+    emailVerifiedAddress: email.toLowerCase(),
+    emailVerifiedAt: verifiedAt,
+    emailVerificationProvider: "ZEROBOUNCE" as const,
+    emailValidationStatus: "VALID" as const,
+  };
+}
+
 describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
   let testUserId: string;
   let testOrgId: string;
@@ -60,10 +70,12 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
     });
     testCampaignId = campaign.id;
 
+    const leadEmail = `lead-${randomUUID()}@example.com`;
     const lead = await prisma.lead.create({
       data: {
         companyName: "Acme Test Corp",
-        email: `lead-${randomUUID()}@example.com`,
+        email: leadEmail,
+        ...verifiedEmailProof(leadEmail),
         leadState: "SEND_ELIGIBLE",
         campaignId: testCampaignId,
       },
@@ -87,6 +99,7 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
 
   after(async () => {
     // Cleanup test records
+    await prisma.outboxEvent.deleteMany({ where: { organizationId: testOrgId } }).catch(() => null);
     await prisma.sendIntent.deleteMany({ where: { leadId: testLeadId } }).catch(() => null);
     await prisma.quotaReservation.deleteMany({ where: { scopeId: testMailboxId } }).catch(() => null);
     await prisma.quotaReservation.deleteMany({ where: { scopeId: testCampaignId } }).catch(() => null);
@@ -96,6 +109,287 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
     await prisma.campaign.delete({ where: { id: testCampaignId } }).catch(() => null);
     await prisma.organization.delete({ where: { id: testOrgId } }).catch(() => null);
     await prisma.user.delete({ where: { id: testUserId } }).catch(() => null);
+    await prisma.$disconnect();
+  });
+
+
+  test("Email verification gate rejects missing, legacy, mismatched, stale, and masked email evidence", async () => {
+    const initialLead = await prisma.lead.findUnique({
+      where: { id: testLeadId },
+      select: { email: true },
+    });
+    assert.ok(initialLead?.email);
+    const originalEmail = initialLead.email;
+
+    async function assertBlocked(label: string, expectedReason: string) {
+      const message = await prisma.outreachMessage.create({
+        data: {
+          subject: `Verification gate: ${label}`,
+          body: "Must not be authorized",
+          deliveryState: "VALIDATED",
+          senderMailboxId: testMailboxId,
+          leadId: testLeadId,
+          version: 1,
+        },
+      });
+
+      const operationId = `verification-${randomUUID()}`;
+      const result = await authorizeAndCreateSendIntent({
+        operationId,
+        organizationId: testOrgId,
+        leadId: testLeadId,
+        campaignId: testCampaignId,
+        mailboxId: testMailboxId,
+        outreachMessageId: message.id,
+        sequenceStep: 1,
+        idempotencyKey: `${operationId}:idempotency`,
+        expectedMessageVersion: 1,
+      });
+
+      // Defensive cleanup if a regression unexpectedly authorizes the message.
+      const reservations = await prisma.quotaReservation.findMany({
+        where: { operationId, status: "RESERVED" },
+      });
+      if (reservations.length > 0) {
+        await settleQuotaReservation({
+          operationId,
+          targetStatus: "RELEASED",
+        });
+      }
+
+      assert.equal(result.success, false, `${label} must not authorize`);
+      if (!result.success) {
+        assert.equal(result.reason, expectedReason);
+      }
+
+      assert.equal(
+        await prisma.sendIntent.count({ where: { operationId } }),
+        0,
+        `${label} must not create a SendIntent`,
+      );
+      assert.equal(
+        await prisma.quotaReservation.count({
+          where: { operationId, status: "RESERVED" },
+        }),
+        0,
+        `${label} must not leave a quota reservation`,
+      );
+
+      const unchangedMessage = await prisma.outreachMessage.findUnique({
+        where: { id: message.id },
+        select: { deliveryState: true },
+      });
+      assert.equal(unchangedMessage?.deliveryState, "VALIDATED");
+    }
+
+    try {
+      // No verification evidence.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          emailVerified: false,
+          emailVerifiedAddress: null,
+          emailVerifiedAt: null,
+          emailVerificationProvider: null,
+          emailValidationStatus: "UNKNOWN",
+          emailCatchAll: false,
+          email: originalEmail,
+        },
+      });
+      await assertBlocked("missing proof", "LEAD_EMAIL_VERIFICATION_REQUIRED");
+
+      // Legacy Boolean and VALID status alone are not proof.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          emailVerified: true,
+          emailVerifiedAddress: null,
+          emailVerifiedAt: null,
+          emailVerificationProvider: null,
+          emailValidationStatus: "VALID",
+          emailCatchAll: false,
+          email: originalEmail,
+        },
+      });
+      await assertBlocked("legacy Boolean only", "LEAD_EMAIL_VERIFICATION_REQUIRED");
+
+      // Proof for a different address must not authorize this address.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          email: originalEmail,
+          ...verifiedEmailProof(`different-${randomUUID()}@example.net`),
+          emailCatchAll: false,
+        },
+      });
+      await assertBlocked("mismatched proof address", "LEAD_EMAIL_VERIFICATION_REQUIRED");
+
+      // A proof older than the shared 30-day freshness window is rejected.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          email: originalEmail,
+          ...verifiedEmailProof(
+            originalEmail,
+            new Date(Date.now() - 31 * 24 * 60 * 60 * 1000),
+          ),
+          emailCatchAll: false,
+        },
+      });
+      await assertBlocked("stale proof", "LEAD_EMAIL_VERIFICATION_REQUIRED");
+
+      // A masked recipient is rejected even when other proof fields look valid.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          email: "m***@example.com",
+          ...verifiedEmailProof(originalEmail),
+          emailCatchAll: false,
+        },
+      });
+      await assertBlocked("masked recipient", "LEAD_EMAIL_INVALID");
+    } finally {
+      // Restore the shared fixture for the existing quota tests.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          email: originalEmail,
+          ...verifiedEmailProof(originalEmail),
+          emailCatchAll: false,
+        },
+      });
+    }
+  });
+
+  test("Catch-all policy SKIP and HOLD block authorization; SEND explicitly permits it", async () => {
+    const policyOperationIds: string[] = [];
+
+    try {
+      // This lead intentionally has no normal mailbox verification proof.
+      await prisma.lead.update({
+        where: { id: testLeadId },
+        data: {
+          emailVerified: false,
+          emailVerifiedAddress: null,
+          emailVerifiedAt: null,
+          emailVerificationProvider: null,
+          emailValidationStatus: "CATCH_ALL",
+          emailCatchAll: true,
+        },
+      });
+
+      for (const policy of ["SKIP", "HOLD", "SEND"] as const) {
+        await prisma.campaign.update({
+          where: { id: testCampaignId },
+          data: { catchAllPolicy: policy },
+        });
+
+        const message = await prisma.outreachMessage.create({
+          data: {
+            subject: `Catch-all policy: ${policy}`,
+            body: "Catch-all authorization policy test",
+            deliveryState: "VALIDATED",
+            senderMailboxId: testMailboxId,
+            leadId: testLeadId,
+            version: 1,
+          },
+        });
+
+        const operationId = `catch-all-${policy.toLowerCase()}-${randomUUID()}`;
+        policyOperationIds.push(operationId);
+
+        const result = await authorizeAndCreateSendIntent({
+          operationId,
+          organizationId: testOrgId,
+          leadId: testLeadId,
+          campaignId: testCampaignId,
+          mailboxId: testMailboxId,
+          outreachMessageId: message.id,
+          sequenceStep: 1,
+          idempotencyKey: `${operationId}:idempotency`,
+          expectedMessageVersion: 1,
+        });
+
+        // Release any reservation before moving to the next policy.
+        const reservations = await prisma.quotaReservation.findMany({
+          where: { operationId, status: "RESERVED" },
+        });
+        if (reservations.length > 0) {
+          await settleQuotaReservation({
+            operationId,
+            targetStatus: "RELEASED",
+          });
+        }
+
+        if (policy === "SEND") {
+          assert.equal(result.success, true, "SEND should explicitly permit catch-all");
+          if (result.success) {
+            const intent = await prisma.sendIntent.findUnique({
+              where: { id: result.sendIntentId },
+              select: { targetType: true },
+            });
+            assert.equal(intent?.targetType, "OUTREACH_MESSAGE");
+          }
+          assert.equal(
+            await prisma.sendIntent.count({ where: { operationId } }),
+            1,
+          );
+        } else {
+          assert.equal(result.success, false, `${policy} must block catch-all`);
+          if (!result.success) {
+            assert.equal(
+              result.reason,
+              policy === "HOLD"
+                ? "LEAD_EMAIL_CATCH_ALL_HELD"
+                : "LEAD_EMAIL_CATCH_ALL_SKIPPED",
+            );
+          }
+          assert.equal(
+            await prisma.sendIntent.count({ where: { operationId } }),
+            0,
+          );
+        }
+
+        assert.equal(
+          await prisma.quotaReservation.count({
+            where: { operationId, status: "RESERVED" },
+          }),
+          0,
+          `${policy} must not leave a reserved quota unit`,
+        );
+      }
+    } finally {
+      // Release any reservation left behind if an assertion or call failed.
+      for (const operationId of policyOperationIds) {
+        const reserved = await prisma.quotaReservation.findFirst({
+          where: { operationId, status: "RESERVED" },
+        });
+        if (reserved) {
+          await settleQuotaReservation({
+            operationId,
+            targetStatus: "RELEASED",
+          });
+        }
+      }
+
+      await prisma.campaign.update({
+        where: { id: testCampaignId },
+        data: { catchAllPolicy: "SKIP" },
+      });
+      const lead = await prisma.lead.findUnique({
+        where: { id: testLeadId },
+        select: { email: true },
+      });
+      if (lead?.email) {
+        await prisma.lead.update({
+          where: { id: testLeadId },
+          data: {
+            ...verifiedEmailProof(lead.email),
+            emailCatchAll: false,
+          },
+        });
+      }
+    }
   });
 
   test("1. Successful authorizeAndCreateSendIntent creates SendIntent and QuotaReservations", async () => {
@@ -115,6 +409,7 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
 
     const res = await authorizeAndCreateSendIntent({
       operationId,
+      organizationId: testOrgId,
       leadId: testLeadId,
       campaignId: testCampaignId,
       mailboxId: testMailboxId,
@@ -135,11 +430,13 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
     assert.equal(updatedMsg?.deliveryState, "AUTHORIZED");
     assert.equal(updatedMsg?.version, 2);
 
-    // Verify SendIntent created in PENDING state
+    // Verify SendIntent created in PENDING state with org ownership & targetType
     const intent = await prisma.sendIntent.findUnique({
       where: { id: res.sendIntentId },
     });
     assert.equal(intent?.status, "PENDING");
+    assert.equal(intent?.organizationId, testOrgId);
+    assert.equal(intent?.targetType, "OUTREACH_MESSAGE");
     assert.equal(intent?.fencingEpoch, 1);
     assert.equal(intent?.leaseVersion, 1);
 
@@ -150,6 +447,13 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
     assert.equal(reservations.length, 2);
     assert.ok(reservations.some((r) => r.scope === "MAILBOX" && r.status === "RESERVED"));
     assert.ok(reservations.some((r) => r.scope === "CAMPAIGN" && r.status === "RESERVED"));
+
+    // Verify single canonical OutboxEvent created atomically
+    const outboxEvents = await prisma.outboxEvent.findMany({
+      where: { operationId },
+    });
+    assert.equal(outboxEvents.length, 1);
+    assert.equal(outboxEvents[0]?.eventType, "SEND_INTENT_DISPATCH_REQUESTED");
   });
 
   test("2. Mailbox daily limit enforcement blocks authorization when reserved + currentSent >= limit", async () => {
@@ -172,6 +476,7 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
 
     const res2 = await authorizeAndCreateSendIntent({
       operationId: op2,
+      organizationId: testOrgId,
       leadId: testLeadId,
       campaignId: testCampaignId,
       mailboxId: testMailboxId,
@@ -199,6 +504,7 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
 
     const res3 = await authorizeAndCreateSendIntent({
       operationId: op3,
+      organizationId: testOrgId,
       leadId: testLeadId,
       campaignId: testCampaignId,
       mailboxId: testMailboxId,
@@ -277,6 +583,7 @@ describe("Outbound Authorization & Quota Ledger — Integration Tests", () => {
 
     const authRes = await authorizeAndCreateSendIntent({
       operationId: opId,
+      organizationId: testOrgId,
       leadId: testLeadId,
       campaignId: testCampaignId,
       mailboxId: testMailboxId,

@@ -2,6 +2,7 @@ import type { Redis } from "ioredis";
 import { logger } from "../logger";
 import {
     InboundReply,
+    LookupResult,
     MailProvider,
     OutlookCredentials,
     ProviderCapabilities,
@@ -222,8 +223,17 @@ export class OutlookProvider implements MailProvider {
             }
             if (params.headers) {
                 for (const [name, value] of Object.entries(params.headers)) {
-                    internetMessageHeaders.push({ name, value });
+                    // Microsoft Graph JSON internetMessageHeaders only permits X-* custom headers
+                    if (name.toLowerCase().startsWith("x-")) {
+                        internetMessageHeaders.push({ name, value });
+                    }
                 }
+            }
+            if (params.idempotencyKey) {
+                internetMessageHeaders.push({
+                    name: "X-ScoutSend-Idempotency-Key",
+                    value: params.idempotencyKey,
+                });
             }
             if (internetMessageHeaders.length) {
                 message.internetMessageHeaders = internetMessageHeaders;
@@ -241,6 +251,34 @@ export class OutlookProvider implements MailProvider {
             const msg = err instanceof Error ? err.message : String(err);
             logger.error({ err }, "[OutlookProvider] sendEmail failed");
             return { success: false, error: msg };
+        }
+    }
+
+    async lookupMessage(params: {
+        externalId?: string;
+        idempotencyKey: string;
+        messageId?: string;
+    }): Promise<LookupResult> {
+        if (!params.externalId) {
+            return { status: "UNKNOWN", error: "Outlook lookup requires externalId" };
+        }
+        try {
+            const msg = await this.graphFetch<{ id: string; isDraft?: boolean }>(
+                `/me/messages/${encodeURIComponent(params.externalId)}?$select=id,isDraft`,
+            );
+            if (msg.id && msg.isDraft === false) {
+                return { status: "FOUND", externalId: msg.id };
+            }
+            if (msg.isDraft === true) {
+                return { status: "NOT_FOUND" };
+            }
+            return { status: "FOUND", externalId: msg.id };
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("→ 404")) {
+                return { status: "NOT_FOUND" };
+            }
+            return { status: "UNKNOWN", error: msg };
         }
     }
 

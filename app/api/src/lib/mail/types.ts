@@ -20,6 +20,12 @@ export interface SendEmailParams {
      * to the appropriate reconciliation strategy.
      */
     idempotencyKey?: string;
+    /**
+     * Deterministic RFC 5322 Message-ID header (e.g. `<ss...@domain>`).
+     * Providers that honour Message-ID (SMTP, Gmail raw MIME) will embed this header.
+     * Note: Message-ID alone does NOT guarantee SMTP deduplication across retries.
+     */
+    messageId?: string;
     inReplyTo?: string;
     references?: string;
     headers?: Record<string, string>;
@@ -103,6 +109,8 @@ export interface MailProvider {
     sendEmail(params: SendEmailParams): Promise<SendResult>;
     fetchReplies(since: Date): Promise<InboundReply[]>;
     verify(): Promise<boolean>;
+    /** Optional transport cleanup hook (e.g. closing pooled SMTP connections after dispatch). */
+    close?(): void;
 
     /**
      * Provider-side delivery status lookup.
@@ -115,6 +123,7 @@ export interface MailProvider {
     lookupMessage?(params: {
         externalId?: string;
         idempotencyKey: string;
+        messageId?: string;
     }): Promise<LookupResult>;
 
     findMessageFolder?(externalId: string): Promise<MessageFolder>;

@@ -29,13 +29,21 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly correlationId?: string;
+  readonly retryAfterSeconds?: number;
 
-  constructor(status: number, message: string, code?: string, correlationId?: string) {
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    correlationId?: string,
+    retryAfterSeconds?: number,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.correlationId = correlationId;
+    this.retryAfterSeconds = retryAfterSeconds;
 
     // Maintains proper prototype chain in transpiled TS
     Object.setPrototypeOf(this, new.target.prototype);
@@ -102,11 +110,28 @@ export async function apiFetchJson<T = unknown>(
     const message =
       body.error ??
       statusFallback(res.status);
+    const retryAfterSeconds = parseRetryAfterHeader(res.headers.get("retry-after"));
 
-    throw new ApiError(res.status, message, body.code, body.correlationId);
+    throw new ApiError(res.status, message, body.code, body.correlationId, retryAfterSeconds);
   }
 
   return res.json() as Promise<T>;
+}
+
+/** Parses an HTTP Retry-After header (delay-seconds or HTTP-date) into non-negative seconds. */
+export function parseRetryAfterHeader(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1_000));
+  }
+  return undefined;
 }
 
 /** Safe human-readable fallback for when the server returned no error body. */

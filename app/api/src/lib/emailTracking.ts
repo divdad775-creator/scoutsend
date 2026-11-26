@@ -23,6 +23,39 @@ export function isRedirectableUrl(value: string): boolean {
     }
 }
 
+const PRIVATE_OR_LOCAL_IP_RE =
+    /^(?:127\.|10\.|0\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+
+/**
+ * Returns true only for publicly routable HTTP(S) URLs suitable for outbound
+ * email headers (List-Unsubscribe), tracking pixels, and click redirects.
+ * Prevents loopback/local URLs (e.g. `http://127.0.0.1:8080`) from leaking into emails.
+ */
+export function isPublicEmailUrl(value: string): boolean {
+    try {
+        const parsed = new URL(value);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return false;
+        }
+        const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+        if (
+            !host ||
+            host === "localhost" ||
+            host === "::1" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            PRIVATE_OR_LOCAL_IP_RE.test(host) ||
+            !host.includes(".")
+        ) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 export function generateOpenToken(messageId: string): string {
     return createHmac("sha256", getWebhookSecret())
         .update(`open:${messageId}`)
@@ -35,7 +68,7 @@ export function buildOpenTrackingPixelUrl(
 ): string | null {
     const base = appBaseUrl || process.env.APP_URL;
 
-    if (!base || !messageId || !isRedirectableUrl(base)) {
+    if (!base || !messageId || !isPublicEmailUrl(base)) {
         return null;
     }
 
@@ -67,7 +100,7 @@ export function buildClickTrackingUrl(
         !base ||
         !messageId ||
         !destinationUrl ||
-        !isRedirectableUrl(base) ||
+        !isPublicEmailUrl(base) ||
         !isRedirectableUrl(destinationUrl)
     ) {
         return null;

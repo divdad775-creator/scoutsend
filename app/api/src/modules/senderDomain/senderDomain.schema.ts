@@ -28,6 +28,15 @@ export const createSenderDomainSchema = z.object({
     .optional(),
 
   warmupEnabled: z.boolean().optional(),
+
+  dkimSelector: z
+    .string()
+    .trim()
+    .min(1, "DKIM selector cannot be empty")
+    .max(63, "DKIM selector too long")
+    .regex(/^[a-z0-9._-]+$/i, "Invalid DKIM selector format")
+    .nullable()
+    .optional(),
 });
 
 export const updateSenderDomainSchema = z
@@ -39,6 +48,14 @@ export const updateSenderDomainSchema = z
       .max(10000),
 
     warmupEnabled: z.boolean(),
+
+    dkimSelector: z
+      .string()
+      .trim()
+      .min(1, "DKIM selector cannot be empty")
+      .max(63, "DKIM selector too long")
+      .regex(/^[a-z0-9._-]+$/i, "Invalid DKIM selector format")
+      .nullable(),
   })
   .partial()
   .refine(

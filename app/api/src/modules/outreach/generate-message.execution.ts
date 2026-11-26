@@ -51,8 +51,11 @@ import {
 } from "../gemini/generate.agent";
 import { getFewShotExamples } from "../learning/learning.service";
 import { getWinPatterns, getLossPatterns } from "../memory/memory.service";
-import { createOutboxEvent, buildEmailSendIdempotencyKey } from "../outbox/outbox.service";
 import { emailGenerationQueue } from "../gemini/campaign.queue";
+import { checkUnsubscribeFooterPresent } from "../../lib/compliance/compliance.service";
+
+const DEFAULT_UNSUBSCRIBE_FOOTER =
+  "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
 
 export const PROPOSAL_PERSISTENCE_STATUS = {
   GENERATED: "GENERATED",
@@ -327,6 +330,18 @@ export async function executeGeneratedMessageProposal(
           ? proposal.payload.subjectVariant
           : proposal.payload.subject;
 
+      const brandSettings = await tx.brandSettings.findUnique({
+        where: { userId: campaign.createdById },
+        select: { unsubscribeText: true },
+      });
+      const unsubscribeFooter =
+        brandSettings?.unsubscribeText?.trim() || DEFAULT_UNSUBSCRIBE_FOOTER;
+      const rawBody = proposal.payload.body;
+      const finalBody =
+        checkUnsubscribeFooterPresent(rawBody, unsubscribeFooter) === null
+          ? rawBody
+          : `${rawBody.trimEnd()}\n\n${unsubscribeFooter}`;
+
       const diffVectorPayload: Record<string, string> = {};
       if (proposal.payload.subjectVariant) diffVectorPayload.subjectVariant = proposal.payload.subjectVariant;
       if (proposal.payload.ctaTier) diffVectorPayload.ctaTier = proposal.payload.ctaTier;
@@ -334,7 +349,7 @@ export async function executeGeneratedMessageProposal(
       const createData: Prisma.OutreachMessageUncheckedCreateInput = {
         leadId: lead.id,
         subject: finalSubject,
-        body: proposal.payload.body,
+        body: finalBody,
         leadingSignal: proposal.payload.leadingSignal ?? null,
         generationConfidence: proposal.payload.confidence,
         approvalStatus: ApprovalStatus.PENDING,
@@ -358,21 +373,6 @@ export async function executeGeneratedMessageProposal(
       } else {
         createdMessage = await tx.outreachMessage.create({ data: createData });
       }
-
-      // Atomically create OutboxEvent for EMAIL_SEND_REQUESTED inside same transaction
-      await createOutboxEvent(tx, {
-        organizationId: campaign.orgId ?? "org_default",
-        eventType: "EMAIL_SEND_REQUESTED",
-        aggregateType: "OutreachMessage",
-        aggregateId: createdMessage.id,
-        idempotencyKey: buildEmailSendIdempotencyKey(createdMessage.id),
-        payload: {
-          outreachMessageId: createdMessage.id,
-          leadId: lead.id,
-          campaignId,
-          senderMailboxId: campaign.senderMailboxId ?? undefined,
-        },
-      });
 
       return {
         result: createdMessage,
@@ -928,6 +928,9 @@ export async function runGenerateAgent(
             senderDomain: campaign.senderDomain?.domain,
             targetIndustry: campaign.targetIndustry,
             targetRegion: campaign.targetRegion,
+            fewShotExamples,
+            winPatterns,
+            lossPatterns,
             feedbackContext,
             businessDescription: campaign.businessDescription,
             valueProposition: campaign.valueProposition,

@@ -1,9 +1,4 @@
-import dotenv from "dotenv";
-import path from "path";
-
-dotenv.config({
-  path: path.resolve(process.cwd(), ".env"),
-});
+import "dotenv/config";
 
 const REQUIRED_ENV = [
   "JWT_SECRET",
@@ -19,12 +14,12 @@ const REQUIRED_ENV = [
   "MAILBOX_ENCRYPTION_KEY",
 ] as const;
 
-const FEATURE_ENV = [
-  "APOLLO_API_KEYS",
-  "SERPER_API_KEYS",
-  "GOOGLE_PLACES_API_KEYS",
-  "STRIPE_WEBHOOK_SECRET",
-] as const;
+const FEATURE_ENV_GROUPS: ReadonlyArray<readonly string[]> = [
+  ["APOLLO_API_KEYS", "APOLLO_API_KEY"],
+  ["SERPER_API_KEYS", "SERPER_API_KEY"],
+  ["GOOGLE_PLACES_API_KEYS", "GOOGLE_PLACES_API_KEY"],
+  ["STRIPE_WEBHOOK_SECRET"],
+];
 
 const missingEnv = REQUIRED_ENV.filter((key) => !process.env[key]);
 if (missingEnv.length > 0) {
@@ -34,7 +29,9 @@ if (missingEnv.length > 0) {
   process.exit(1);
 }
 
-const missingFeatureEnv = FEATURE_ENV.filter((key) => !process.env[key]);
+const missingFeatureEnv = FEATURE_ENV_GROUPS
+  .filter((keys) => !keys.some((key) => Boolean(process.env[key]?.trim())))
+  .map((keys) => keys[0]);
 if (missingFeatureEnv.length > 0) {
   console.warn(
     `[startup] Feature API keys not configured (enrichment/search will be disabled): ${missingFeatureEnv.join(", ")}`
@@ -43,7 +40,6 @@ if (missingFeatureEnv.length > 0) {
 
 
 import rateLimit from "express-rate-limit";
-import RedisStore from "rate-limit-redis";
 import helmet from "helmet";
 import express from "express";
 import cors from "cors";
@@ -91,6 +87,7 @@ import { csrfMiddleware } from "./middleware/csrf.middleware";
 import { logger } from "./lib/logger";
 import { prisma } from "./lib/prisma";
 import { redis } from "./lib/ioredis";
+import { makeRedisStore } from "./lib/rate-limit-store";
 import { validateSecrets } from "./lib/secrets.validator";
 import { isUnipileConfigured } from "./lib/unipile.guard";
 import { startPostmasterWorker } from "./modules/Deliverybilityevents/postmaster.worker";
@@ -110,12 +107,6 @@ if (process.env.SENTRY_DSN) {
   } catch { }
 }
 
-
-function makeRedisStore() {
-  return new RedisStore({
-    sendCommand: (...args: string[]) => (redis.call as any)(...args) as any,
-  });
-}
 
 const app = express();
 app.set("trust proxy", 1);
@@ -227,7 +218,6 @@ const outreachLimiter = rateLimit({ windowMs: 60_000, max: 120, store: makeRedis
 const repliesLimiter = rateLimit({ windowMs: 60_000, max: 60, store: makeRedisStore(), standardHeaders: true, legacyHeaders: false });
 const memoryLimiter = rateLimit({ windowMs: 60_000, max: 60, store: makeRedisStore() });
 const dashboardLimiter = rateLimit({ windowMs: 60_000, max: 120, store: makeRedisStore() });
-const adminLimiter = rateLimit({ windowMs: 60_000, max: 60, store: makeRedisStore() });
 const apiKeysLimiter = rateLimit({ windowMs: 60_000, max: 30, store: makeRedisStore() });
 const notificationsLimiter = rateLimit({ windowMs: 60_000, max: 120, store: makeRedisStore() });
 const organizationsLimiter = rateLimit({ windowMs: 60_000, max: 60, store: makeRedisStore() });
@@ -273,7 +263,7 @@ v1Router.use("/brand-settings", brandSettingsRoutes);
 v1Router.use("/users", usersRoutes);
 v1Router.use("/memory", memoryLimiter, memoryRoutes);
 v1Router.use("/dashboard", dashboardLimiter, dashboardRoutes);
-v1Router.use("/admin", adminLimiter, adminRoutes);
+v1Router.use("/admin", adminRoutes);
 v1Router.use("/audit-logs", auditRoutes);
 v1Router.use("/organizations", organizationsLimiter, organizationsRoutes);
 v1Router.use("/notifications", notificationsLimiter, notificationsRoutes);

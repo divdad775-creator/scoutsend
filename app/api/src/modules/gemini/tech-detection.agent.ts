@@ -1058,42 +1058,87 @@ export async function runTechDetectionAgent(campaignId: string): Promise<void> {
 
     const ninetyDaysAgo = new Date(Date.now() - TECH_CACHE_TTL_MS);
 
-    const leads = await prisma.lead.findMany({
-        where: {
-            campaignId,
-            deletedAt: null,
-            website: { not: null },
-            outreachMessages: { none: {} },
-            OR: [
-                { signals: { none: { signalType: "TECH_SIGNAL" } } },
-                { signals: { some: { signalType: "TECH_SIGNAL", lastSeenAt: { lt: ninetyDaysAgo } } } },
-            ],
-        },
-        select: {
-            id: true,
-            companyName: true,
-            website: true,
-            enrichmentData: true,
-            companyId: true,
-        },
-        orderBy: { qualificationScore: "desc" },
-        take: 25,
-    });
+    const MAX_TARGET_GROUPS = 25;
+    const MAX_SCAN_ROWS = 150;
+    const SCAN_PAGE_SIZE = 25;
 
-    logger.info({ campaignId, count: leads.length }, "[tech-detection] Processing leads");
-
-    const metrics = makeMetrics();
-
-    type LeadRow = typeof leads[number];
+    type LeadRow = {
+        id: string;
+        companyName: string;
+        website: string | null;
+        enrichmentData: Prisma.JsonValue;
+        companyId: string | null;
+    };
     type LeadGroup = { companyId: string | null; domain: string | null; leads: LeadRow[] };
 
     const groupMap = new Map<string, LeadGroup>();
-    for (const lead of leads) {
-        const domain = lead.website ? normalizeDomain(lead.website) : null;
-        const key = lead.companyId ?? domain ?? lead.id;
-        if (!groupMap.has(key)) groupMap.set(key, { companyId: lead.companyId, domain, leads: [] });
-        groupMap.get(key)!.leads.push(lead);
+    let scanCursor: string | undefined;
+    let scannedCount = 0;
+    let actionableLeads = 0;
+
+    while (groupMap.size < MAX_TARGET_GROUPS && scannedCount < MAX_SCAN_ROWS) {
+        const batch = await prisma.lead.findMany({
+            where: {
+                campaignId,
+                deletedAt: null,
+                website: { not: null },
+                outreachMessages: { none: {} },
+                OR: [
+                    { signals: { none: { signalType: "TECH_SIGNAL" } } },
+                    { signals: { some: { signalType: "TECH_SIGNAL", lastSeenAt: { lt: ninetyDaysAgo } } } },
+                ],
+            },
+            select: {
+                id: true,
+                companyName: true,
+                website: true,
+                enrichmentData: true,
+                companyId: true,
+                company: { select: { enrichmentData: true } },
+            },
+            orderBy: [
+                { qualificationScore: "desc" },
+                { id: "asc" },
+            ],
+            take: SCAN_PAGE_SIZE,
+            ...(scanCursor ? { skip: 1, cursor: { id: scanCursor } } : {}),
+        });
+
+        if (batch.length === 0) break;
+        scannedCount += batch.length;
+        scanCursor = batch[batch.length - 1].id;
+
+        for (const lead of batch) {
+            const leadCache = ((lead.enrichmentData ?? {}) as Record<string, unknown>)[TECH_ENRICHMENT_KEY] as CachedTechStack | undefined;
+            const companyCache = ((lead.company?.enrichmentData ?? {}) as Record<string, unknown>)[TECH_ENRICHMENT_KEY] as CachedTechStack | undefined;
+            if (
+                (lead.companyId && companyCache && shouldSkipAfterFailure(companyCache)) ||
+                (!lead.companyId && leadCache && shouldSkipAfterFailure(leadCache))
+            ) {
+                continue;
+            }
+            const domain = lead.website ? normalizeDomain(lead.website) : null;
+            const key = lead.companyId ?? domain ?? lead.id;
+            if (!groupMap.has(key)) {
+                if (groupMap.size >= MAX_TARGET_GROUPS) break;
+                groupMap.set(key, { companyId: lead.companyId, domain, leads: [] });
+            }
+            groupMap.get(key)!.leads.push({
+                id: lead.id,
+                companyName: lead.companyName,
+                website: lead.website,
+                enrichmentData: lead.enrichmentData,
+                companyId: lead.companyId,
+            });
+            actionableLeads++;
+        }
+
+        if (batch.length < SCAN_PAGE_SIZE) break;
     }
+
+    logger.info({ campaignId, count: actionableLeads, groups: groupMap.size, scannedCount }, "[tech-detection] Processing leads");
+
+    const metrics = makeMetrics();
 
     const limit = pLimit(DETECTION_CONCURRENCY);
 

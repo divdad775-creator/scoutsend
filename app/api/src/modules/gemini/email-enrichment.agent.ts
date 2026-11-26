@@ -21,7 +21,16 @@ import { populateTechSignals } from "./discoveryLib/builtWith";
 import { emitCampaignEvent } from "../../lib/campaign-events";
 import { assertPublicHttpUrl } from "../../lib/url-safety";
 import { redis } from "../../lib/ioredis";
-import { recordEnrichmentCost, isCampaignBudgetExhausted } from "../leads/enrichment-cost.service";
+import { recordEnrichmentCost, isCampaignBudgetExhausted, CampaignBudgetTracker } from "../leads/enrichment-cost.service";
+import { inferAndApplyPatternFromSibling } from "../../lib/prospect-discovery/shared";
+import { searchSerpEmail } from "../../lib/prospect-discovery/email-reveal";
+import {
+    hasFreshEmailVerificationProof,
+    normalizeEmailCandidate,
+    parseZeroBounceStatus,
+    type EmailVerificationProvider,
+    type EmailVerificationStatus,
+} from "../../lib/email-verification";
 
 const APOLLO_RETRY_BASE_MS = 2_000;
 const APOLLO_REVEAL_MAX_RETRIES = 2;
@@ -31,8 +40,6 @@ const EXTERNAL_FETCH_TIMEOUT_MS = 10_000;
 const HUNTER_MIN_SCORE = 70;
 const PAID_VERIFICATION_MIN_SCORE = 75;
 const PAID_VERIFICATION_MIN_ACTION_SCORE = 70;
-const ZEROBOUNCE_BLOCK_STATUSES = new Set(["invalid", "spamtrap", "abuse", "do_not_mail"]);
-
 const apolloEnrichVault = new ApiKeyVault("apollo-enrich", "APOLLO_API_KEYS");
 const hunterVault = new ApiKeyVault("hunter", "HUNTER_API_KEYS");
 
@@ -59,6 +66,9 @@ export const EMAIL_SOURCE = {
     APOLLO_REVEAL: "APOLLO_REVEAL",
     HUNTER: "HUNTER",
     CAMPAIGN_CACHE: "CAMPAIGN_CACHE",
+    SIBLING_PATTERN: "SIBLING_PATTERN",
+    SERP_SEARCH: "SERP_SEARCH",
+    PDL_SEARCH: "PDL_SEARCH",
     WATERFALL: "WATERFALL",
     WEBSITE_DIRECT: "WEBSITE_DIRECT",
     WEBSITE_PATTERN: "WEBSITE_PATTERN",
@@ -67,14 +77,85 @@ export const EMAIL_SOURCE = {
 export type EmailSource = (typeof EMAIL_SOURCE)[keyof typeof EMAIL_SOURCE];
 
 export type EmailVerificationOutcome =
-    | { kind: "verified"; verified: boolean; catchAll: boolean }
+    | {
+        kind: "verified";
+        verified: boolean;
+        catchAll: boolean;
+        provider: "ZEROBOUNCE";
+      }
+    | { kind: "unverified"; status: "UNKNOWN" | "RISKY" }
     | { kind: "blocked" }
     | { kind: "not_configured" }
     | { kind: "transient_failure"; reason: string };
 
+export class EnrichmentBarrierError extends Error {
+    readonly campaignId: string;
+    readonly reasonCode: "ENRICHMENT_EXECUTION_FAILED" | "ZERO_CONTACTABLE_LEADS";
+
+    constructor(
+        campaignId: string,
+        reasonCode: "ENRICHMENT_EXECUTION_FAILED" | "ZERO_CONTACTABLE_LEADS",
+        detail: string,
+    ) {
+        super(`[enrichment-barrier] ${detail}`);
+        this.name = "EnrichmentBarrierError";
+        this.campaignId = campaignId;
+        this.reasonCode = reasonCode;
+    }
+}
+
+/**
+ * Enforces the synchronous enrichment barrier before a campaign can transition
+ * from RESEARCHING to GENERATING.
+ *
+ * - Never allows generation to proceed if synchronous email enrichment threw an error.
+ * - Never allows an email campaign (non-LinkedIn) to proceed to GENERATING with 0
+ *   contactable leads (`email != null` and `emailStatus === "FOUND"`).
+ */
+export function verifyEnrichmentBarrier(params: {
+    campaignId: string;
+    isLinkedInCampaign: boolean;
+    contactableLeadCount: number;
+    enrichmentError?: unknown;
+    pendingVerificationCount?: number;
+}): void {
+    if (params.enrichmentError != null) {
+        const msg =
+            params.enrichmentError instanceof Error
+                ? params.enrichmentError.message
+                : String(params.enrichmentError);
+        throw new EnrichmentBarrierError(
+            params.campaignId,
+            "ENRICHMENT_EXECUTION_FAILED",
+            `Email enrichment failed for campaign ${params.campaignId} (${msg}). Halting pipeline before message generation to prevent racing against incomplete contact data.`,
+        );
+    }
+
+    if (!params.isLinkedInCampaign && params.contactableLeadCount <= 0) {
+        // Before halting, check if any leads are still being verified — they may
+        // become contactable once ZeroBounce transient failures resolve.
+        const pendingVerificationCount = params.pendingVerificationCount ?? 0;
+        if (pendingVerificationCount > 0) {
+            // Don't halt the pipeline — there are leads awaiting verification
+            // that may resolve to FOUND once retries succeed.
+            return;
+        }
+        throw new EnrichmentBarrierError(
+            params.campaignId,
+            "ZERO_CONTACTABLE_LEADS",
+            `Email enrichment finished for campaign ${params.campaignId} with 0 contactable leads (emailStatus=FOUND). Halting pipeline before message generation.`,
+        );
+    }
+}
+
 interface CachedEmailResult {
     email: string;
+    verified: boolean;
     catchAll: boolean;
+    verificationAddress?: string;
+    verificationAt?: Date | string;
+    verificationProvider?: string;
+    validationStatus?: EmailVerificationStatus;
 }
 
 interface VerificationRetryState {
@@ -99,21 +180,110 @@ function assertEnv(): void {
     }
 }
 
-function extractDomain(enrichmentData: unknown, website: string | null | undefined): string | null {
+function extractDomain(
+    enrichmentData: unknown,
+    website: string | null | undefined,
+    explicitDomain?: string | null,
+): string | null {
+    if (typeof explicitDomain === "string" && explicitDomain.trim()) {
+        return explicitDomain.trim().replace(/^www\./, "").toLowerCase();
+    }
     if (enrichmentData && typeof enrichmentData === "object") {
         const d = enrichmentData as Record<string, unknown>;
-        if (typeof d.domain === "string" && d.domain) return d.domain;
+        if (typeof d.domain === "string" && d.domain) return d.domain.replace(/^www\./, "").toLowerCase();
     }
     if (website) {
         try {
             const w = website.trim();
             const href = /^https?:\/\//i.test(w) ? w : `https://${w}`;
-            return new URL(href).hostname.replace(/^www\./, "");
+            return new URL(href).hostname.replace(/^www\./, "").toLowerCase();
         } catch {
             return null;
         }
     }
     return null;
+}
+
+/**
+ * Extracts a genuine Apollo person ID only when the lead originated from Apollo.
+ * Never returns SERP, PDL, LinkedIn, or CSV externalIds so foreign IDs are never
+ * sent to Apollo's /api/v1/people/bulk_match endpoint.
+ */
+export function extractApolloPersonId(lead: {
+    externalId?: string | null;
+    source?: string | null;
+    enrichmentData?: unknown;
+}): string | null {
+    const ext = typeof lead.externalId === "string" ? lead.externalId.trim() : "";
+    if (ext.startsWith("apollo:")) {
+        const raw = ext.slice("apollo:".length).trim();
+        return raw || null;
+    }
+
+    const foreignPrefix = /^(serp[:_-]|pdl[:_-]|li:|lead-|unipile[:_-]|csv[:_-]|linkedin)/i;
+    if (foreignPrefix.test(ext)) {
+        return null;
+    }
+
+    const src = (lead.source ?? "").toLowerCase();
+    const isApolloSource = src === "apollo" || src === "apollo_search";
+
+    if (isApolloSource && ext) {
+        return ext;
+    }
+
+    if (lead.enrichmentData && typeof lead.enrichmentData === "object") {
+        const ed = lead.enrichmentData as Record<string, unknown>;
+        const rawApolloId = typeof ed.apolloId === "string" ? ed.apolloId.trim() : "";
+        if (rawApolloId.startsWith("apollo:")) {
+            const stripped = rawApolloId.slice("apollo:".length).trim();
+            return stripped || null;
+        }
+        if (isApolloSource && rawApolloId && !foreignPrefix.test(rawApolloId)) {
+            return rawApolloId;
+        }
+    }
+
+    return null;
+}
+
+async function inferSiblingDomainEmail(params: {
+    userId: string;
+    companyId: string | null;
+    domain: string | null;
+    firstName: string | null;
+    lastName: string | null;
+    currentLeadId: string;
+}): Promise<string | null> {
+    const { userId, companyId, domain, firstName, lastName, currentLeadId } = params;
+    if (!domain || !firstName || !lastName) return null;
+
+    const sibling = await prisma.lead.findFirst({
+        where: {
+            id: { not: currentLeadId },
+            deletedAt: null,
+            email: { not: null },
+            emailStatus: EMAIL_STATUS.FOUND,
+            campaign: { createdById: userId },
+            OR: [
+                { domain },
+                ...(companyId ? [{ companyId }] : []),
+            ],
+        },
+        select: { email: true, firstName: true, lastName: true },
+        orderBy: { lastEnrichedAt: "desc" },
+    });
+
+    if (!sibling?.email) return null;
+
+    return inferAndApplyPatternFromSibling(
+        sibling.email,
+        sibling.firstName,
+        sibling.lastName,
+        firstName,
+        lastName,
+        domain,
+    );
 }
 
 async function discoverWebsiteViaSerp(companyName: string): Promise<string | null> {
@@ -156,6 +326,7 @@ async function discoverWebsiteViaSerp(companyName: string): Promise<string | nul
 }
 
 async function maybeResolveFromEnrichmentCache(params: {
+    userId: string;
     companyId: string | null;
     firstName: string | null;
     lastName: string | null;
@@ -168,13 +339,42 @@ async function maybeResolveFromEnrichmentCache(params: {
         params.lastName,
         params.domain,
         params.email,
+        `tenant_${params.userId}`,
     ]);
 
     if (key === "enrichment:empty") return null;
-    return getCachedEnrichmentValue<CachedEmailResolution>(key, "person");
+
+    const cached = await getCachedEnrichmentValue<CachedEmailResolution>(
+        key,
+        "person",
+        { createdById: params.userId },
+    );
+
+    if (!cached) return null;
+
+    const trusted =
+        !cached.catchAll &&
+        hasFreshEmailVerificationProof({
+            email: cached.email,
+            emailVerified: cached.verified,
+            emailVerifiedAddress: cached.verificationAddress ?? null,
+            emailVerifiedAt: cached.verificationAt ?? null,
+            emailVerificationProvider: cached.verificationProvider ?? null,
+            emailValidationStatus: cached.validationStatus ?? "UNKNOWN",
+        });
+
+    return {
+        ...cached,
+        verified: trusted,
+        verificationAddress: trusted ? cached.verificationAddress : undefined,
+        verificationAt: trusted ? cached.verificationAt : undefined,
+        verificationProvider: trusted ? cached.verificationProvider : undefined,
+        validationStatus: trusted ? "VALID" : cached.catchAll ? "CATCH_ALL" : "UNKNOWN",
+    };
 }
 
 async function cacheResolvedEmail(params: {
+    userId: string;
     companyId: string | null;
     firstName: string | null;
     lastName: string | null;
@@ -188,10 +388,76 @@ async function cacheResolvedEmail(params: {
         params.lastName,
         params.domain,
         params.email,
+        `tenant_${params.userId}`,
     ]);
 
     if (key === "enrichment:empty") return;
-    await setCachedEnrichmentValue(key, "person", params.resolution);
+
+    const email = normalizeEmailCandidate(params.email ?? params.resolution.email);
+    let proof: {
+        address: string;
+        at: Date;
+        provider: string;
+    } | null = null;
+
+    // Cache input Booleans are not evidence. Recover proof from the exact
+    // address's tenant-scoped database record instead.
+    if (email && !params.resolution.catchAll) {
+        const lead = await prisma.lead.findFirst({
+            where: {
+                email: { equals: email, mode: "insensitive" },
+                emailStatus: EMAIL_STATUS.FOUND,
+                deletedAt: null,
+                campaign: { createdById: params.userId },
+                ...(params.companyId ? { companyId: params.companyId } : {}),
+            },
+            select: {
+                email: true,
+                emailVerified: true,
+                emailVerifiedAddress: true,
+                emailVerifiedAt: true,
+                emailVerificationProvider: true,
+                emailValidationStatus: true,
+            },
+            orderBy: { lastEnrichedAt: "desc" },
+        });
+
+        if (
+            lead?.email &&
+            hasFreshEmailVerificationProof({
+                email: lead.email,
+                emailVerified: lead.emailVerified ?? false,
+                emailVerifiedAddress: lead.emailVerifiedAddress,
+                emailVerifiedAt: lead.emailVerifiedAt,
+                emailVerificationProvider: lead.emailVerificationProvider,
+                emailValidationStatus: lead.emailValidationStatus,
+            }) &&
+            lead.emailVerifiedAt &&
+            lead.emailVerifiedAddress &&
+            lead.emailVerificationProvider
+        ) {
+            proof = {
+                address: lead.emailVerifiedAddress,
+                at: lead.emailVerifiedAt,
+                provider: lead.emailVerificationProvider,
+            };
+        }
+    }
+
+    await setCachedEnrichmentValue(key, "person", {
+        email: email ?? params.resolution.email,
+        source: params.resolution.source,
+        verified: proof !== null,
+        catchAll: params.resolution.catchAll,
+        verificationAddress: proof?.address,
+        verificationAt: proof?.at,
+        verificationProvider: proof?.provider,
+        validationStatus: proof
+            ? "VALID"
+            : params.resolution.catchAll
+                ? "CATCH_ALL"
+                : "UNKNOWN",
+    } satisfies CachedEmailResolution);
 }
 
 function readEnrichmentData(value: unknown): Record<string, unknown> {
@@ -215,15 +481,18 @@ const NICKNAME_GROUPS: string[][] = [
     ["robert", "rob", "bob", "bobby"],
     ["david", "dave"],
     ["michael", "mike"],
-    ["alexander", "alexandra", "alex"],
+    ["alexander", "alex"],
+    ["alexandra", "alex"],
     ["daniel", "dan", "danny"],
-    ["christopher", "christian", "chris"],
+    ["christopher", "chris"],
+    ["christian", "chris"],
     ["matthew", "matt"],
     ["william", "will", "bill", "billy"],
     ["james", "jim", "jimmy"],
     ["thomas", "tom", "tommy"],
     ["benjamin", "ben"],
-    ["samuel", "samantha", "sam"],
+    ["samuel", "sam"],
+    ["samantha", "sam"],
     ["joseph", "joe", "joey"],
     ["nicholas", "nick"],
     ["gregory", "greg"],
@@ -251,7 +520,6 @@ function areFirstNamesEquivalent(firstA: string, firstB: string): boolean {
 
     if (!normA || !normB) return false;
     if (normA === normB) return true;
-    if (normA.startsWith(normB) || normB.startsWith(normA)) return true;
 
     for (const group of NICKNAME_GROUPS) {
         if (group.includes(normA) && group.includes(normB)) return true;
@@ -287,29 +555,77 @@ async function crossCampaignEmailCache(params: {
 
     if (!companyId || !firstName || !lastName) return null;
 
-    const freshnessCutoff = new Date(Date.now() - CROSS_CAMPAIGN_CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000);
+    const freshnessCutoff = new Date(
+        Date.now() - CROSS_CAMPAIGN_CACHE_MAX_AGE_DAYS * 24 * 60 * 60 * 1000,
+    );
 
     const candidates = await prisma.lead.findMany({
         where: {
             companyId,
+            campaign: { createdById: userId },
             emailStatus: EMAIL_STATUS.FOUND,
             email: { not: null },
             id: { not: currentLeadId },
             deletedAt: null,
             lastEnrichedAt: { gte: freshnessCutoff },
         },
-        select: { firstName: true, lastName: true, email: true, emailCatchAll: true },
+        select: {
+            firstName: true,
+            lastName: true,
+            email: true,
+            emailVerified: true,
+            emailCatchAll: true,
+            emailVerifiedAddress: true,
+            emailVerifiedAt: true,
+            emailVerificationProvider: true,
+            emailValidationStatus: true,
+        },
         orderBy: { lastEnrichedAt: "desc" },
         take: 20,
     });
 
     for (const candidate of candidates) {
-        if (candidate.email && isNameMatch(firstName, lastName, candidate.firstName, candidate.lastName)) {
-            const { blocked } = await isEmailBlockedForCampaign(candidate.email, campaignId, userId);
-            if (!blocked) {
-                return { email: candidate.email, catchAll: candidate.emailCatchAll };
-            }
+        if (
+            !candidate.email ||
+            !isNameMatch(firstName, lastName, candidate.firstName, candidate.lastName)
+        ) {
+            continue;
         }
+
+        const { blocked } = await isEmailBlockedForCampaign(
+            candidate.email,
+            campaignId,
+            userId,
+        );
+
+        if (blocked) continue;
+
+        const trusted =
+            !candidate.emailCatchAll &&
+            hasFreshEmailVerificationProof({
+                email: candidate.email,
+                emailVerified: candidate.emailVerified ?? false,
+                emailVerifiedAddress: candidate.emailVerifiedAddress,
+                emailVerifiedAt: candidate.emailVerifiedAt,
+                emailVerificationProvider: candidate.emailVerificationProvider,
+                emailValidationStatus: candidate.emailValidationStatus,
+            });
+
+        return {
+            email: candidate.email,
+            verified: trusted,
+            catchAll: candidate.emailCatchAll,
+            verificationAddress: trusted
+                ? candidate.emailVerifiedAddress ?? undefined
+                : undefined,
+            verificationAt: trusted
+                ? candidate.emailVerifiedAt ?? undefined
+                : undefined,
+            verificationProvider: trusted
+                ? candidate.emailVerificationProvider ?? undefined
+                : undefined,
+            validationStatus: trusted ? "VALID" : candidate.emailCatchAll ? "CATCH_ALL" : "UNKNOWN",
+        };
     }
 
     return null;
@@ -461,27 +777,58 @@ async function verifyEmailZerobounce(email: string): Promise<EmailVerificationOu
         );
 
         if (!res.ok) {
-            logger.warn({ email, status: res.status }, "[email-enrichment] Zerobounce returned non-OK — transient failure");
+            logger.warn(
+                { email, status: res.status },
+                "[email-enrichment] Zerobounce returned non-OK — transient failure",
+            );
             return { kind: "transient_failure", reason: `http_${res.status}` };
         }
 
         const data = await res.json() as { status?: string };
 
-        if (!data.status) {
-            logger.warn({ email }, "[email-enrichment] Zerobounce response missing status field — transient failure");
+        if (typeof data.status !== "string" || !data.status.trim()) {
+            logger.warn(
+                { email },
+                "[email-enrichment] Zerobounce response missing status field — transient failure",
+            );
             return { kind: "transient_failure", reason: "malformed_response" };
         }
 
-        if (ZEROBOUNCE_BLOCK_STATUSES.has(data.status)) return { kind: "blocked" };
+        switch (parseZeroBounceStatus(data.status)) {
+            case "VALID":
+                return {
+                    kind: "verified",
+                    verified: true,
+                    catchAll: false,
+                    provider: "ZEROBOUNCE",
+                };
 
-        if (data.status === "catch-all") {
-            return { kind: "verified", verified: false, catchAll: true };
+            case "CATCH_ALL":
+                return {
+                    kind: "verified",
+                    verified: false,
+                    catchAll: true,
+                    provider: "ZEROBOUNCE",
+                };
+
+            case "INVALID":
+                return { kind: "blocked" };
+
+            case "RISKY":
+                return { kind: "unverified", status: "RISKY" };
+
+            default:
+                return { kind: "unverified", status: "UNKNOWN" };
         }
-
-        return { kind: "verified", verified: data.status === "valid", catchAll: false };
     } catch (err) {
-        logger.warn({ err, email }, "[email-enrichment] Zerobounce request failed — transient failure");
-        return { kind: "transient_failure", reason: err instanceof Error ? err.message : "unknown_error" };
+        logger.warn(
+            { err, email },
+            "[email-enrichment] Zerobounce request failed — transient failure",
+        );
+        return {
+            kind: "transient_failure",
+            reason: err instanceof Error ? err.message : "unknown_error",
+        };
     }
 }
 
@@ -701,6 +1048,10 @@ async function saveFoundEmail(params: {
     verified: boolean;
     catchAll: boolean;
     campaignId: string;
+    verificationProvider?: EmailVerificationProvider;
+    verificationAddress?: string;
+    verificationAt?: Date | string;
+    validationStatus?: EmailVerificationStatus;
     expectedCurrentStatus?: EmailStatus;
 }): Promise<void> {
     const {
@@ -710,16 +1061,63 @@ async function saveFoundEmail(params: {
         verified,
         catchAll,
         campaignId,
+        verificationProvider,
+        verificationAddress,
+        verificationAt,
+        validationStatus,
         expectedCurrentStatus = EMAIL_STATUS.PENDING,
     } = params;
+
+    const normalizedEmail = normalizeEmailCandidate(email);
+
+    if (!normalizedEmail) {
+        logger.warn(
+            { leadId, source },
+            "[email-enrichment] Refusing to save malformed or masked email candidate",
+        );
+        await markEmailNotFound(leadId, expectedCurrentStatus);
+        return;
+    }
+
+    const parsedVerifiedAt =
+        verificationAt instanceof Date
+            ? verificationAt
+            : typeof verificationAt === "string"
+                ? new Date(verificationAt)
+                : null;
+
+    const effectiveValidationStatus =
+        validationStatus ?? (catchAll ? "CATCH_ALL" : "UNKNOWN");
+
+    // Require explicit VALID status, address, provider, and original timestamp.
+    // Never turn a legacy Boolean into proof.
+    const hasTrustedProof =
+        verified &&
+        !catchAll &&
+        hasFreshEmailVerificationProof({
+            email: normalizedEmail,
+            emailVerified: true,
+            emailVerifiedAddress: verificationAddress ?? null,
+            emailVerifiedAt: parsedVerifiedAt,
+            emailVerificationProvider: verificationProvider ?? null,
+            emailValidationStatus: effectiveValidationStatus,
+        });
 
     const updated = await prisma.lead.updateMany({
         where: { id: leadId, emailStatus: expectedCurrentStatus },
         data: {
-            email,
+            email: normalizedEmail,
             emailStatus: EMAIL_STATUS.FOUND,
             emailSource: source,
-            emailVerified: verified,
+            emailVerified: hasTrustedProof,
+            emailValidationStatus: hasTrustedProof
+                ? "VALID"
+                : catchAll
+                    ? "CATCH_ALL"
+                    : effectiveValidationStatus,
+            emailVerifiedAddress: hasTrustedProof ? normalizedEmail : null,
+            emailVerifiedAt: hasTrustedProof ? parsedVerifiedAt : null,
+            emailVerificationProvider: hasTrustedProof ? verificationProvider! : null,
             emailCatchAll: catchAll,
             lastEnrichedAt: new Date(),
         },
@@ -738,17 +1136,32 @@ async function saveFoundEmail(params: {
         type: "progress",
         jobName: "emailEnrichment",
         label: "Email Enrichment",
-        detail: `Verified email discovered`,
+        detail: hasTrustedProof
+            ? "Mailbox verified by provider"
+            : "Email address discovered; mailbox not verified",
     });
 
     await maybeScheduleGenerate(campaignId);
 }
 
-async function markEmailNotFound(leadId: string, expectedCurrentStatus: EmailStatus): Promise<void> {
+async function markEmailNotFound(
+    leadId: string,
+    expectedCurrentStatus: EmailStatus,
+): Promise<void> {
     const updated = await prisma.lead.updateMany({
         where: { id: leadId, emailStatus: expectedCurrentStatus },
-        data: { emailStatus: EMAIL_STATUS.NOT_FOUND, lastEnrichedAt: new Date() },
+        data: {
+            emailStatus: EMAIL_STATUS.NOT_FOUND,
+            emailVerified: false,
+            emailValidationStatus: "INVALID",
+            emailVerifiedAddress: null,
+            emailVerifiedAt: null,
+            emailVerificationProvider: null,
+            emailCatchAll: false,
+            lastEnrichedAt: new Date(),
+        },
     });
+
     if (updated.count === 0) {
         logger.warn(
             { leadId, expectedCurrentStatus },
@@ -804,6 +1217,10 @@ async function markPendingVerification(params: {
             emailStatus: EMAIL_STATUS.PENDING_VERIFICATION,
             emailSource: source,
             emailVerified: false,
+            emailValidationStatus: "UNKNOWN",
+            emailVerifiedAddress: null,
+            emailVerifiedAt: null,
+            emailVerificationProvider: null,
             emailCatchAll: false,
             lastEnrichedAt: new Date(),
             enrichmentData: { ...existing, emailVerification: retryState } as Prisma.InputJsonValue,
@@ -851,7 +1268,8 @@ export function shouldAttemptPaidVerification(params: {
     qualificationScore?: number | null;
     recommendedAction?: string | null;
 }): boolean {
-    const score = typeof params.qualificationScore === "number" ? params.qualificationScore : 0;
+    const rawScore = typeof params.qualificationScore === "number" ? params.qualificationScore : 0;
+    const score = rawScore > 0 && rawScore <= 1 ? rawScore * 100 : rawScore;
     const action = params.recommendedAction ?? "";
 
     if (score >= PAID_VERIFICATION_MIN_SCORE) return true;
@@ -867,7 +1285,8 @@ async function resolveAndSaveEmail(params: {
     expectedCurrentStatus?: EmailStatus;
     qualificationScore?: number | null;
     recommendedAction?: string | null;
-}): Promise<void> {
+    budgetTracker?: CampaignBudgetTracker;
+}): Promise<{ verified: boolean; catchAll: boolean }> {
     const {
         leadId,
         email,
@@ -876,64 +1295,130 @@ async function resolveAndSaveEmail(params: {
         expectedCurrentStatus = EMAIL_STATUS.PENDING,
         qualificationScore,
         recommendedAction,
+        budgetTracker,
     } = params;
 
-    if (!process.env.ZEROBOUNCE_API_KEY || !shouldAttemptPaidVerification({ qualificationScore, recommendedAction })) {
-        const mxStatus = await hasValidMxRecord(email);
-        if (mxStatus === "INVALID") {
-            await markEmailNotFound(leadId, expectedCurrentStatus);
-            return;
+    const wantsPaidVerification =
+        Boolean(process.env.ZEROBOUNCE_API_KEY) &&
+        shouldAttemptPaidVerification({ qualificationScore, recommendedAction });
+
+    if (wantsPaidVerification) {
+        const zbReservation = budgetTracker ? budgetTracker.tryReserve("ZEROBOUNCE") : null;
+        const canRunZb = zbReservation ? zbReservation.allowed : true;
+
+        if (canRunZb) {
+            const outcome = await verifyEmailZerobounce(email);
+
+            if (outcome.kind === "verified") {
+                if (zbReservation) {
+                    await zbReservation.commit({ leadId, operation: "email_verify" });
+                } else {
+                    recordEnrichmentCost({
+                        leadId,
+                        campaignId,
+                        provider: "ZEROBOUNCE",
+                        operation: "email_verify",
+                    }).catch(() => null);
+                }
+                await saveFoundEmail({
+                    leadId,
+                    email,
+                    source,
+                    verified: outcome.verified,
+                    catchAll: outcome.catchAll,
+                    campaignId,
+                    verificationProvider: outcome.provider,
+                    verificationAddress: outcome.verified ? email : undefined,
+                    verificationAt: outcome.verified ? new Date() : undefined,
+                    validationStatus: outcome.verified ? "VALID" : outcome.catchAll ? "CATCH_ALL" : undefined,
+                    expectedCurrentStatus,
+                });
+                return { verified: outcome.verified, catchAll: outcome.catchAll };
+            }
+
+            if (outcome.kind === "unverified") {
+                if (zbReservation) {
+                    await zbReservation.commit({ leadId, operation: "email_verify" });
+                } else {
+                    recordEnrichmentCost({
+                        leadId,
+                        campaignId,
+                        provider: "ZEROBOUNCE",
+                        operation: "email_verify",
+                    }).catch(() => null);
+                }
+
+                await saveFoundEmail({
+                    leadId,
+                    email,
+                    source,
+                    verified: false,
+                    catchAll: false,
+                    campaignId,
+                    validationStatus: outcome.status,
+                    expectedCurrentStatus,
+                });
+                return { verified: false, catchAll: false };
+            }
+
+            if (outcome.kind === "blocked") {
+                if (zbReservation) {
+                    await zbReservation.commit({ leadId, operation: "email_verify" });
+                } else {
+                    recordEnrichmentCost({
+                        leadId,
+                        campaignId,
+                        provider: "ZEROBOUNCE",
+                        operation: "email_verify",
+                    }).catch(() => null);
+                }
+                await markEmailNotFound(leadId, expectedCurrentStatus);
+                return { verified: false, catchAll: false };
+            }
+
+            if (outcome.kind === "transient_failure") {
+                zbReservation?.release();
+                await markPendingVerification({
+                    leadId,
+                    email,
+                    source,
+                    campaignId,
+                    reason: outcome.reason,
+                    expectedCurrentStatus,
+                });
+                return { verified: false, catchAll: false };
+            }
+
+            zbReservation?.release();
         }
-        if (mxStatus === "TRANSIENT_ERROR") {
-            await markPendingVerification({ leadId, email, source, campaignId, reason: "transient_dns_failure", expectedCurrentStatus });
-            return;
-        }
-        await saveFoundEmail({
+    }
+
+    const mxStatus = await hasValidMxRecord(email);
+    if (mxStatus === "INVALID") {
+        await markEmailNotFound(leadId, expectedCurrentStatus);
+        return { verified: false, catchAll: false };
+    }
+    if (mxStatus === "TRANSIENT_ERROR") {
+        await markPendingVerification({
             leadId,
             email,
             source,
-            verified: false,
-            catchAll: false,
             campaignId,
+            reason: "transient_dns_failure",
             expectedCurrentStatus,
         });
-        return;
+        return { verified: false, catchAll: false };
     }
-
-    const current = await prisma.lead.findUnique({ where: { id: leadId }, select: { enrichmentData: true } });
-    const existing = readEnrichmentData(current?.enrichmentData);
-    const retryState = {
-        retryCount: 0,
-        lastFailureReason: "initial_async_verification",
-        firstFailedAt: new Date().toISOString(),
-        lastAttemptAt: new Date().toISOString(),
-        exhausted: false,
-    };
-
-    const updated = await prisma.lead.updateMany({
-        where: { id: leadId, emailStatus: expectedCurrentStatus },
-        data: {
-            email,
-            emailStatus: EMAIL_STATUS.PENDING_VERIFICATION,
-            emailSource: source,
-            emailVerified: false,
-            emailCatchAll: false,
-            lastEnrichedAt: new Date(),
-            enrichmentData: { ...existing, emailVerification: retryState } as Prisma.InputJsonValue,
-        },
+    await saveFoundEmail({
+        leadId,
+        email,
+        source,
+        verified: false,
+        catchAll: false,
+        campaignId,
+        expectedCurrentStatus,
     });
-
-    if (updated.count > 0) {
-        await emailEnrichmentQueue.add(
-            "verify-retry",
-            { type: "single", leadId },
-            {
-                jobId: `verify-first-${leadId}`,
-                delay: 0,
-                attempts: 1,
-            },
-        );
-    }
+    return { verified: false, catchAll: false };
 }
 
 export async function retryEmailVerification(leadId: string): Promise<void> {
@@ -1007,10 +1492,21 @@ export async function retryEmailVerification(leadId: string): Promise<void> {
             return;
         }
 
-        case "not_configured":
-            const hasMx = await hasValidMxRecord(lead.email);
-            if (!hasMx) {
+        case "not_configured": {
+            const mxStatus = await hasValidMxRecord(lead.email);
+            if (mxStatus === "INVALID") {
                 await markEmailNotFound(leadId, EMAIL_STATUS.PENDING);
+                return;
+            }
+            if (mxStatus === "TRANSIENT_ERROR") {
+                await markPendingVerification({
+                    leadId,
+                    email: lead.email,
+                    source: (lead.emailSource as EmailSource) ?? EMAIL_SOURCE.APOLLO_SEARCH,
+                    campaignId: lead.campaignId,
+                    reason: "transient_dns_failure",
+                    expectedCurrentStatus: EMAIL_STATUS.PENDING,
+                });
                 return;
             }
             await saveFoundEmail({
@@ -1025,6 +1521,24 @@ export async function retryEmailVerification(leadId: string): Promise<void> {
             logger.info({ leadId }, "[email-enrichment] retryEmailVerification: ZB key gone — saved unverified");
             await maybeScheduleGenerate(lead.campaignId);
             return;
+        }
+
+        case "unverified":
+            await saveFoundEmail({
+                leadId,
+                email: lead.email,
+                source: (lead.emailSource as EmailSource) ?? EMAIL_SOURCE.APOLLO_SEARCH,
+                verified: false,
+                catchAll: false,
+                campaignId: lead.campaignId,
+                validationStatus: outcome.status,
+                expectedCurrentStatus: EMAIL_STATUS.PENDING,
+            });
+            logger.info(
+                { leadId, validationStatus: outcome.status },
+                "[email-enrichment] retryEmailVerification: provider did not confirm a valid mailbox",
+            );
+            return;
 
         case "verified":
             await saveFoundEmail({
@@ -1034,6 +1548,10 @@ export async function retryEmailVerification(leadId: string): Promise<void> {
                 verified: outcome.verified,
                 catchAll: outcome.catchAll,
                 campaignId: lead.campaignId,
+                verificationProvider: outcome.provider,
+                verificationAddress: outcome.verified ? lead.email : undefined,
+                verificationAt: outcome.verified ? new Date() : undefined,
+                validationStatus: outcome.verified ? "VALID" : outcome.catchAll ? "CATCH_ALL" : undefined,
                 expectedCurrentStatus: EMAIL_STATUS.PENDING,
             });
             logger.info({ leadId }, "[email-enrichment] retryEmailVerification: verification succeeded on retry — promoted to FOUND");
@@ -1051,12 +1569,16 @@ export interface EmailResolutionContext {
     lead: {
         id: string;
         email: string | null;
+        emailSource?: string | null;
         firstName: string | null;
         lastName: string | null;
+        companyName?: string | null;
         website: string | null;
+        domain?: string | null;
         linkedinUrl: string | null;
         enrichmentData: unknown;
         externalId: string | null;
+        source?: string | null;
         companyId: string | null;
         campaignId: string;
         qualificationScore: number | null;
@@ -1065,36 +1587,46 @@ export interface EmailResolutionContext {
     userId: string;
     /** Check whether an email is blocked (suppression / already in campaign). */
     checkSuppression: (email: string) => Promise<{ blocked: boolean; reason: string }>;
-    /** Pre-resolved Apollo reveal email (batch pre-fetches in bulk). */
+    /** Pre-resolved Apollo reveal email (if already fetched). */
     apolloRevealEmail?: string | null;
-    /** Whether to call Apollo Reveal per-lead (true for single path, false for batch). */
+    /** Whether to call Apollo Reveal per-lead when lead has a valid Apollo ID. */
     shouldCallApolloReveal?: boolean;
     /** Callback when an email is found — batch path uses this for in-flight dedup. */
     onEmailFound?: (email: string) => void;
     /** Whether campaign budget for paid providers is exhausted. */
     budgetExhausted?: boolean;
+    /** In-flight budget tracker to prevent concurrent batch overshoots. */
+    budgetTracker?: CampaignBudgetTracker;
 }
 
-async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void> {
-    const { lead, userId, checkSuppression, onEmailFound, budgetExhausted } = ctx;
-    const leadDomain = extractDomain(lead.enrichmentData, lead.website);
+export async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void> {
+    const { lead, userId, checkSuppression, onEmailFound, budgetTracker } = ctx;
+    const isBudgetExhausted = () =>
+        budgetTracker ? budgetTracker.isExhausted() : Boolean(ctx.budgetExhausted);
 
-    // ── Step 1: Existing email ──
+    let leadDomain = extractDomain(lead.enrichmentData, lead.website, lead.domain);
+
+    // ── Step 1 (Tier 0, $0): Existing email on lead (verify & promote to FOUND) ──
     if (lead.email) {
         const normalised = lead.email.toLowerCase();
         const { blocked } = await checkSuppression(normalised);
 
         if (!blocked) {
             onEmailFound?.(normalised);
-            await resolveAndSaveEmail({
+            const resolvedSource =
+                (lead.emailSource as EmailSource | null | undefined) ??
+                (lead.source === "pdl" ? EMAIL_SOURCE.PDL_SEARCH : EMAIL_SOURCE.APOLLO_SEARCH);
+            const ver = await resolveAndSaveEmail({
                 leadId: lead.id,
                 email: normalised,
-                source: EMAIL_SOURCE.APOLLO_SEARCH,
+                source: resolvedSource,
                 campaignId: lead.campaignId,
                 qualificationScore: lead.qualificationScore,
                 recommendedAction: lead.recommendedAction,
+                budgetTracker,
             });
             await cacheResolvedEmail({
+                userId,
                 companyId: lead.companyId,
                 firstName: lead.firstName,
                 lastName: lead.lastName,
@@ -1102,30 +1634,270 @@ async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void
                 email: normalised,
                 resolution: {
                     email: normalised,
-                    source: EMAIL_SOURCE.APOLLO_SEARCH,
-                    verified: false,
-                    catchAll: false,
+                    source: resolvedSource,
+                    verified: ver.verified,
+                    catchAll: ver.catchAll,
                 },
             });
             return;
         }
     }
 
-    // ── Step 2: Apollo Reveal ──
+    // ── Step 2 (Tier 0/1): Resolve missing website/domain via cached SERP ──
+    if (!leadDomain && !lead.website && lead.companyName) {
+        const discoveredWebsite = await discoverWebsiteViaSerp(lead.companyName);
+        if (discoveredWebsite) {
+            lead.website = discoveredWebsite;
+            leadDomain = extractDomain(lead.enrichmentData, discoveredWebsite);
+            lead.domain = leadDomain;
+            await prisma.lead.update({
+                where: { id: lead.id },
+                data: {
+                    website: discoveredWebsite,
+                    ...(leadDomain ? { domain: leadDomain } : {}),
+                },
+            }).catch(() => null);
+        }
+    }
+
+    // ── Step 3 (Tier 0, $0): Tenant sibling-domain pattern ──
+    if (leadDomain && lead.firstName && lead.lastName) {
+        const siblingEmail = await inferSiblingDomainEmail({
+            userId,
+            companyId: lead.companyId,
+            domain: leadDomain,
+            firstName: lead.firstName,
+            lastName: lead.lastName,
+            currentLeadId: lead.id,
+        });
+
+        if (siblingEmail) {
+            const normalised = siblingEmail.toLowerCase();
+            const { blocked } = await checkSuppression(normalised);
+            if (!blocked) {
+                onEmailFound?.(normalised);
+                logger.info({ leadId: lead.id, domain: leadDomain }, "[email-enrichment] Email inferred from tenant sibling pattern");
+                const ver = await resolveAndSaveEmail({
+                    leadId: lead.id,
+                    email: normalised,
+                    source: EMAIL_SOURCE.SIBLING_PATTERN,
+                    campaignId: lead.campaignId,
+                    qualificationScore: lead.qualificationScore,
+                    recommendedAction: lead.recommendedAction,
+                    budgetTracker,
+                });
+                await cacheResolvedEmail({
+                    userId,
+                    companyId: lead.companyId,
+                    firstName: lead.firstName,
+                    lastName: lead.lastName,
+                    domain: leadDomain,
+                    email: normalised,
+                    resolution: {
+                        email: normalised,
+                        source: EMAIL_SOURCE.SIBLING_PATTERN,
+                        verified: ver.verified,
+                        catchAll: ver.catchAll,
+                    },
+                });
+                return;
+            }
+        }
+    }
+
+    // ── Step 4 (Tier 0, $0): Free Website Email Crawler ──
+    if (lead.website && lead.firstName && lead.lastName) {
+        const discovery = await discoverDomainEmails(lead.website);
+        const match = matchLeadToDiscovery(discovery, lead.firstName, lead.lastName);
+
+        if (match) {
+            const normalised = match.email.toLowerCase();
+            const { blocked } = await checkSuppression(normalised);
+            if (!blocked) {
+                onEmailFound?.(normalised);
+                const source = match.kind === "direct" ? EMAIL_SOURCE.WEBSITE_DIRECT : EMAIL_SOURCE.WEBSITE_PATTERN;
+                logger.info({ leadId: lead.id, kind: match.kind }, "[email-enrichment] Email resolved from company website");
+                const ver = await resolveAndSaveEmail({
+                    leadId: lead.id,
+                    email: normalised,
+                    source,
+                    campaignId: lead.campaignId,
+                    qualificationScore: lead.qualificationScore,
+                    recommendedAction: lead.recommendedAction,
+                    budgetTracker,
+                });
+                await cacheResolvedEmail({
+                    userId,
+                    companyId: lead.companyId,
+                    firstName: lead.firstName,
+                    lastName: lead.lastName,
+                    domain: leadDomain,
+                    email: normalised,
+                    resolution: {
+                        email: normalised,
+                        source,
+                        verified: ver.verified,
+                        catchAll: ver.catchAll,
+                    },
+                });
+                return;
+            }
+        }
+    }
+
+    // ── Step 5 (Tier 0/Sub): LinkedIn hydration (ensure we have names before SERP/paid lookups) ──
+    await hydrateLeadFromLinkedIn(lead);
+    const domain = extractDomain(lead.enrichmentData, lead.website, leadDomain);
+
+    // ── Step 6 (Tier 1, ~$0.001): Public SERP explicit email evidence ──
+    if (domain && (lead.firstName || lead.companyName)) {
+        const serpEmail = await searchSerpEmail(
+            domain,
+            lead.firstName ?? "",
+            lead.lastName ?? "",
+            lead.companyName ?? "",
+        ).catch(() => null);
+
+        if (serpEmail) {
+            const normalised = serpEmail.toLowerCase();
+            const { blocked } = await checkSuppression(normalised);
+            if (!blocked) {
+                onEmailFound?.(normalised);
+                logger.info({ leadId: lead.id, domain }, "[email-enrichment] Email resolved from public SERP evidence");
+                const ver = await resolveAndSaveEmail({
+                    leadId: lead.id,
+                    email: normalised,
+                    source: EMAIL_SOURCE.SERP_SEARCH,
+                    campaignId: lead.campaignId,
+                    qualificationScore: lead.qualificationScore,
+                    recommendedAction: lead.recommendedAction,
+                    budgetTracker,
+                });
+                await cacheResolvedEmail({
+                    userId,
+                    companyId: lead.companyId,
+                    firstName: lead.firstName,
+                    lastName: lead.lastName,
+                    domain,
+                    email: normalised,
+                    resolution: {
+                        email: normalised,
+                        source: EMAIL_SOURCE.SERP_SEARCH,
+                        verified: ver.verified,
+                        catchAll: ver.catchAll,
+                    },
+                });
+                return;
+            }
+        }
+    }
+
+    // ── Step 7 (Tier 2, 3¢): Hunter Email Finder ──
+    if (domain && (lead.firstName || lead.lastName) && !isBudgetExhausted()) {
+        const hunterReservation = budgetTracker ? budgetTracker.tryReserve("HUNTER") : null;
+        const canRunHunter = hunterReservation ? hunterReservation.allowed : true;
+
+        if (canRunHunter) {
+            const hunterResult = await findEmailViaHunter({
+                domain,
+                firstName: lead.firstName ?? "",
+                lastName: lead.lastName ?? "",
+            });
+
+            if (hunterResult) {
+                if (hunterReservation) {
+                    await hunterReservation.commit({ leadId: lead.id, operation: "email_reveal" });
+                } else {
+                    recordEnrichmentCost({
+                        leadId: lead.id,
+                        campaignId: lead.campaignId,
+                        provider: "HUNTER",
+                        operation: "email_reveal",
+                    }).catch(() => null);
+                }
+
+                const normalised = hunterResult.email.toLowerCase();
+                const { blocked } = await checkSuppression(normalised);
+
+                if (!blocked) {
+                    onEmailFound?.(normalised);
+                    let verified = hunterResult.verified;
+                    let catchAll = false;
+                    if (hunterResult.verified) {
+                        await saveFoundEmail({
+                            leadId: lead.id,
+                            email: normalised,
+                            source: EMAIL_SOURCE.HUNTER,
+                            verified: true,
+                            catchAll: false,
+                            campaignId: lead.campaignId,
+                            verificationProvider: "HUNTER",
+                            verificationAddress: normalised,
+                            verificationAt: new Date(),
+                            validationStatus: "VALID",
+                        });
+                    } else {
+                        const ver = await resolveAndSaveEmail({
+                            leadId: lead.id,
+                            email: normalised,
+                            source: EMAIL_SOURCE.HUNTER,
+                            campaignId: lead.campaignId,
+                            qualificationScore: lead.qualificationScore,
+                            recommendedAction: lead.recommendedAction,
+                            budgetTracker,
+                        });
+                        verified = ver.verified;
+                        catchAll = ver.catchAll;
+                    }
+                    await cacheResolvedEmail({
+                        userId,
+                        companyId: lead.companyId,
+                        firstName: lead.firstName,
+                        lastName: lead.lastName,
+                        domain,
+                        email: normalised,
+                        resolution: {
+                            email: normalised,
+                            source: EMAIL_SOURCE.HUNTER,
+                            verified,
+                            catchAll,
+                        },
+                    });
+                    return;
+                }
+            } else {
+                hunterReservation?.release();
+            }
+        }
+    }
+
+    // ── Step 8 (Tier 3a, 5¢): Apollo Reveal — strictly guarded to genuine Apollo person IDs ──
     let revealedEmail: string | undefined;
+    const apolloPersonId = extractApolloPersonId(lead);
 
     if (ctx.apolloRevealEmail) {
         revealedEmail = ctx.apolloRevealEmail;
-    } else if (ctx.shouldCallApolloReveal && lead.externalId && !budgetExhausted) {
-        const revealMap = await revealEmailsViaApollo([lead.externalId]);
-        revealedEmail = revealMap.get(lead.externalId);
-        if (revealedEmail) {
-            recordEnrichmentCost({
-                leadId: lead.id,
-                campaignId: lead.campaignId,
-                provider: "APOLLO_REVEAL",
-                operation: "email_reveal",
-            }).catch(() => null);
+    } else if (ctx.shouldCallApolloReveal !== false && apolloPersonId && !isBudgetExhausted()) {
+        const apolloReservation = budgetTracker ? budgetTracker.tryReserve("APOLLO_REVEAL") : null;
+        const canRunApollo = apolloReservation ? apolloReservation.allowed : true;
+
+        if (canRunApollo) {
+            const revealMap = await revealEmailsViaApollo([apolloPersonId]);
+            revealedEmail = revealMap.get(apolloPersonId);
+            if (revealedEmail) {
+                if (apolloReservation) {
+                    await apolloReservation.commit({ leadId: lead.id, operation: "email_reveal" });
+                } else {
+                    recordEnrichmentCost({
+                        leadId: lead.id,
+                        campaignId: lead.campaignId,
+                        provider: "APOLLO_REVEAL",
+                        operation: "email_reveal",
+                    }).catch(() => null);
+                }
+            } else {
+                apolloReservation?.release();
+            }
         }
     }
 
@@ -1135,149 +1907,48 @@ async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void
 
         if (!blocked) {
             onEmailFound?.(normalised);
-            await resolveAndSaveEmail({
+            const ver = await resolveAndSaveEmail({
                 leadId: lead.id,
                 email: normalised,
                 source: EMAIL_SOURCE.APOLLO_REVEAL,
                 campaignId: lead.campaignId,
                 qualificationScore: lead.qualificationScore,
                 recommendedAction: lead.recommendedAction,
+                budgetTracker,
             });
             await cacheResolvedEmail({
+                userId,
                 companyId: lead.companyId,
                 firstName: lead.firstName,
                 lastName: lead.lastName,
-                domain: leadDomain,
+                domain,
                 email: normalised,
                 resolution: {
                     email: normalised,
                     source: EMAIL_SOURCE.APOLLO_REVEAL,
-                    verified: false,
-                    catchAll: false,
+                    verified: ver.verified,
+                    catchAll: ver.catchAll,
                 },
             });
             return;
         }
     }
 
-    // ── Step 3: Website discovery ──
-    if (lead.website && lead.firstName && lead.lastName) {
-        const discovery = await discoverDomainEmails(lead.website);
-        const match = matchLeadToDiscovery(discovery, lead.firstName, lead.lastName);
-
-        if (match) {
-            const { blocked } = await checkSuppression(match.email);
-            if (!blocked) {
-                onEmailFound?.(match.email);
-                const source = match.kind === "direct" ? EMAIL_SOURCE.WEBSITE_DIRECT : EMAIL_SOURCE.WEBSITE_PATTERN;
-                logger.info({ leadId: lead.id, kind: match.kind }, "[email-enrichment] Email resolved from company website");
-                await resolveAndSaveEmail({
-                    leadId: lead.id,
-                    email: match.email,
-                    source,
-                    campaignId: lead.campaignId,
-                    qualificationScore: lead.qualificationScore,
-                    recommendedAction: lead.recommendedAction,
-                });
-                await cacheResolvedEmail({
-                    companyId: lead.companyId,
-                    firstName: lead.firstName,
-                    lastName: lead.lastName,
-                    domain: leadDomain,
-                    email: match.email,
-                    resolution: {
-                        email: match.email,
-                        source,
-                        verified: false,
-                        catchAll: false,
-                    },
-                });
-                return;
-            }
-        }
-    }
-
-    // ── Step 4: LinkedIn hydration (ensure we have names for Hunter) ──
-    await hydrateLeadFromLinkedIn({
-        id: lead.id,
-        linkedinUrl: lead.linkedinUrl,
-        firstName: lead.firstName,
-        lastName: lead.lastName,
-        campaignId: lead.campaignId,
-    });
-
-    // ── Step 5: Hunter ──
-    const domain = extractDomain(lead.enrichmentData, lead.website);
-
-    if (!domain) {
-        logger.warn({ leadId: lead.id }, "[email-enrichment] No domain resolvable — skipping Hunter");
+    if (!domain && !lead.linkedinUrl) {
+        logger.warn({ leadId: lead.id }, "[email-enrichment] No domain or LinkedIn URL resolvable — marking NOT_FOUND");
         await markEmailNotFound(lead.id, EMAIL_STATUS.PENDING);
         return;
     }
 
-    if (!budgetExhausted) {
-        const hunterFirstName = lead.firstName ?? "";
-        const hunterLastName = lead.lastName ?? "";
-        const hunterResult = await findEmailViaHunter({
-            domain,
-            firstName: hunterFirstName,
-            lastName: hunterLastName,
-        });
-
-        if (hunterResult) {
-            recordEnrichmentCost({
-                leadId: lead.id,
-                campaignId: lead.campaignId,
-                provider: "HUNTER",
-                operation: "email_reveal",
-            }).catch(() => null);
-
-            const normalised = hunterResult.email.toLowerCase();
-            const { blocked } = await checkSuppression(normalised);
-
-            if (!blocked) {
-                onEmailFound?.(normalised);
-                if (hunterResult.verified) {
-                    await saveFoundEmail({
-                        leadId: lead.id,
-                        email: normalised,
-                        source: EMAIL_SOURCE.HUNTER,
-                        verified: true,
-                        catchAll: false,
-                        campaignId: lead.campaignId,
-                    });
-                } else {
-                    await resolveAndSaveEmail({
-                        leadId: lead.id,
-                        email: normalised,
-                        source: EMAIL_SOURCE.HUNTER,
-                        campaignId: lead.campaignId,
-                        qualificationScore: lead.qualificationScore,
-                        recommendedAction: lead.recommendedAction,
-                    });
-                }
-                await cacheResolvedEmail({
-                    companyId: lead.companyId,
-                    firstName: lead.firstName,
-                    lastName: lead.lastName,
-                    domain,
-                    email: normalised,
-                    resolution: {
-                        email: normalised,
-                        source: EMAIL_SOURCE.HUNTER,
-                        verified: hunterResult.verified,
-                        catchAll: false,
-                    },
-                });
-                return;
-            }
-        }
+    // ── Step 9 (Tier 3b, 3–10¢): Person waterfall fallback ──
+    const excludeProviders: string[] = ["pattern_fallback", "crunchbase", "proxycurl", "hunter"];
+    if (isBudgetExhausted()) {
+        excludeProviders.push("apollo", "pdl", "harvestapi");
+    } else if (budgetTracker) {
+        if (!budgetTracker.canAfford("PDL")) excludeProviders.push("pdl");
+        if (!budgetTracker.canAfford("APOLLO")) excludeProviders.push("apollo");
+        if (!budgetTracker.canAfford("HARVESTAPI")) excludeProviders.push("harvestapi");
     }
-
-    // ── Step 6: Person waterfall fallback ──
-    const excludeProviders = budgetExhausted
-        ? ["Apollo", "PDL", "Hunter", "Crunchbase", "ApifyLinkedIn", "Proxycurl"]
-        : undefined;
 
     const waterfallResult = await enrichPersonWaterfall(
         {
@@ -1285,36 +1956,50 @@ async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void
             linkedinUrl: lead.linkedinUrl ?? undefined,
             firstName: lead.firstName ?? undefined,
             lastName: lead.lastName ?? undefined,
-            domain,
+            domain: domain ?? undefined,
         },
         {
             excludeProviders,
             onProviderSuccess: (providerName) => {
-                recordEnrichmentCost({
-                    leadId: lead.id,
-                    campaignId: lead.campaignId,
-                    provider: providerName.toUpperCase(),
-                    operation: "person_enrichment",
-                }).catch(() => null);
+                const reservation = budgetTracker
+                    ? budgetTracker.tryReserve(providerName.toUpperCase())
+                    : null;
+                if (reservation?.allowed) {
+                    reservation.commit({ leadId: lead.id, operation: "person_enrichment" }).catch(() => null);
+                } else if (!budgetTracker) {
+                    recordEnrichmentCost({
+                        leadId: lead.id,
+                        campaignId: lead.campaignId,
+                        provider: providerName.toUpperCase(),
+                        operation: "person_enrichment",
+                    }).catch(() => null);
+                }
             },
         },
     );
 
-    if (waterfallResult?.email) {
+    const waterfallEmailSource = waterfallResult?.providerMap?.email?.source;
+    if (
+        waterfallResult?.email &&
+        waterfallEmailSource !== "pattern_fallback" &&
+        waterfallEmailSource !== "pattern"
+    ) {
         const normalised = waterfallResult.email.toLowerCase();
         const { blocked } = await checkSuppression(normalised);
 
         if (!blocked) {
             onEmailFound?.(normalised);
-            await resolveAndSaveEmail({
+            const ver = await resolveAndSaveEmail({
                 leadId: lead.id,
                 email: normalised,
                 source: EMAIL_SOURCE.WATERFALL,
                 campaignId: lead.campaignId,
                 qualificationScore: lead.qualificationScore,
                 recommendedAction: lead.recommendedAction,
+                budgetTracker,
             });
             await cacheResolvedEmail({
+                userId,
                 companyId: lead.companyId,
                 firstName: lead.firstName,
                 lastName: lead.lastName,
@@ -1323,15 +2008,15 @@ async function resolveEmailForOneLead(ctx: EmailResolutionContext): Promise<void
                 resolution: {
                     email: normalised,
                     source: EMAIL_SOURCE.WATERFALL,
-                    verified: false,
-                    catchAll: false,
+                    verified: ver.verified,
+                    catchAll: ver.catchAll,
                 },
             });
             return;
         }
     }
 
-    // ── Step 7: Exhausted ──
+    // ── Step 10: Exhausted ──
     await markEmailNotFound(lead.id, EMAIL_STATUS.PENDING);
     logger.info({ leadId: lead.id }, "[email-enrichment] Enrichment exhausted — marked NOT_FOUND");
 }
@@ -1345,14 +2030,17 @@ export async function runEmailEnrichmentAgent(leadId: string): Promise<void> {
             id: true,
             campaignId: true,
             email: true,
+            emailSource: true,
             emailStatus: true,
             firstName: true,
             lastName: true,
             companyName: true,
             website: true,
+            domain: true,
             linkedinUrl: true,
             enrichmentData: true,
             externalId: true,
+            source: true,
             companyId: true,
             recommendedAction: true,
             qualificationScore: true,
@@ -1380,7 +2068,11 @@ export async function runEmailEnrichmentAgent(leadId: string): Promise<void> {
     const shouldProcess = await prisma.$transaction(async (tx) => {
         try {
             const locked = await acquireLeadLock(tx, leadId);
-            if (locked.emailStatus !== EMAIL_STATUS.NOT_ATTEMPTED) {
+            if (
+                locked.emailStatus !== EMAIL_STATUS.NOT_ATTEMPTED &&
+                locked.emailStatus !== EMAIL_STATUS.PENDING &&
+                locked.emailStatus !== EMAIL_STATUS.NOT_FOUND
+            ) {
                 return false;
             }
             await tx.lead.update({
@@ -1449,11 +2141,16 @@ export async function runEmailEnrichmentAgent(leadId: string): Promise<void> {
             leadId,
             email: cachedResult.email,
             source: EMAIL_SOURCE.CAMPAIGN_CACHE,
-            verified: true,
+            verified: cachedResult.verified,
             catchAll: cachedResult.catchAll,
             campaignId: lead.campaignId,
+            verificationProvider: cachedResult.verificationProvider as EmailVerificationProvider | undefined,
+            verificationAddress: cachedResult.verificationAddress,
+            verificationAt: cachedResult.verificationAt,
+            validationStatus: cachedResult.validationStatus,
         });
         await cacheResolvedEmail({
+            userId,
             companyId: lead.companyId,
             firstName: lead.firstName,
             lastName: lead.lastName,
@@ -1462,14 +2159,19 @@ export async function runEmailEnrichmentAgent(leadId: string): Promise<void> {
             resolution: {
                 email: cachedResult.email,
                 source: EMAIL_SOURCE.CAMPAIGN_CACHE,
-                verified: true,
+                verified: cachedResult.verified,
                 catchAll: cachedResult.catchAll,
+                verificationAddress: cachedResult.verificationAddress,
+                verificationAt: cachedResult.verificationAt,
+                verificationProvider: cachedResult.verificationProvider,
+                validationStatus: cachedResult.validationStatus,
             },
         });
         return;
     }
 
     const cachedResolution = await maybeResolveFromEnrichmentCache({
+        userId,
         companyId: lead.companyId,
         firstName: lead.firstName,
         lastName: lead.lastName,
@@ -1486,19 +2188,24 @@ export async function runEmailEnrichmentAgent(leadId: string): Promise<void> {
             verified: cachedResolution.verified,
             catchAll: cachedResolution.catchAll,
             campaignId: lead.campaignId,
+            verificationProvider: cachedResolution.verificationProvider as EmailVerificationProvider | undefined,
+            verificationAddress: cachedResolution.verificationAddress,
+            verificationAt: cachedResolution.verificationAt,
+            validationStatus: cachedResolution.validationStatus as EmailVerificationStatus | undefined,
         });
         return;
     }
 
     // ── Delegate to shared email resolution core ──
-    const budgetExhausted = await isCampaignBudgetExhausted(lead.campaignId);
+    const budgetTracker = await CampaignBudgetTracker.forCampaign(lead.campaignId);
 
     await resolveEmailForOneLead({
         lead,
         userId,
         checkSuppression: (email) => isEmailBlockedForCampaign(email, lead.campaignId, userId),
         shouldCallApolloReveal: true,
-        budgetExhausted,
+        budgetExhausted: budgetTracker.isExhausted(),
+        budgetTracker,
     });
 }
 
@@ -1515,13 +2222,17 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
             id: true,
             campaignId: true,
             email: true,
+            emailSource: true,
             emailStatus: true,
             firstName: true,
             lastName: true,
+            companyName: true,
             website: true,
+            domain: true,
             linkedinUrl: true,
             enrichmentData: true,
             externalId: true,
+            source: true,
             companyId: true,
             recommendedAction: true,
             qualificationScore: true,
@@ -1562,6 +2273,40 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
         lead.emailStatus = EMAIL_STATUS.PENDING;
     }
 
+    // Resolve missing websites/domains via cached SERP lookup (deduplicated per company name)
+    const websiteLookupByCompany = new Map<string, Promise<string | null>>();
+    const websiteResolveLimit = pLimit(4);
+
+    await Promise.all(
+        claimedLeads.map(lead =>
+            websiteResolveLimit(async () => {
+                const existingDomain = extractDomain(lead.enrichmentData, lead.website, lead.domain);
+                if (existingDomain || lead.website || !lead.companyName?.trim()) return;
+
+                const companyKey = lead.companyName.trim().toLowerCase();
+                let lookupPromise = websiteLookupByCompany.get(companyKey);
+                if (!lookupPromise) {
+                    lookupPromise = discoverWebsiteViaSerp(lead.companyName.trim());
+                    websiteLookupByCompany.set(companyKey, lookupPromise);
+                }
+
+                const discoveredWebsite = await lookupPromise;
+                if (discoveredWebsite) {
+                    lead.website = discoveredWebsite;
+                    const resolvedDomain = extractDomain(lead.enrichmentData, discoveredWebsite);
+                    lead.domain = resolvedDomain;
+                    await prisma.lead.update({
+                        where: { id: lead.id },
+                        data: {
+                            website: discoveredWebsite,
+                            ...(resolvedDomain ? { domain: resolvedDomain } : {}),
+                        },
+                    }).catch(() => null);
+                }
+            }),
+        ),
+    );
+
     const userIds = [...new Set(claimedLeads.map(l => l.campaign.createdById))];
     const suppressions = await prisma.suppression.findMany({
         where: { userId: { in: userIds } },
@@ -1583,7 +2328,7 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
     const suppressedLeadIds: string[] = [];
 
     for (const lead of claimedLeads) {
-        const leadDomain = extractDomain(lead.enrichmentData, lead.website);
+        const leadDomain = extractDomain(lead.enrichmentData, lead.website, lead.domain);
         const userId = lead.campaign.createdById;
         const sets = suppressionMap.get(userId);
 
@@ -1616,6 +2361,9 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
     await Promise.all(
         activeLeads.map(lead =>
             cacheLimit(async () => {
+                // If lead already has an unverified discovery email, let resolveEmailForOneLead Step 1 verify it
+                if (lead.email) return;
+
                 const userId = lead.campaign.createdById;
                 const cachedResult = await crossCampaignEmailCache({
                     companyId: lead.companyId,
@@ -1631,16 +2379,21 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
                         leadId: lead.id,
                         email: cachedResult.email,
                         source: EMAIL_SOURCE.CAMPAIGN_CACHE,
-                        verified: true,
+                        verified: cachedResult.verified,
                         catchAll: cachedResult.catchAll,
                         campaignId: lead.campaignId,
+                        verificationProvider: cachedResult.verificationProvider as EmailVerificationProvider | undefined,
+                        verificationAddress: cachedResult.verificationAddress,
+                        verificationAt: cachedResult.verificationAt,
+                        validationStatus: cachedResult.validationStatus,
                     });
                     cacheResolved.add(lead.id);
                     return;
                 }
 
-                const leadDomain = extractDomain(lead.enrichmentData, lead.website);
+                const leadDomain = extractDomain(lead.enrichmentData, lead.website, lead.domain);
                 const cachedResolution = await maybeResolveFromEnrichmentCache({
+                    userId,
                     companyId: lead.companyId,
                     firstName: lead.firstName,
                     lastName: lead.lastName,
@@ -1657,6 +2410,10 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
                         verified: cachedResolution.verified,
                         catchAll: cachedResolution.catchAll,
                         campaignId: lead.campaignId,
+                        verificationProvider: cachedResolution.verificationProvider as EmailVerificationProvider | undefined,
+                        verificationAddress: cachedResolution.verificationAddress,
+                        verificationAt: cachedResolution.verificationAt,
+                        validationStatus: cachedResolution.validationStatus as EmailVerificationStatus | undefined,
                     });
                     cacheResolved.add(lead.id);
                     return;
@@ -1687,66 +2444,28 @@ export async function runBatchEmailEnrichmentAgent(leadIds: string[]): Promise<v
         existingEmailByCampaign.get(row.campaignId)!.add(row.email.toLowerCase());
     }
 
-    // Check budget once per campaign for the batch
-    const budgetCheckCache = new Map<string, boolean>();
-    async function getBudgetExhausted(cId: string): Promise<boolean> {
-        if (budgetCheckCache.has(cId)) return budgetCheckCache.get(cId)!;
-        const exhausted = await isCampaignBudgetExhausted(cId);
-        budgetCheckCache.set(cId, exhausted);
-        return exhausted;
-    }
-
-    const apolloLeadsEligible: typeof remainingLeads = [];
-    for (const lead of remainingLeads) {
-        if (lead.externalId && !(await getBudgetExhausted(lead.campaignId))) {
-            apolloLeadsEligible.push(lead);
-        }
-    }
-
-    const apolloIdChunks: string[][] = [];
-
-    for (let i = 0; i < apolloLeadsEligible.length; i += APOLLO_BULK_MATCH_SIZE) {
-        apolloIdChunks.push(
-            apolloLeadsEligible.slice(i, i + APOLLO_BULK_MATCH_SIZE).map(l => l.externalId!),
-        );
-    }
-
-    const apolloEmailMap = new Map<string, string>();
-
-    const apolloLimit = pLimit(3);
-    const chunkResults = await Promise.all(
-        apolloIdChunks.map(chunk => apolloLimit(() => revealEmailsViaApollo(chunk))),
+    // Build one synchronous in-flight budget tracker per campaign in the batch
+    const budgetTrackers = new Map<string, CampaignBudgetTracker>();
+    await Promise.all(
+        campaignIds.map(async (cId) => {
+            const tracker = await CampaignBudgetTracker.forCampaign(cId);
+            budgetTrackers.set(cId, tracker);
+        }),
     );
-    for (const chunkResult of chunkResults) {
-        for (const [id, email] of chunkResult) apolloEmailMap.set(id, email);
-    }
-
-    // Record Apollo Reveal cost for every lead that got a revealed email
-    for (const lead of apolloLeadsEligible) {
-        if (lead.externalId && apolloEmailMap.has(lead.externalId)) {
-            recordEnrichmentCost({
-                leadId: lead.id,
-                campaignId: lead.campaignId,
-                provider: "APOLLO_REVEAL",
-                operation: "email_reveal",
-            }).catch(() => null);
-        }
-    }
 
     async function processOneLead(lead: (typeof remainingLeads)[0]): Promise<void> {
         const leadUserId = lead.campaign.createdById;
+        const budgetTracker = budgetTrackers.get(lead.campaignId);
         try {
-            const budgetExhausted = await getBudgetExhausted(lead.campaignId);
-
             await resolveEmailForOneLead({
                 lead,
                 userId: leadUserId,
                 checkSuppression: (email) =>
                     Promise.resolve(isBlockedByMap(email, leadUserId, suppressionMap, existingEmailByCampaign, lead.campaignId)),
-                apolloRevealEmail: lead.externalId ? apolloEmailMap.get(lead.externalId) ?? null : null,
-                shouldCallApolloReveal: false,  // batch pre-fetches Apollo in bulk above
+                shouldCallApolloReveal: true,
                 onEmailFound: (email) => registerFoundEmail(email, lead.campaignId, existingEmailByCampaign),
-                budgetExhausted,
+                budgetExhausted: budgetTracker ? budgetTracker.isExhausted() : false,
+                budgetTracker,
             });
         } catch (err) {
             logger.warn({ err, leadId: lead.id }, "[email-enrichment] Batch: lead failed — resetting to NOT_ATTEMPTED");

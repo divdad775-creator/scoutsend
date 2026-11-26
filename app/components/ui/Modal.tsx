@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 type ModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -23,27 +23,23 @@ interface SheetModalProps {
 export function SheetModal({ isOpen, onClose, title, size = "md", children, labelId }: SheetModalProps) {
     const dialogRef = useRef<HTMLDialogElement>(null);
     const [visible, setVisible] = useState(false);
+    const generatedId = useId();
+    const resolvedLabelId = labelId || (title ? generatedId : undefined);
 
     useEffect(() => {
         const dialog = dialogRef.current;
         if (!dialog) return;
         if (isOpen) {
-            dialog.showModal();
+            if (!dialog.open) dialog.showModal();
             requestAnimationFrame(() => setVisible(true));
         } else {
             setVisible(false);
-            const timer = setTimeout(() => dialog.close(), 300);
+            const timer = setTimeout(() => {
+                if (dialog.open) dialog.close();
+            }, 300);
             return () => clearTimeout(timer);
         }
     }, [isOpen]);
-
-    useEffect(() => {
-        function handleKeyDown(e: KeyboardEvent) {
-            if (e.key === "Escape") onClose();
-        }
-        if (isOpen) window.addEventListener("keydown", handleKeyDown);
-        return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [isOpen, onClose]);
 
     function handleCancel(e: React.SyntheticEvent) {
         e.preventDefault();
@@ -54,7 +50,7 @@ export function SheetModal({ isOpen, onClose, title, size = "md", children, labe
         <dialog
             ref={dialogRef}
             onCancel={handleCancel}
-            aria-labelledby={labelId}
+            aria-labelledby={resolvedLabelId}
             aria-modal="true"
             className="sheet-panel"
         >
@@ -77,7 +73,7 @@ export function SheetModal({ isOpen, onClose, title, size = "md", children, labe
             >
                 {title && (
                     <div className="flex items-center justify-between px-6 py-5 border-b border-[var(--glass-border)] flex-shrink-0">
-                        <h2 id={labelId} className="text-sm font-semibold font-display text-[var(--text-primary)]">
+                        <h2 id={resolvedLabelId} className="text-sm font-semibold font-display text-[var(--text-primary)]">
                             {title}
                         </h2>
                         <button

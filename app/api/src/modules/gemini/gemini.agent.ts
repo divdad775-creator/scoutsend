@@ -7,11 +7,21 @@ import { callGemini, extractJSON, MODELS } from "./gemini.client";
 import { BreakdownScores, LEAD_SCORING_SYSTEM_PROMPT, runBatchLeadScoringAgent } from "./lead-scoring.agent";
 import { logger } from "../../lib/logger";
 import { enqueueEnrichmentBatches, enqueueEmailRevealForQualifiedLeads } from "./email-enrichment.queue";
-import { EMAIL_SOURCE, EMAIL_STATUS, runBatchEmailEnrichmentAgent } from "./email-enrichment.agent";
+import { EMAIL_SOURCE, EMAIL_STATUS, runBatchEmailEnrichmentAgent, verifyEnrichmentBarrier } from "./email-enrichment.agent";
 import { emitCampaignEvent } from "../../lib/campaign-events";
 import { initializeLeadSequence } from "./linkedin-outreach.agent";
 import { assertPauseGuard } from "./orchestration.graph";
 import { ApiKeyVault } from "../../lib/key-manager";
+import { serperSearch } from "../../lib/serper";
+import { discoverProspects } from "../../lib/discovery";
+import type { DiscoveryProspect, DiscoverySignalItem } from "../../lib/discovery";
+import { upsertCompany } from "../../lib/company/company.upsert";
+import {
+  buildApolloApiSearchUrl,
+  sanitizeApolloLastName,
+  normalizeApolloApiSearchResponse,
+} from "./discoveryLib/Apollo.provider";
+import { getCampaignEnrichmentSpend } from "../leads/enrichment-cost.service";
 
 const APOLLO_FETCH_MULTIPLIER = 3;
 const APOLLO_MAX_PER_PAGE = 100;
@@ -119,6 +129,7 @@ interface ApolloContact {
   id: string;
   first_name?: string;
   last_name?: string;
+  last_name_obfuscated?: string;
   email?: string;
   title?: string;
   linkedin_url?: string;
@@ -127,6 +138,9 @@ interface ApolloContact {
     website_url?: string;
     primary_domain?: string;
   };
+  _source?: string;
+  _sourceId?: string;
+  _signals?: DiscoverySignalItem[];
 }
 
 export interface ApolloFilters {
@@ -140,6 +154,7 @@ export interface ApolloFilters {
 
 interface ApolloPeopleResponse {
   people?: ApolloContact[];
+  total_entries?: number;
   pagination?: {
     page: number;
     per_page: number;
@@ -180,6 +195,7 @@ interface ResearchScoringResult {
 interface ScoredLead {
   companyName: string;
   website?: string;
+  domain?: string | null;
   linkedinUrl?: string;
   firstName?: string;
   lastName?: string;
@@ -198,6 +214,8 @@ interface ScoredLead {
     explanation: string;
   }>;
   apolloId: string;
+  source: string;
+  rawSourceId: string;
 }
 
 interface DeduplicationSets {
@@ -211,6 +229,7 @@ export function assertEnv(): void {
   const hasApollo = Boolean(
     process.env.APOLLO_API_KEY || process.env.APOLLO_API_KEYS
   );
+  const hasPDL = Boolean(process.env.PDL_API_KEY);
   const hasGemini = Boolean(process.env.GEMINI_API_KEY);
   const hasPlaces = Boolean(
     process.env.GOOGLE_PLACES_API_KEY ||
@@ -222,7 +241,10 @@ export function assertEnv(): void {
 
   const missing: string[] = [];
 
-  if (!hasApollo) missing.push("APOLLO_API_KEY(S)");
+  // At least one discovery provider (Serper, Apollo, or PDL) is required.
+  if (!hasApollo && !hasPDL && !hasSerper) {
+    missing.push("SERPER_API_KEY(S), APOLLO_API_KEY(S), or PDL_API_KEY (at least one discovery provider)");
+  }
   if (!hasGemini) missing.push("GEMINI_API_KEY");
   if (!hasPlaces) missing.push("GOOGLE_PLACES_API_KEY(S)");
   if (!hasSerper) missing.push("SERPER_API_KEY(S)");
@@ -463,14 +485,31 @@ async function callApolloApi(
     };
 
     const pageContacts = await fetchApolloPage(body, page);
+    const normalizedPage = normalizeApolloApiSearchResponse(pageContacts, perPage);
 
-    if (totalPages === null && pageContacts.pagination) {
-      totalPages = pageContacts.pagination.total_pages ?? null;
+    if (totalPages === null && normalizedPage.totalPages !== null) {
+      totalPages = normalizedPage.totalPages;
     }
 
-    allContacts.push(...(pageContacts.people ?? []));
+    const sanitizedPeople: ApolloContact[] = normalizedPage.people.map((p) => ({
+      id: p.id,
+      first_name: p.first_name ?? undefined,
+      last_name: p.last_name ?? undefined,
+      email: p.email ?? undefined,
+      title: p.title ?? undefined,
+      linkedin_url: p.linkedin_url ?? undefined,
+      organization: p.organization
+        ? {
+          name: p.organization.name ?? undefined,
+          website_url: p.organization.website_url ?? undefined,
+          primary_domain: p.organization.primary_domain ?? undefined,
+        }
+        : undefined,
+    }));
 
-    if ((pageContacts.people ?? []).length < perPage) break;
+    allContacts.push(...sanitizedPeople);
+
+    if (sanitizedPeople.length < perPage) break;
 
     page++;
   }
@@ -486,14 +525,9 @@ async function fetchApolloPage(
 
   let apolloKey: string;
 
-  try {
-    apolloKey = await apolloResearchVault.acquireKey();
-  } catch {
-    return {
-      people: [],
-      pagination: undefined,
-    };
-  }
+  apolloKey = await apolloResearchVault.acquireKey("search");
+
+  const requestUrl = buildApolloApiSearchUrl(body);
 
   for (
     let attempt = 1;
@@ -504,7 +538,7 @@ async function fetchApolloPage(
 
     try {
       res = await fetch(
-        "https://api.apollo.io/api/v1/mixed_people/search",
+        requestUrl,
         {
           method: "POST",
           headers: {
@@ -567,12 +601,13 @@ async function fetchApolloPage(
       if (res.status === 429) {
         await apolloResearchVault.reportFailure(
           apolloKey,
-          429
+          429,
+          "search"
         );
 
         try {
           apolloKey =
-            await apolloResearchVault.acquireKey();
+            await apolloResearchVault.acquireKey("search");
         } catch { }
 
         throw new Error(
@@ -594,12 +629,13 @@ async function fetchApolloPage(
     ) {
       await apolloResearchVault.reportFailure(
         apolloKey,
-        res.status
+        res.status,
+        "search"
       );
 
       try {
         apolloKey =
-          await apolloResearchVault.acquireKey();
+          await apolloResearchVault.acquireKey("search");
         continue;
       } catch {
         throw new Error(
@@ -660,7 +696,7 @@ async function fetchApolloPage(
   );
 }
 
-async function searchApollo(params: {
+export async function searchApollo(params: {
   icpDescription: string;
   targetIndustry?: string;
   targetRegion?: string;
@@ -882,14 +918,23 @@ async function enrichWithGooglePlaces(
       return null;
     }
 
+    if (data.status === "INVALID_REQUEST") {
+      return null;
+    }
+
     if (
       data.status === "REQUEST_DENIED" ||
-      data.status === "INVALID_REQUEST"
+      data.status === "OVER_QUERY_LIMIT"
     ) {
-      throw new QuotaExhaustedError(
-        "Google Places",
-        res.status
+      await placesVault.reportFailure(
+        placesKey,
+        data.status === "OVER_QUERY_LIMIT" ? 429 : 403
       );
+      logger.warn(
+        { status: data.status, companyName },
+        "[research.agent] Google Places key denied or rate-limited — marking key unavailable and continuing without Places data"
+      );
+      return null;
     }
 
     const results = data.results ?? [];
@@ -965,72 +1010,18 @@ async function searchWeb(
   }
 
   return limiters.serper(async () => {
-    let res: Response;
+    if (!query.trim()) return [];
 
+    let results: SerperResult[];
     try {
-      res = await fetch("https://google.serper.dev/search", {
-        method: "POST",
-        headers: {
-          "X-API-KEY": process.env.SERPER_API_KEY!,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          q: query,
-          num: 10,
-        }),
-        signal: AbortSignal.timeout(
-          EXTERNAL_FETCH_TIMEOUT_MS
-        ),
-      });
+      results = await serperSearch(query, "search", 10);
     } catch (err) {
       logger.warn(
         { err, query },
-        "[research.agent] Serper network error — skipping query"
+        "[research.agent] Serper search failed — skipping query"
       );
-
       return [];
     }
-
-    if (res.status === 401 || res.status === 403) {
-      throw new QuotaExhaustedError(
-        "Serper",
-        res.status
-      );
-    }
-
-    if (res.status === 429) {
-      throw new QuotaExhaustedError(
-        "Serper",
-        429
-      );
-    }
-
-    if (!res.ok) {
-      logger.warn(
-        {
-          status: res.status,
-          query,
-        },
-        "[research.agent] Serper non-ok — skipping query"
-      );
-
-      return [];
-    }
-
-    let data: {
-      organic?: SerperResult[];
-    };
-
-    try {
-      data =
-        (await res.json()) as {
-          organic?: SerperResult[];
-        };
-    } catch {
-      return [];
-    }
-
-    const results = data.organic ?? [];
 
     try {
       await redis.setex(
@@ -1140,8 +1131,8 @@ ${companyWebResults
             0,
             2000
           )}\n\nParse error: ${firstParseErr instanceof Error
-              ? firstParseErr.message
-              : String(firstParseErr)
+            ? firstParseErr.message
+            : String(firstParseErr)
             }\n\nReturn the corrected JSON object only.`,
           metadata: {
             campaignId,
@@ -1188,9 +1179,39 @@ ${companyWebResults
     .filter(Boolean)
     .join(" — ");
 
+  const resolvedWebsite =
+    contact.organization?.website_url ?? placeData?.website;
+  const resolvedDomain =
+    contact.organization?.primary_domain?.toLowerCase() ??
+    extractDomain(resolvedWebsite) ??
+    (contact.email ? contact.email.split("@")[1]?.toLowerCase() ?? null : null);
+  const resolvedSource = contact._source ?? "apollo";
+  const rawSourceId = contact._sourceId ?? contact.id;
+  const isApolloSource =
+    resolvedSource === "apollo" || resolvedSource === "apollo_search";
+  const cleanApolloPersonId = isApolloSource
+    ? rawSourceId.replace(/^apollo:/i, "")
+    : undefined;
+
+  const preDiscoveredSignals = (contact._signals ?? []).map((s) => ({
+    type: s.type,
+    value: s.value,
+    confidence: s.confidence,
+    source: s.source ?? resolvedSource,
+    explanation: s.explanation,
+  }));
+
+  const scoredSignals = scored.signals.map((s) => ({
+    ...s,
+    source: placeData
+      ? "google-places+serper"
+      : "serper",
+  }));
+
   return {
     companyName,
-    website: contact.organization?.website_url,
+    website: resolvedWebsite,
+    domain: resolvedDomain,
     linkedinUrl: contact.linkedin_url,
     firstName: contact.first_name,
     lastName: contact.last_name,
@@ -1201,21 +1222,19 @@ ${companyWebResults
     breakdownScores: scored.breakdownScores,
     recommendedAction: scored.recommendedAction,
     enrichmentData: {
-      apolloId: contact.id,
-      domain:
-        contact.organization?.primary_domain,
+      ...(cleanApolloPersonId ? { apolloId: cleanApolloPersonId } : {}),
+      discoverySource: resolvedSource,
+      externalId: contact.id,
+      domain: resolvedDomain,
       googlePlaces: placeData,
       webSignals: companyWebResults.slice(0, 5),
       icpMarketContext:
         icpWebContext.slice(0, 3),
     },
-    signals: scored.signals.map((s) => ({
-      ...s,
-      source: placeData
-        ? "google-places+serper"
-        : "serper",
-    })),
+    signals: [...preDiscoveredSignals, ...scoredSignals],
     apolloId: contact.id,
+    source: resolvedSource,
+    rawSourceId,
   };
 }
 
@@ -1293,11 +1312,13 @@ async function loadDeduplicationSets(
     );
 
   const existingExternalIdsInCampaign =
-    new Set(
-      existingLeads
-        .map((l) => l.externalId)
-        .filter(Boolean) as string[]
-    );
+    new Set<string>();
+  for (const l of existingLeads) {
+    if (l.externalId) {
+      existingExternalIdsInCampaign.add(l.externalId);
+      existingExternalIdsInCampaign.add(l.externalId.replace(/^apollo:/i, ""));
+    }
+  }
 
   return {
     suppressedEmails,
@@ -1380,7 +1401,11 @@ function isDuplicate(
   if (
     sets.existingExternalIdsInCampaign.has(
       apolloId
-    )
+    ) ||
+    (contact._sourceId &&
+      sets.existingExternalIdsInCampaign.has(
+        contact._sourceId
+      ))
   ) {
     return {
       duplicate: true,
@@ -1394,7 +1419,44 @@ function isDuplicate(
   };
 }
 
-export async function runResearchAgent(
+/**
+ * Map a DiscoveryProspect (from the multi-provider discovery layer)
+ * back to the ApolloContact shape that the downstream deduplication,
+ * scoring, and lead-creation pipeline expects.
+ */
+function prospectToApolloContact(
+  prospect: DiscoveryProspect
+): ApolloContact {
+  return {
+    id: prospect.id,
+    first_name: prospect.first_name,
+    last_name: prospect.last_name,
+    email: prospect.email,
+    title: prospect.title,
+    linkedin_url: prospect.linkedin_url,
+    organization: prospect.organization
+      ? {
+        name: prospect.organization.name,
+        website_url:
+          prospect.organization.website_url,
+        primary_domain:
+          prospect.organization
+            .primary_domain,
+      }
+      : undefined,
+    _source: prospect._source,
+    _sourceId: prospect._sourceId,
+    _signals: prospect._signals,
+  };
+}
+
+/**
+ * Prospect discovery & enrichment agent.
+ * Renamed from `runResearchAgent` to disambiguate from the drawer
+ * intelligence agent (research.agent.ts) and the lead research card
+ * agent (lead-research.agent.ts).
+ */
+export async function runProspectResearchAgent(
   campaignId: string,
   leadId?: string
 ): Promise<void> {
@@ -1780,11 +1842,23 @@ export async function runResearchAgent(
 
   const apolloLimit = Math.min(
     Math.max(
-      150,
-      campaign.dailySendLimit * 4
+      25,
+      campaign.dailySendLimit * APOLLO_FETCH_MULTIPLIER
     ),
     APOLLO_MAX_TOTAL_CONTACTS
   );
+
+  let remainingDiscoveryBudgetCents: number | null = null;
+  if (
+    campaign.enrichmentBudgetCents != null &&
+    campaign.enrichmentBudgetCents > 0
+  ) {
+    const spentSoFar = await getCampaignEnrichmentSpend(campaignId);
+    remainingDiscoveryBudgetCents = Math.max(
+      0,
+      campaign.enrichmentBudgetCents - spentSoFar
+    );
+  }
 
   const icpWebQuery =
     `${campaign.icpDescription} companies ${campaign.targetRegion ?? ""
@@ -1797,7 +1871,7 @@ export async function runResearchAgent(
     jobName: "run-research",
     label: "Research Agent",
     detail:
-      "Searching Apollo & ICP context…",
+      "Searching providers & ICP context…",
     progress: 0,
   });
 
@@ -1805,49 +1879,85 @@ export async function runResearchAgent(
   let icpWebResults: SerperResult[];
 
   try {
-    [
-      apolloContacts,
-      icpWebResults,
-    ] = await Promise.race([
-      Promise.all([
-        searchApollo({
-          icpDescription:
-            campaign.icpDescription,
-          targetIndustry:
-            campaign.targetIndustry ??
-            undefined,
-          targetRegion:
-            campaign.targetRegion ??
-            undefined,
-          limit: apolloLimit,
-        }),
-        searchWeb(
-          icpWebQuery,
-          limiters
+    // ── Staged, cost-aware multi-provider discovery ─────────────
+    // Stage 1 runs low-cost sources (SERP X-Ray, SERP Signals +
+    // Company->Person pivot, Unipile if connected) and stops early
+    // if the candidate pool already covers `apolloLimit`.
+    // Stage 2 (Apollo / PDL) only runs to fill any remaining shortfall.
+    const [discoveryResult, webResults] =
+      await Promise.race([
+        Promise.all([
+          discoverProspects({
+            icpDescription:
+              campaign.icpDescription,
+            targetIndustry:
+              campaign.targetIndustry ??
+              undefined,
+            targetRegion:
+              campaign.targetRegion ??
+              undefined,
+            limit: apolloLimit,
+            oversampleMultiplier: 1.5,
+            targetQualifiedContactable: Math.max(
+              10,
+              campaign.dailySendLimit * 2
+            ),
+            campaignId,
+            linkedInAccountId:
+              campaign.linkedInAccountId,
+            enrichmentBudgetCents:
+              remainingDiscoveryBudgetCents,
+          }),
+          searchWeb(
+            icpWebQuery,
+            limiters
+          ),
+        ]),
+        new Promise<never>(
+          (_, reject) =>
+            setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    `[research.agent] discovery+searchWeb timed out after ${APOLLO_SEARCH_TIMEOUT_MS /
+                    1000
+                    }s — check provider API health`
+                  )
+                ),
+              APOLLO_SEARCH_TIMEOUT_MS
+            )
         ),
-      ]),
-      new Promise<never>(
-        (_, reject) =>
-          setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `[research.agent] searchApollo+searchWeb timed out after ${APOLLO_SEARCH_TIMEOUT_MS /
-                  1000
-                  }s — check Gemini/Apollo API health`
-                )
-              ),
-            APOLLO_SEARCH_TIMEOUT_MS
-          )
-      ),
-    ]);
+      ]);
+
+    icpWebResults = webResults;
+
+    // Map DiscoveryProspect[] → ApolloContact[] so the downstream
+    // dedup, scoring, and lead-creation pipeline works unchanged.
+    apolloContacts =
+      discoveryResult.prospects.map(
+        prospectToApolloContact
+      );
+
+    if (
+      discoveryResult.failedProviders
+        .length > 0
+    ) {
+      logger.warn(
+        {
+          failed:
+            discoveryResult.failedProviders,
+          campaignId,
+        },
+        "[research.agent] Some discovery providers failed — results are partial"
+      );
+    }
   } catch (err) {
     logger.error(
       {
         err,
         campaignId,
       },
-      "[research.agent] Initial Apollo/web search failed"
+      "[research.agent] Initial discovery/web search failed"
     );
 
     throw err;
@@ -1855,7 +1965,7 @@ export async function runResearchAgent(
 
   logger.info(
     { count: apolloContacts.length },
-    "[research.agent] Apollo returned contacts"
+    "[research.agent] Discovery returned contacts"
   );
 
   logger.info(
@@ -1868,7 +1978,7 @@ export async function runResearchAgent(
     type: "progress",
     jobName: "run-research",
     label: "Research Agent",
-    detail: `Found ${apolloContacts.length} contacts from Apollo · scoring against ICP`,
+    detail: `Found ${apolloContacts.length} contacts from discovery · scoring against ICP`,
     progress: 5,
   });
 
@@ -1885,7 +1995,7 @@ export async function runResearchAgent(
     existingLeadCount === 0
   ) {
     throw new Error(
-      "Apollo returned zero contacts for the given ICP and filters. " +
+      "Discovery returned zero contacts for the given ICP and filters. " +
       "Broaden the ICP description, remove restrictive employee ranges, or widen the target region."
     );
   }
@@ -1898,8 +2008,13 @@ export async function runResearchAgent(
       c.email!.toLowerCase()
     );
 
-  const allApolloIds =
-    apolloContacts.map((c) => c.id);
+  const allApolloIds = [
+    ...new Set(
+      apolloContacts
+        .flatMap((c) => [c.id, c._sourceId])
+        .filter((id): id is string => Boolean(id))
+    ),
+  ];
 
   const allOrgDomains = [
     ...new Set(
@@ -2201,24 +2316,30 @@ export async function runResearchAgent(
           "[research.agent] Running email enrichment inline for qualified leads"
         );
 
+        let enrichmentError: unknown = null;
         try {
           await runBatchEmailEnrichmentAgent(
             enrichIds
           );
         } catch (err) {
-          logger.warn(
-            {
-              campaignId,
-              err,
-            },
-            "[research.agent] Inline enrichment failed — enqueuing background fallback"
-          );
-
-          enqueueEnrichmentBatches(
-            enrichIds,
-            campaignId
-          ).catch(() => null);
+          enrichmentError = err;
         }
+
+        const contactableLeadCount = await prisma.lead.count({
+          where: {
+            campaignId,
+            deletedAt: null,
+            email: { not: null },
+            emailStatus: EMAIL_STATUS.FOUND,
+          },
+        });
+
+        verifyEnrichmentBarrier({
+          campaignId,
+          isLinkedInCampaign: Boolean(campaign.linkedInAccountId),
+          contactableLeadCount,
+          enrichmentError,
+        });
       }
     }
 
@@ -2488,14 +2609,35 @@ export async function runResearchAgent(
         chunkQualified.map((lead) =>
           limiters.persist(
             async () => {
+              const needsEmailVerification =
+                Boolean(process.env.ZEROBOUNCE_API_KEY) ||
+                Boolean(campaign.requireVerifiedEmailForGeneration);
+
               const emailStatus =
-                lead.email
+                lead.email && !needsEmailVerification
                   ? EMAIL_STATUS.FOUND
                   : EMAIL_STATUS.NOT_ATTEMPTED;
 
               const emailSource =
                 lead.email
-                  ? EMAIL_SOURCE.APOLLO_SEARCH
+                  ? lead.source === "pdl"
+                    ? EMAIL_SOURCE.PDL_SEARCH
+                    : EMAIL_SOURCE.APOLLO_SEARCH
+                  : null;
+
+              const leadDomain =
+                lead.domain ??
+                extractDomain(lead.website) ??
+                (lead.email
+                  ? lead.email.split("@")[1]?.toLowerCase() ?? null
+                  : null);
+
+              const companyId =
+                lead.companyName && lead.companyName !== "Unknown"
+                  ? await upsertCompany({
+                    name: lead.companyName,
+                    website: lead.website,
+                  }).catch(() => null)
                   : null;
 
               const {
@@ -2505,15 +2647,20 @@ export async function runResearchAgent(
                 await prisma.$transaction(
                   async (tx) => {
                     const existingLead =
-                      await tx.lead.findUnique(
+                      await tx.lead.findFirst(
                         {
                           where: {
-                            campaignId_externalId:
-                            {
-                              campaignId,
-                              externalId:
-                                lead.apolloId,
-                            },
+                            campaignId,
+                            OR: [
+                              { externalId: lead.apolloId },
+                              ...(lead.rawSourceId &&
+                                lead.rawSourceId !== lead.apolloId
+                                ? [{ externalId: lead.rawSourceId }]
+                                : []),
+                              ...(lead.email
+                                ? [{ email: lead.email.toLowerCase() }]
+                                : []),
+                            ],
                           },
                           select: {
                             id: true,
@@ -2529,12 +2676,7 @@ export async function runResearchAgent(
                         ? await tx.lead.update(
                           {
                             where: {
-                              campaignId_externalId:
-                              {
-                                campaignId,
-                                externalId:
-                                  lead.apolloId,
-                              },
+                              id: existingLead.id,
                             },
                             data: {
                               qualificationScore:
@@ -2549,9 +2691,11 @@ export async function runResearchAgent(
                                 lead.enrichmentData as Prisma.InputJsonValue,
                               sequenceInitError:
                                 null,
+                              ...(leadDomain ? { domain: leadDomain } : {}),
+                              ...(companyId ? { companyId } : {}),
                               ...(lead.email && {
                                 email:
-                                  lead.email,
+                                  lead.email.toLowerCase(),
                                 emailStatus,
                                 emailSource,
                               }),
@@ -2562,10 +2706,13 @@ export async function runResearchAgent(
                           {
                             data: {
                               campaignId,
+                              companyId,
                               companyName:
                                 lead.companyName,
                               website:
                                 lead.website,
+                              domain:
+                                leadDomain,
                               linkedinUrl:
                                 lead.linkedinUrl,
                               firstName:
@@ -2573,7 +2720,9 @@ export async function runResearchAgent(
                               lastName:
                                 lead.lastName,
                               email:
-                                lead.email,
+                                lead.email
+                                  ? lead.email.toLowerCase()
+                                  : undefined,
                               title:
                                 lead.title,
                               qualificationScore:
@@ -2587,7 +2736,7 @@ export async function runResearchAgent(
                               enrichmentData:
                                 lead.enrichmentData as Prisma.InputJsonValue,
                               source:
-                                "apollo",
+                                lead.source,
                               externalId:
                                 lead.apolloId,
                               emailStatus,
@@ -2749,7 +2898,7 @@ export async function runResearchAgent(
                 }
               }
 
-              if (!lead.email) {
+              if (emailStatus === EMAIL_STATUS.NOT_ATTEMPTED) {
                 leadsNeedingEnrichment.push(
                   record.id
                 );
@@ -2910,6 +3059,82 @@ export async function runResearchAgent(
     "[research.agent] Qualification and persistence rate"
   );
 
+  // ── Inline contact resolution & verification BEFORE entering GENERATING ──
+  // generate-message.execution.ts requires `email != null` and `emailStatus = "FOUND"`.
+  // Running batch email enrichment inline ensures SERP, LinkedIn, and Apollo leads
+  // have resolved, verified emails ready before generatorNode runs.
+  if (
+    leadsNeedingEnrichment.length >
+    0
+  ) {
+    logger.info(
+      {
+        campaignId,
+        enrichCount:
+          leadsNeedingEnrichment.length,
+      },
+      "[research.agent] Running cheapest-first email enrichment inline before GENERATING"
+    );
+
+    let enrichmentError: unknown = null;
+    try {
+      await runBatchEmailEnrichmentAgent(
+        leadsNeedingEnrichment
+      );
+    } catch (err) {
+      enrichmentError = err;
+    }
+
+    const contactableLeadCount = await prisma.lead.count({
+      where: {
+        campaignId,
+        deletedAt: null,
+        email: { not: null },
+        emailStatus: EMAIL_STATUS.FOUND,
+      },
+    });
+
+    const pendingVerificationCount = await prisma.lead.count({
+      where: {
+        campaignId,
+        deletedAt: null,
+        emailStatus: "PENDING_VERIFICATION",
+      },
+    });
+
+    verifyEnrichmentBarrier({
+      campaignId,
+      isLinkedInCampaign: Boolean(campaign.linkedInAccountId),
+      contactableLeadCount,
+      enrichmentError,
+      pendingVerificationCount,
+    });
+  } else {
+    const contactableLeadCount = await prisma.lead.count({
+      where: {
+        campaignId,
+        deletedAt: null,
+        email: { not: null },
+        emailStatus: EMAIL_STATUS.FOUND,
+      },
+    });
+
+    const pendingVerificationCount = await prisma.lead.count({
+      where: {
+        campaignId,
+        deletedAt: null,
+        emailStatus: "PENDING_VERIFICATION",
+      },
+    });
+
+    verifyEnrichmentBarrier({
+      campaignId,
+      isLinkedInCampaign: Boolean(campaign.linkedInAccountId),
+      contactableLeadCount,
+      pendingVerificationCount,
+    });
+  }
+
   await prisma.campaign.update({
     where: {
       id: campaignId,
@@ -2950,32 +3175,4 @@ export async function runResearchAgent(
     { campaignId },
     "[research.agent] Done. Returning control to orchestrator."
   );
-
-  if (
-    leadsNeedingEnrichment.length >
-    0
-  ) {
-    enqueueEnrichmentBatches(
-      leadsNeedingEnrichment,
-      campaignId
-    )
-      .then((n) => {
-        logger.info(
-          {
-            campaignId,
-            enrichmentBatches: n,
-          },
-          "[research.agent] Enrichment batches queued"
-        );
-      })
-      .catch((err) => {
-        logger.warn(
-          {
-            campaignId,
-            err,
-          },
-          "[research.agent] Enrichment batch enqueue failed — leads will be enriched on next scheduled run"
-        );
-      });
-  }
 }

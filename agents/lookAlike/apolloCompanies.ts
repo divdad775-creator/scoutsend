@@ -1,5 +1,8 @@
 import pLimit from "p-limit";
 import { logger } from "@/app/api/src/lib/logger";
+import { ApiKeyVault } from "@/app/api/src/lib/key-manager";
+
+const apolloLookalikeVault = new ApiKeyVault("apollo-lookalike", "APOLLO_API_KEYS");
 
 const APOLLO_TIMEOUT_MS = 10_000;
 const APOLLO_MAX_RETRIES = 3;
@@ -128,6 +131,16 @@ async function fetchOrgsPage(
     let lastErr: Error | null = null;
 
     for (let attempt = 1; attempt <= APOLLO_MAX_RETRIES; attempt++) {
+        let key: string;
+        try {
+            key = await apolloLookalikeVault.acquireKey();
+        } catch {
+            key = process.env.APOLLO_API_KEY ?? "";
+        }
+        if (!key) {
+            throw new Error("Apollo API key is not configured (APOLLO_API_KEYS / APOLLO_API_KEY)");
+        }
+
         let res: Response;
         try {
             res = await apolloLimiter.schedule(() =>
@@ -136,7 +149,7 @@ async function fetchOrgsPage(
                     headers: {
                         "Content-Type": "application/json",
                         "Cache-Control": "no-cache",
-                        "X-Api-Key": process.env.APOLLO_API_KEY ?? "",
+                        "X-Api-Key": key,
                     },
                     body: JSON.stringify(body),
                     signal: AbortSignal.timeout(APOLLO_TIMEOUT_MS),
@@ -163,6 +176,8 @@ async function fetchOrgsPage(
             };
         }
 
+        await apolloLookalikeVault.reportFailure(key, res.status).catch(() => null);
+
         if (res.status === 429 || res.status >= 500) {
             if (res.status === 429) metrics.rateLimitCount += 1;
             if (attempt < APOLLO_MAX_RETRIES) {
@@ -181,7 +196,7 @@ async function fetchOrgsPage(
         }
 
         if (res.status === 401)
-            throw new Error("Apollo API key rejected (401) — verify APOLLO_API_KEY");
+            throw new Error("Apollo API key rejected (401) — verify APOLLO_API_KEYS");
         if (res.status === 403)
             throw new Error(
                 "Apollo API access denied (403) — key must be type master",

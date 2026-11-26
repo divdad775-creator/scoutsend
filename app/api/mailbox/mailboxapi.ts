@@ -28,12 +28,17 @@ export async function fetchMailboxById(id: string): Promise<SenderMailboxDetail>
     return apiFetch<SenderMailboxDetail>(`/api/sender-mailboxes/${id}`);
 }
 
+const CSRF_JSON_HEADERS = {
+    "Content-Type": "application/json",
+    "X-CSRF-Protection": "1",
+};
+
 export async function createMailbox(
     payload: CreateMailboxPayload
 ): Promise<SenderMailboxDetail> {
     return apiFetch<SenderMailboxDetail>("/api/sender-mailboxes", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: CSRF_JSON_HEADERS,
         body: JSON.stringify(payload),
     });
 }
@@ -44,13 +49,16 @@ export async function updateMailbox(
 ): Promise<SenderMailboxDetail> {
     return apiFetch<SenderMailboxDetail>(`/api/sender-mailboxes/${id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: CSRF_JSON_HEADERS,
         body: JSON.stringify(payload),
     });
 }
 
 export async function deleteMailbox(id: string): Promise<void> {
-    const res = await fetch(`/api/sender-mailboxes/${id}`, { method: "DELETE" });
+    const res = await fetch(`/api/sender-mailboxes/${id}`, {
+        method: "DELETE",
+        headers: { "X-CSRF-Protection": "1" },
+    });
     if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error((data as { error?: string }).error ?? "Failed to delete mailbox");
@@ -60,13 +68,13 @@ export async function deleteMailbox(id: string): Promise<void> {
 export async function verifyMailbox(id: string): Promise<{ connected: boolean }> {
     return apiFetch<{ connected: boolean }>(`/api/sender-mailboxes/${id}/verify`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: CSRF_JSON_HEADERS,
     });
 }
 
 export async function resetMailboxDailyCount(id: string): Promise<SenderMailboxDetail> {
     return apiFetch<SenderMailboxDetail>(`/api/sender-mailboxes/${id}/reset-daily-count`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: CSRF_JSON_HEADERS,
     });
 }

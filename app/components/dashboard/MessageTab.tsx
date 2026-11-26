@@ -7,7 +7,23 @@ import { ToastRegion } from "./ToastRegion";
 import { formatDate } from "../../hooks/formatDate";
 
 type ApprovalStatus = "PENDING" | "APPROVED" | "REJECTED";
-type DeliveryState = "DRAFT" | "QUEUED" | "SENT" | "DELIVERED" | "OPENED" | "REPLIED" | "BOUNCED" | "FAILED" | "SPAM";
+type DeliveryState =
+    | "DRAFT"
+    | "VALIDATED"
+    | "AUTHORIZED"
+    | "DISPATCHING"
+    | "QUEUED"
+    | "SENDING"
+    | "SENT"
+    | "DELIVERED"
+    | "OPENED"
+    | "REPLIED"
+    | "BOUNCED"
+    | "FAILED"
+    | "SUPPRESSED"
+    | "SPAM"
+    | "BLOCKED"
+    | "CANCELLED";
 
 interface Message {
     id: string;
@@ -46,16 +62,26 @@ const APPROVAL_CFG: Record<ApprovalStatus, { label: string; bg: string; text: st
     REJECTED: { label: "Rejected", bg: "bg-[var(--red-glow)]", text: "text-[var(--red-text)]" },
 };
 
-const DELIVERY_CFG: Record<DeliveryState, { label: string; text: string }> = {
+const DELIVERY_CFG: Record<
+    DeliveryState,
+    { label: string; text: string }
+> = {
     DRAFT: { label: "Draft", text: "text-[var(--text-muted)]" },
+    VALIDATED: { label: "Validated", text: "text-sky-400" },
+    AUTHORIZED: { label: "Authorized", text: "text-sky-400" },
+    DISPATCHING: { label: "Dispatching", text: "text-sky-400" },
     QUEUED: { label: "Queued", text: "text-sky-400" },
+    SENDING: { label: "Sending", text: "text-sky-400" },
     SENT: { label: "Sent", text: "text-sky-400" },
     DELIVERED: { label: "Delivered", text: "text-sky-300" },
     OPENED: { label: "Opened", text: "text-violet-400" },
     REPLIED: { label: "Replied", text: "text-emerald-400" },
     BOUNCED: { label: "Bounced", text: "text-[var(--red-text)]" },
     FAILED: { label: "Failed", text: "text-[var(--red-text)]" },
+    SUPPRESSED: { label: "Suppressed", text: "text-[var(--text-muted)]" },
     SPAM: { label: "Spam", text: "text-orange-400" },
+    BLOCKED: { label: "Blocked", text: "text-[var(--red-text)]" },
+    CANCELLED: { label: "Cancelled", text: "text-[var(--text-muted)]" },
 };
 
 const COMPLIANCE_LABELS: Record<string, { label: string; color: string }> = {
@@ -274,7 +300,10 @@ function MessageCard({
     };
 
     const approvalCfg = APPROVAL_CFG[message.approvalStatus];
-    const deliveryCfg = DELIVERY_CFG[message.deliveryState];
+    const deliveryCfg = DELIVERY_CFG[message.deliveryState] ?? {
+        label: "Unknown",
+        text: "text-[var(--text-muted)]",
+    };
     const hasEdits = message.originalBody && message.originalBody !== message.body;
     const isDirty = editedSubject !== message.subject || editedBody !== message.body;
     const hasCompliance = (message.complianceIssues?.length ?? 0) > 0 || (message.spamTriggers?.length ?? 0) > 0;

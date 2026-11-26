@@ -28,16 +28,19 @@ export interface ProviderMapEntry {
   value: unknown;
   source: string;
   fetchedAt: string;
+  confidence?: number;
 }
 
 export type ProviderMap = Record<string, ProviderMapEntry>;
 
 export interface MergedCompanyResult extends Partial<CompanyEnrichResult> {
   providerMap: ProviderMap;
+  provider?: string;
 }
 
 export interface MergedPersonResult extends Partial<PersonEnrichResult> {
   providerMap: ProviderMap;
+  provider?: string;
 }
 
 export interface EnrichmentProvider {

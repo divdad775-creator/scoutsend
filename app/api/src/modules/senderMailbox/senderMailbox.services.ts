@@ -1,11 +1,19 @@
 import { z } from "zod";
 import { Prisma } from "@prisma/client";
-import dns from "node:dns/promises";
 import { prisma } from "../../lib/prisma";
 import { NotFoundError, ForbiddenError, ConflictError } from "../../lib/errors";
 import { logger } from "../../lib/logger";
 import { createMailProvider, MailboxCredentials } from "../../lib/mail";
 import { redis } from "../../lib/ioredis";
+import {
+  checkSpf,
+  verifyDkimForDomain,
+  checkDmarc,
+  defaultDnsResolver,
+  DnsResolver,
+  DnsFieldResult,
+  DkimVerificationResult,
+} from "../../lib/domains/dkim-verification";
 
 import {
   createSenderMailboxSchema,
@@ -60,6 +68,28 @@ export async function createSenderMailbox(
     );
   }
 
+  const sendingDomain = data.emailAddress.split("@")[1]?.toLowerCase();
+  const existingDomain = sendingDomain
+    ? await prisma.senderDomain.findFirst({
+      where: {
+        domain: sendingDomain,
+        ...(orgId ? { OR: [{ orgId }, { createdById }] } : { createdById }),
+      },
+      select: {
+        dkimSelector: true,
+        spfValid: true,
+        dkimValid: true,
+        dmarcValid: true,
+        dnsCheckedAt: true,
+      },
+    })
+    : null;
+
+  const effectiveDkimSelector =
+    data.dkimSelector && data.dkimSelector !== "default"
+      ? data.dkimSelector
+      : existingDomain?.dkimSelector ?? data.dkimSelector;
+
   try {
     return await prisma.senderMailbox.create({
       data: {
@@ -71,6 +101,15 @@ export async function createSenderMailbox(
         baseDailyLimit: data.dailyLimit,
         warmupEnabled: data.warmupEnabled,
         warmupStartedAt: data.warmupEnabled ? new Date() : null,
+        ...(effectiveDkimSelector ? { dkimSelector: effectiveDkimSelector } : {}),
+        ...(existingDomain
+          ? {
+            spfValid: existingDomain.spfValid,
+            dkimValid: existingDomain.dkimValid,
+            dmarcValid: existingDomain.dmarcValid,
+            dnsCheckedAt: existingDomain.dnsCheckedAt,
+          }
+          : {}),
         createdById,
         orgId,
       },
@@ -193,6 +232,9 @@ export async function updateSenderMailbox(
     updateData.warmupEnabled = data.warmupEnabled;
     updateData.warmupStartedAt = data.warmupEnabled ? new Date() : null;
   }
+  if (data.dkimSelector !== undefined) {
+    updateData.dkimSelector = data.dkimSelector;
+  }
   if (data.credentials !== undefined) {
     const provider = createMailProvider(data.credentials as MailboxCredentials);
     const ok = await provider.verify();
@@ -236,66 +278,154 @@ export async function resetMailboxDailyCount(id: string, userId: string, orgId?:
   return prisma.senderMailbox.update({ where: { id }, data: { currentSent: 0 } });
 }
 
-export async function verifyMailboxDns(id: string, userId: string, orgId?: string) {
+export type DnsVerifiableMailbox = {
+  id: string;
+  emailAddress: string;
+  dkimSelector: string | null;
+  spfValid: boolean | null;
+  dkimValid: boolean | null;
+  dmarcValid: boolean | null;
+  orgId: string | null;
+  createdById: string;
+};
+
+export interface MailboxDnsPersistence {
+  findDomainByName(domain: string): Promise<{
+    id: string;
+    dkimSelector: string | null;
+    spfValid: boolean | null;
+    dkimValid: boolean | null;
+    dmarcValid: boolean | null;
+    orgId: string | null;
+    createdById: string;
+  } | null>;
+  updateMailboxDns(id: string, data: Prisma.SenderMailboxUpdateInput): Promise<unknown>;
+  updateDomainDns(id: string, data: Prisma.SenderDomainUpdateInput): Promise<unknown>;
+}
+
+const defaultMailboxDnsPersistence: MailboxDnsPersistence = {
+  findDomainByName: (domain) =>
+    prisma.senderDomain.findUnique({
+      where: { domain },
+      select: {
+        id: true,
+        dkimSelector: true,
+        spfValid: true,
+        dkimValid: true,
+        dmarcValid: true,
+        orgId: true,
+        createdById: true,
+      },
+    }),
+  updateMailboxDns: (id, data) =>
+    prisma.senderMailbox.update({ where: { id }, data }),
+  updateDomainDns: (id, data) =>
+    prisma.senderDomain.update({ where: { id }, data }),
+};
+
+export async function runMailboxDnsVerification(
+  mailbox: DnsVerifiableMailbox,
+  resolver: DnsResolver = defaultDnsResolver,
+  persistence: MailboxDnsPersistence = defaultMailboxDnsPersistence
+) {
+  const sendingDomain = mailbox.emailAddress.split("@")[1]?.toLowerCase();
+
+  if (!sendingDomain) {
+    throw new Error(
+      `SenderMailbox ${mailbox.id} has an invalid emailAddress — cannot extract domain for DNS verification`
+    );
+  }
+
+  const domainRecord = await persistence.findDomainByName(sendingDomain);
+  const canUpdateDomainRecord =
+    !!domainRecord &&
+    ((domainRecord.orgId && mailbox.orgId && domainRecord.orgId === mailbox.orgId) ||
+      (!domainRecord.orgId && !mailbox.orgId && domainRecord.createdById === mailbox.createdById) ||
+      (domainRecord.createdById === mailbox.createdById &&
+        (!domainRecord.orgId || !mailbox.orgId)));
+
+  // Prefer an explicit non-"default" selector configured on the mailbox, or inherit from domain
+  const preferredSelector =
+    mailbox.dkimSelector && mailbox.dkimSelector !== "default"
+      ? mailbox.dkimSelector
+      : (canUpdateDomainRecord ? domainRecord.dkimSelector : null) ?? mailbox.dkimSelector;
+
+  const [spfResult, dkimResult, dmarcResult] = await Promise.allSettled([
+    checkSpf(sendingDomain, resolver),
+    verifyDkimForDomain(sendingDomain, preferredSelector, resolver),
+    checkDmarc(sendingDomain, resolver),
+  ]);
+
+  const fallback: DnsFieldResult = { value: null, checked: false };
+  const dkimFallback: DkimVerificationResult = {
+    value: null,
+    checked: false,
+    selector: null,
+  };
+
+  const spf = spfResult.status === "fulfilled" ? spfResult.value : fallback;
+  const dkim = dkimResult.status === "fulfilled" ? dkimResult.value : dkimFallback;
+  const dmarc = dmarcResult.status === "fulfilled" ? dmarcResult.value : fallback;
+
+  if (spfResult.status === "rejected") {
+    logger.error({ err: spfResult.reason, sendingDomain, record: "SPF" }, "[mailbox.dns] unexpected lookup failure");
+  }
+  if (dkimResult.status === "rejected") {
+    logger.error({ err: dkimResult.reason, sendingDomain, record: "DKIM" }, "[mailbox.dns] unexpected lookup failure");
+  }
+  if (dmarcResult.status === "rejected") {
+    logger.error({ err: dmarcResult.reason, sendingDomain, record: "DMARC" }, "[mailbox.dns] unexpected lookup failure");
+  }
+
+  const dnsCheckedAt = new Date();
+  const discoveredSelector = dkim.value === true && dkim.selector ? dkim.selector : null;
+
+  await persistence.updateMailboxDns(mailbox.id, {
+    dnsCheckedAt,
+    ...(spf.value !== null && { spfValid: spf.value }),
+    ...(dkim.value !== null && { dkimValid: dkim.value }),
+    ...(dmarc.value !== null && { dmarcValid: dmarc.value }),
+    ...(discoveredSelector && { dkimSelector: discoveredSelector }),
+  });
+
+  if (canUpdateDomainRecord && domainRecord) {
+    await persistence.updateDomainDns(domainRecord.id, {
+      dnsCheckedAt,
+      ...(spf.value !== null && { spfValid: spf.value }),
+      ...(dkim.value !== null && { dkimValid: dkim.value }),
+      ...(dmarc.value !== null && { dmarcValid: dmarc.value }),
+      ...(discoveredSelector && { dkimSelector: discoveredSelector }),
+      ...(dkim.value !== null && {
+        dkimPublicKey: dkim.value === true ? (dkim.publicKey ?? null) : null,
+      }),
+    });
+  }
+
+  return {
+    sendingDomain,
+    spfValid: spf.value ?? mailbox.spfValid ?? (canUpdateDomainRecord ? domainRecord?.spfValid : null) ?? false,
+    dkimValid: dkim.value ?? mailbox.dkimValid ?? (canUpdateDomainRecord ? domainRecord?.dkimValid : null) ?? false,
+    dmarcValid: dmarc.value ?? mailbox.dmarcValid ?? (canUpdateDomainRecord ? domainRecord?.dmarcValid : null) ?? false,
+    dkimSelector: discoveredSelector ?? preferredSelector ?? null,
+    dnsCheckedAt,
+    inconclusive: {
+      spf: !spf.checked,
+      dkim: !dkim.checked,
+      dmarc: !dmarc.checked,
+    },
+  };
+}
+
+export async function verifyMailboxDns(
+  id: string,
+  userId: string,
+  orgId?: string
+) {
   const mailbox = userId === "SYSTEM"
     ? await prisma.senderMailbox.findUnique({ where: { id } })
     : await getMailboxOrThrow(id, userId, orgId);
 
   if (!mailbox) throw new NotFoundError("Sender mailbox");
 
-  const sendingDomain = mailbox.emailAddress.split("@")[1]?.toLowerCase();
-
-  if (!sendingDomain) {
-    throw new Error(`SenderMailbox ${id} has an invalid emailAddress — cannot extract domain for DNS verification`);
-  }
-
-  const selector = mailbox.dkimSelector ?? "default";
-
-  let spfValid = false;
-  try {
-    const txt = await dns.resolveTxt(sendingDomain);
-    spfValid = txt.some((chunks) => chunks.join("").toLowerCase().startsWith("v=spf1"));
-  } catch (err: unknown) {
-    const code = (err as { code?: string }).code;
-    if (code !== "ENOTFOUND" && code !== "ENODATA") {
-      logger.warn({ err, sendingDomain }, "[mailbox.dns] SPF lookup failed unexpectedly");
-    }
-  }
-
-  let dkimValid = false;
-  try {
-    const txt = await dns.resolveTxt(`${selector}._domainkey.${sendingDomain}`);
-    dkimValid = txt.some((chunks) => chunks.join("").toLowerCase().includes("v=dkim1"));
-  } catch (err: unknown) {
-    const code = (err as { code?: string }).code;
-    if (code !== "ENOTFOUND" && code !== "ENODATA") {
-      logger.warn({ err, sendingDomain, selector }, "[mailbox.dns] DKIM lookup failed unexpectedly");
-    }
-  }
-
-  let dmarcValid = false;
-  try {
-    const txt = await dns.resolveTxt(`_dmarc.${sendingDomain}`);
-    dmarcValid = txt.some((chunks) => chunks.join("").toLowerCase().startsWith("v=dmarc1"));
-  } catch (err: unknown) {
-    const code = (err as { code?: string }).code;
-    if (code !== "ENOTFOUND" && code !== "ENODATA") {
-      logger.warn({ err, sendingDomain }, "[mailbox.dns] DMARC lookup failed unexpectedly");
-    }
-  }
-
-  const dnsCheckedAt = new Date();
-
-  const domainRecord = await prisma.senderDomain.findUnique({
-    where: { domain: sendingDomain },
-  });
-
-  if (domainRecord) {
-    await prisma.senderDomain.update({
-      where: { id: domainRecord.id },
-      data: { spfValid, dkimValid, dmarcValid, dnsCheckedAt },
-    });
-  }
-
-  return { sendingDomain, spfValid, dkimValid, dmarcValid, dnsCheckedAt };
+  return runMailboxDnsVerification(mailbox);
 }
