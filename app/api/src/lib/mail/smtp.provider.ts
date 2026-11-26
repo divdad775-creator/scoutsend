@@ -1,6 +1,8 @@
 import nodemailer from "nodemailer";
 import type { Transporter } from "nodemailer";
 import { ImapFlow } from "imapflow";
+import PostalMime from "postal-mime";
+import { htmlToText } from "html-to-text";
 import { logger } from "../logger";
 import {
     InboundReply,
@@ -83,6 +85,7 @@ export class SmtpProvider implements MailProvider {
                 subject: params.subject,
                 html: params.html,
                 text: params.text,
+                ...(params.messageId ? { messageId: params.messageId } : {}),
                 ...(params.inReplyTo ? { inReplyTo: params.inReplyTo } : {}),
                 ...(params.references ? { references: params.references } : {}),
                 // Forward List-Unsubscribe / List-Unsubscribe-Post and any
@@ -94,6 +97,7 @@ export class SmtpProvider implements MailProvider {
 
             const externalId: string =
                 (info as { messageId?: string }).messageId ??
+                params.messageId ??
                 `smtp_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
             return { success: true, externalId };
@@ -158,7 +162,7 @@ export class SmtpProvider implements MailProvider {
                         {
                             uid: true,
                             envelope: true,
-                            bodyParts: ["text", "html"],
+                            source: true,
                             internalDate: true,
                         },
                         { uid: true },
@@ -170,20 +174,39 @@ export class SmtpProvider implements MailProvider {
                             subject?: string;
                         } | null;
 
-                        const fromEmail = envelope?.from?.[0]?.address ?? "";
-                        const subject = envelope?.subject ?? "";
-                        const inReplyToId = envelope?.inReplyTo?.trim() ?? null;
-                        const providerMessageId =
+                        let fromEmail = envelope?.from?.[0]?.address ?? "";
+                        let subject = envelope?.subject ?? "";
+                        let inReplyToId = envelope?.inReplyTo?.trim() ?? null;
+                        let providerMessageId =
                             envelope?.messageId ??
                             `imap_${msg.uid ?? Date.now()}`;
                         let bodyText = "";
-                        const textPart = msg.bodyParts?.get("text");
-                        if (textPart) {
-                            bodyText = textPart.toString("utf8");
-                        } else {
-                            const htmlPart = msg.bodyParts?.get("html");
-                            if (htmlPart) {
-                                bodyText = htmlPart.toString("utf8");
+
+                        if (msg.source) {
+                            try {
+                                const parsed = await PostalMime.parse(msg.source);
+                                if (parsed.text) {
+                                    bodyText = parsed.text;
+                                } else if (parsed.html) {
+                                    bodyText = htmlToText(parsed.html, { wordwrap: false });
+                                }
+                                if (parsed.from?.address) {
+                                    fromEmail = parsed.from.address;
+                                }
+                                if (parsed.subject) {
+                                    subject = parsed.subject;
+                                }
+                                if (parsed.inReplyTo) {
+                                    inReplyToId = parsed.inReplyTo.trim();
+                                }
+                                if (parsed.messageId) {
+                                    providerMessageId = parsed.messageId;
+                                }
+                            } catch (parseErr) {
+                                logger.warn(
+                                    { err: parseErr, uid: msg.uid },
+                                    "[SmtpProvider] PostalMime parse failed, falling back to envelope",
+                                );
                             }
                         }
 

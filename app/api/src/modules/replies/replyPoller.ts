@@ -137,7 +137,20 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
     });
     const seenIds = new Set(existingReplies.map((r) => r.providerMessageId));
 
-    const newReplies = replies.filter((r) => !seenIds.has(r.providerMessageId));
+    const BOUNCE_SENDER_PATTERNS = [
+        /mailer-daemon/i,
+        /postmaster/i,
+        /no-?reply@.*bounce/i,
+        /bounce[+@]/i,
+    ];
+
+    const newReplies = replies.filter((r) => {
+        if (seenIds.has(r.providerMessageId)) return false;
+        if (BOUNCE_SENDER_PATTERNS.some((p) => p.test(r.fromEmail) || p.test(r.subject))) {
+            return false;
+        }
+        return true;
+    });
 
     if (newReplies.length === 0) {
         await prisma.senderMailbox.update({
@@ -199,7 +212,8 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
                 email: true,
                 outreachMessages: {
                     select: { id: true },
-                    where: { deliveryState: "SENT" },
+                    where: { deliveryState: { in: ["SENT", "DELIVERED", "OPENED", "REPLIED"] } },
+                    orderBy: { createdAt: "desc" },
                     take: 1,
                 },
             },

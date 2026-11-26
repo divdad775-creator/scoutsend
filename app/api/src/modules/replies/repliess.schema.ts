@@ -17,6 +17,8 @@ export const updateReplySchema = z.object({
   isRead: z.boolean().optional(),
   snoozedUntil: z.string().datetime().nullable().optional(),
   intent: z.enum(["POSITIVE", "NEGATIVE", "NOT_INTERESTED", "OUT_OF_OFFICE", "MEETING_REQUEST", "QUESTION", "UNKNOWN"]).optional(),
+  draftBody: z.string().optional(),
+  draftSubject: z.string().optional(),
 });
 
 export const getRepliesQuerySchema = z.object({

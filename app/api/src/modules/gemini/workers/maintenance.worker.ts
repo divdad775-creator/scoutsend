@@ -1,4 +1,4 @@
-import { Worker } from "bullmq";
+import { Worker, QueueEvents } from "bullmq";
 import { z } from "zod";
 import { prisma } from "../../../lib/prisma";
 import { redisConnectionOptions } from "../../../lib/ioredis";
@@ -9,22 +9,22 @@ import { parseJobData } from "../../../lib/job-validation";
 import { runHealthCheckAllCampaigns } from "../campaign-health.agent";
 import { runWarmupAgent } from "../warmup.agent";
 import { runSeedWarmupScheduler } from "../seed-warmup.agent";
-import { runObjectionHandlerForCampaign } from "../objection-handler.agent";
 import { runMultiSourceDiscoveryAgent } from "../multi-source-discovery.agent";
 import { runLinkedInDiscoveryAgent } from "../linkedin-discovery.agent";
 import { runCommunityIntentAgent } from "../community-intent.agent";
 import { runLookalikeAgent } from "../../../../../../agents/lookAlike/lookalike.agent";
 import { resolveLookalikeSeeds } from "../../lookalike/seed-resolver";
-import { runResearchAgent } from "../gemini.agent";
 import { runBulkLeadScoringAgent } from "../lead-scoring.agent";
 import { runGenerateAgent } from "../generate.agent";
 import { runReviewAgent } from "../review.agent";
-import { pruneOldAITraces, checkOrgSpend } from "../../AItrace/Aitrace.service";
+import { checkOrgSpend } from "../../AItrace/Aitrace.service";
+import { isCampaignBudgetExhausted } from "../../leads/enrichment-cost.service";
 import { verifySenderDomainDns } from "../../senderDomain/senderDomain.services";
 import { populateTechSignals } from "../discoveryLib/builtWith";
 import { extractDomain } from "../../../lib/company/company.upsert";
 import { mostRecentLocalMidnightUtc } from "../../../lib/daily-quota";
-import { sendQueue, realtimeQueue, linkedinQueue, maintenanceQueue } from "../campaign.queue";
+import { sendQueue, realtimeQueue, linkedinQueue, maintenanceQueue, leadResearchQueue, emailGenerationQueue } from "../campaign.queue";
+import { syncLeadToCrm } from "../../crm/crm-sync.service";
 
 import { triggerAutoIcpRefinement } from "../icp.refinementAgent";
 import { runLogRetentionPurge } from "../../system/log-retention.service";
@@ -36,13 +36,43 @@ import {
 import { sweepStaleLeases } from "../../../lib/send/stale-lease-recovery.sweeper";
 import { sweepUnknownIntents } from "../../../lib/send/unknown-reconciliation.sweeper";
 import { sweepOutboxEvents } from "../../../lib/send/outbox-relay.sweeper";
+import {
+  handleSendIntentTerminalOutcome,
+  handleSendIntentHumanReviewEvent,
+} from "../../../lib/send/send-outcome.handler";
 import { sweepFailedProposalPersistences } from "../../outreach/generate-message.execution";
+import { enqueueEnrichmentBatches } from "../email-enrichment.queue";
 
 const policy = QUEUE_POLICY.maintenance;
 
 const campaignIdSchema = z.object({ campaignId: z.string().min(1) });
 
 const LOW_LEAD_THRESHOLD = 10;
+
+// QueueEvents for waiting on jobs dispatched to the dedicated lead-research queue
+const leadResearchQueueEvents = new QueueEvents(
+  QUEUE_POLICY.leadResearch.queueName,
+  { connection: redisConnectionOptions },
+);
+
+/**
+ * Dispatch prospect research to the dedicated `lead-research` queue
+ * (concurrency 12, isolated retries) instead of running in-process
+ * inside the maintenance worker.
+ */
+async function dispatchResearchToQueue(campaignId: string, timeoutMs: number): Promise<void> {
+  const jobId = `research-${campaignId}-${Date.now()}`;
+  const job = await leadResearchQueue.add(
+    "run-research",
+    { campaignId },
+    {
+      jobId,
+      removeOnComplete: { age: 300 },
+      removeOnFail: { age: 3600 },
+    },
+  );
+  await job.waitUntilFinished(leadResearchQueueEvents, timeoutMs);
+}
 const MAX_SEND_RETRIES = 5;
 const FOLLOWUP_CAMPAIGN_CUTOFF_MS = 30 * 24 * 60 * 60_000;
 const STUCK_SENDING_TIMEOUT_MS = 10 * 60_000;
@@ -71,6 +101,33 @@ async function hasActivePipeline(campaignId: string): Promise<boolean> {
     select: { id: true },
   });
   return !!job;
+}
+
+async function enqueueSendBatchIfIdle(
+  campaignId: string,
+  options: { delay?: number; removeOnFail?: boolean | { age: number } } = {},
+): Promise<void> {
+  const jobId = `send-batch-${campaignId}`;
+  const existingJob = await sendQueue.getJob(jobId);
+  if (existingJob) {
+    const state = await existingJob.getState().catch(() => "unknown");
+    if (state === "completed" || state === "failed") {
+      await existingJob.remove().catch(() => null);
+    } else {
+      return;
+    }
+  }
+  await sendQueue.add(
+    "send-batch",
+    { campaignId },
+    {
+      jobId,
+      priority: 1,
+      ...(typeof options.delay === "number" ? { delay: options.delay } : {}),
+      removeOnComplete: { age: 300 },
+      removeOnFail: options.removeOnFail ?? true,
+    },
+  );
 }
 
 async function processJob(job: import("bullmq").Job) {
@@ -188,29 +245,60 @@ async function processJob(job: import("bullmq").Job) {
     }
 
     case "scan-queued-campaigns": {
+      const now = new Date();
       const campaigns = await prisma.campaign.findMany({
         where: {
-          status: "QUEUED",
           deletedAt: null,
-          senderMailboxId: { not: null },
+          AND: [
+            {
+              OR: [
+                { senderMailboxId: { not: null } },
+                { senderMailboxes: { some: {} } },
+              ],
+            },
+            {
+              OR: [
+                { status: "QUEUED" },
+                {
+                  status: { in: ["SENDING", "COMPLETED"] },
+                  leads: {
+                    some: {
+                      deletedAt: null,
+                      outreachMessages: {
+                        some: {
+                          approvalStatus: "APPROVED",
+                          deliveryState: "QUEUED",
+                          AND: [
+                            {
+                              OR: [
+                                { complianceStatus: null },
+                                { complianceStatus: { not: "BLOCKED" } },
+                              ],
+                            },
+                            {
+                              OR: [
+                                { nextRetryAt: null },
+                                { nextRetryAt: { lte: now } },
+                              ],
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          ],
         },
         select: { id: true, name: true },
         take: SCHEDULER_CAMPAIGN_BATCH_SIZE,
         orderBy: { updatedAt: "asc" },
       });
-      log.info({ count: campaigns.length }, "[maintenance.worker] Tick — found QUEUED campaigns");
+      log.info({ count: campaigns.length }, "[maintenance.worker] Tick — found QUEUED/ready campaigns");
       for (const campaign of campaigns) {
         try {
-          await sendQueue.add(
-            "send-batch",
-            { campaignId: campaign.id },
-            {
-              jobId: `send-batch-${campaign.id}`,
-              priority: 1,
-              removeOnComplete: { age: 300 },
-              removeOnFail: true,
-            }
-          );
+          await enqueueSendBatchIfIdle(campaign.id, { removeOnFail: true });
         } catch (error) {
           log.error({ campaignId: campaign.id, error }, "[maintenance.worker] Failed scheduling campaign send");
         }
@@ -256,26 +344,29 @@ async function processJob(job: import("bullmq").Job) {
         select: { id: true, name: true },
       });
       log.info({ count: activeCampaigns.length }, "[maintenance.worker] Lead top-up scan");
-      const uncontactedCounts = await prisma.lead.groupBy({
+      // Count only actually-sendable leads: email found, not disqualified, and not yet contacted
+      const sendableCounts = await prisma.lead.groupBy({
         by: ["campaignId"],
         where: {
           campaignId: { in: activeCampaigns.map((c) => c.id) },
           deletedAt: null,
+          emailStatus: "FOUND",
+          recommendedAction: { not: "DISQUALIFY" },
           outreachMessages: { none: {} },
         },
         _count: { _all: true },
       });
       const countMap = new Map(
-        uncontactedCounts.map((r) => [r.campaignId, r._count._all])
+        sendableCounts.map((r) => [r.campaignId, r._count._all])
       );
       let topUpQueued = 0;
       for (const campaign of activeCampaigns) {
         try {
-          const uncontactedCount = countMap.get(campaign.id) ?? 0;
-          if (uncontactedCount >= LOW_LEAD_THRESHOLD) continue;
+          const sendableCount = countMap.get(campaign.id) ?? 0;
+          if (sendableCount >= LOW_LEAD_THRESHOLD) continue;
           log.info(
-            { campaignId: campaign.id, uncontactedCount, threshold: LOW_LEAD_THRESHOLD },
-            "[maintenance.worker] Campaign low on leads — queuing top-up"
+            { campaignId: campaign.id, sendableCount, threshold: LOW_LEAD_THRESHOLD },
+            "[maintenance.worker] Campaign low on sendable leads — queuing top-up"
           );
           await maintenanceQueue.add(
             "top-up-leads",
@@ -313,29 +404,37 @@ async function processJob(job: import("bullmq").Job) {
         }
       };
       await run("multi-source discovery", () => runMultiSourceDiscoveryAgent(campaignId));
-      await run("linkedin discovery", () => runLinkedInDiscoveryAgent(campaignId));
-      await run("community intent", () => runCommunityIntentAgent(campaignId));
-      await run("lookalike agent", async () => {
-        const camp = await prisma.campaign.findUnique({
-          where: { id: campaignId },
-          select: { createdById: true, enrichmentData: true },
-        });
-        if (!camp) return;
-        const seeds = await resolveLookalikeSeeds(campaignId);
-        const ed = camp.enrichmentData as Record<string, unknown> | null;
-        const competitorTechUids = Array.isArray(ed?.competitorTechUids)
-          ? (ed.competitorTechUids as string[])
-          : undefined;
-        if (seeds.urls.length > 0) {
-          await runLookalikeAgent({
-            campaignId,
-            userId: camp.createdById,
-            clientUrls: seeds.urls,
-            competitorTechUids,
+      if (await isCampaignBudgetExhausted(campaignId)) {
+        log.info({ campaignId }, "[maintenance.worker] top-up: budget exhausted after multi-source — skipping remaining discovery agents");
+      } else {
+        await run("linkedin discovery", () => runLinkedInDiscoveryAgent(campaignId));
+        if (!(await isCampaignBudgetExhausted(campaignId))) {
+          await run("community intent", () => runCommunityIntentAgent(campaignId));
+        }
+        if (!(await isCampaignBudgetExhausted(campaignId))) {
+          await run("lookalike agent", async () => {
+            const camp = await prisma.campaign.findUnique({
+              where: { id: campaignId },
+              select: { createdById: true, enrichmentData: true },
+            });
+            if (!camp) return;
+            const seeds = await resolveLookalikeSeeds(campaignId);
+            const ed = camp.enrichmentData as Record<string, unknown> | null;
+            const competitorTechUids = Array.isArray(ed?.competitorTechUids)
+              ? (ed.competitorTechUids as string[])
+              : undefined;
+            if (seeds.urls.length > 0) {
+              await runLookalikeAgent({
+                campaignId,
+                userId: camp.createdById,
+                clientUrls: seeds.urls,
+                competitorTechUids,
+              });
+            }
           });
         }
-      });
-      await run("research agent", () => runResearchAgent(campaignId));
+      }
+      await run("research agent", () => dispatchResearchToQueue(campaignId, AGENT_TIMEOUT_MS));
       await run("bulk scoring", () => runBulkLeadScoringAgent(campaignId));
       await run("generate agent", () => runGenerateAgent(campaignId));
       await run("review agent", () => runReviewAgent(campaignId, { followUpPass: true }));
@@ -358,30 +457,40 @@ async function processJob(job: import("bullmq").Job) {
         }
       };
       await runDiscovery("multi-source discovery", () => runMultiSourceDiscoveryAgent(campaignId));
-      await runDiscovery("linkedin discovery", () => runLinkedInDiscoveryAgent(campaignId));
-      await runDiscovery("community intent", () => runCommunityIntentAgent(campaignId));
-      await runDiscovery("lookalike agent", async () => {
-        const camp = await prisma.campaign.findUnique({
-          where: { id: campaignId },
-          select: { createdById: true, enrichmentData: true },
-        });
-        if (!camp) return;
-        const seeds = await resolveLookalikeSeeds(campaignId);
-        const ed = camp.enrichmentData as Record<string, unknown> | null;
-        const competitorTechUids = Array.isArray(ed?.competitorTechUids)
-          ? (ed.competitorTechUids as string[])
-          : undefined;
-        if (seeds.urls.length > 0) {
-          await runLookalikeAgent({
-            campaignId,
-            userId: camp.createdById,
-            clientUrls: seeds.urls,
-            competitorTechUids,
+      if (await isCampaignBudgetExhausted(campaignId)) {
+        log.info({ campaignId }, "[maintenance.worker] discover-leads: budget exhausted after multi-source — skipping remaining discovery agents");
+      } else {
+        await runDiscovery("linkedin discovery", () => runLinkedInDiscoveryAgent(campaignId));
+        if (!(await isCampaignBudgetExhausted(campaignId))) {
+          await runDiscovery("community intent", () => runCommunityIntentAgent(campaignId));
+        }
+        if (!(await isCampaignBudgetExhausted(campaignId))) {
+          await runDiscovery("lookalike agent", async () => {
+            const camp = await prisma.campaign.findUnique({
+              where: { id: campaignId },
+              select: { createdById: true, enrichmentData: true },
+            });
+            if (!camp) return;
+            const seeds = await resolveLookalikeSeeds(campaignId);
+            const ed = camp.enrichmentData as Record<string, unknown> | null;
+            const competitorTechUids = Array.isArray(ed?.competitorTechUids)
+              ? (ed.competitorTechUids as string[])
+              : undefined;
+            if (seeds.urls.length > 0) {
+              await runLookalikeAgent({
+                campaignId,
+                userId: camp.createdById,
+                clientUrls: seeds.urls,
+                competitorTechUids,
+              });
+            }
           });
         }
-      });
-      await runDiscovery("research agent", () => runResearchAgent(campaignId));
+      }
+      await runDiscovery("research agent", () => dispatchResearchToQueue(campaignId, AGENT_TIMEOUT_MS));
       await runDiscovery("bulk scoring", () => runBulkLeadScoringAgent(campaignId));
+      await runDiscovery("generate agent", () => runGenerateAgent(campaignId));
+      await runDiscovery("review agent", () => runReviewAgent(campaignId, { followUpPass: true }));
       log.info({ campaignId }, "[maintenance.worker] Initial lead discovery complete");
       return { campaignId };
     }
@@ -450,36 +559,62 @@ async function processJob(job: import("bullmq").Job) {
       });
       log.info({ recovered: recovered.count, failed: exhausted.count }, "[maintenance.worker] Recovered stuck SENDING messages");
       const recoverableCampaigns = await prisma.campaign.findMany({
-        where: { id: { in: affectedCampaignIds }, senderMailboxId: { not: null } },
+        where: {
+          id: { in: affectedCampaignIds },
+          OR: [
+            { senderMailboxId: { not: null } },
+            { senderMailboxes: { some: {} } },
+          ],
+        },
         select: { id: true },
       });
       for (let i = 0; i < recoverableCampaigns.length; i++) {
         const campaign = recoverableCampaigns[i];
         const jitterMs = i * 30_000 + Math.floor(Math.random() * 60_000);
         try {
-          await sendQueue.add(
-            "send-batch",
-            { campaignId: campaign.id },
-            {
-              jobId: `send-batch-${campaign.id}`,
-              priority: 1,
-              delay: jitterMs,
-              removeOnComplete: { age: 300 },
-              removeOnFail: { age: 3600 },
-            }
-          );
+          await enqueueSendBatchIfIdle(campaign.id, {
+            delay: jitterMs,
+            removeOnFail: { age: 3600 },
+          });
         } catch (error) {
           log.error({ campaignId: campaign.id, error }, "[maintenance.worker] Failed to enqueue send-batch after recovery");
         }
       }
+      const activeSendIntentCampaigns = await prisma.sendIntent
+        .findMany({
+          where: {
+            targetType: "OUTREACH_MESSAGE",
+            status: { in: ["PENDING", "DISPATCHING", "UNKNOWN", "RECONCILING"] },
+            campaignId: { not: null },
+          },
+          select: { campaignId: true },
+          distinct: ["campaignId"],
+        })
+        .catch(() =>
+          prisma.sendIntent
+            .findMany({
+              where: {
+                status: { in: ["PENDING", "DISPATCHING", "UNKNOWN", "RECONCILING"] },
+                campaignId: { not: null },
+              },
+              select: { campaignId: true },
+              distinct: ["campaignId"],
+            })
+            .catch(() => []),
+        );
+      const protectedCampaignIds = activeSendIntentCampaigns
+        .map((row) => row.campaignId)
+        .filter((id): id is string => Boolean(id));
+
       const stuckSendingCampaigns = await prisma.campaign.findMany({
         where: {
           status: "SENDING",
           deletedAt: null,
+          ...(protectedCampaignIds.length > 0 ? { id: { notIn: protectedCampaignIds } } : {}),
           leads: {
             none: {
               outreachMessages: {
-                some: { deliveryState: "SENDING" },
+                some: { deliveryState: { in: ["AUTHORIZED", "DISPATCHING", "SENDING"] } },
               },
             },
           },
@@ -845,82 +980,27 @@ async function processJob(job: import("bullmq").Job) {
       }
 
       // ── SendIntent dispatch recovery ──────────────────────────────────────
-      // Find SendIntent records stuck in DISPATCHING for >10 min — these
-      // indicate a crash between provider acceptance and DB commit.
-      const stuckSendIntentCutoff = new Date(Date.now() - 10 * 60_000);
-      const stuckIntents = await prisma.sendIntent.findMany({
-        where: {
-          status: "DISPATCHING",
-          updatedAt: { lt: stuckSendIntentCutoff },
-        },
-        select: { idempotencyKey: true, outreachMessageId: true, leadId: true },
-        take: 100,
-      });
-
-      let intentReconciled = 0;
-      if (stuckIntents.length > 0) {
-        // Batch-fetch all affected OutreachMessages in one round-trip
-        const msgIds = stuckIntents.map((i) => i.outreachMessageId);
-        const messages = await prisma.outreachMessage.findMany({
-          where: { id: { in: msgIds } },
-          select: { id: true, deliveryState: true, externalMessageId: true },
-        });
-        const msgMap = new Map(messages.map((m) => [m.id, m]));
-
-        // Partition intents: ACCEPTED (provider confirmed) vs UNKNOWN (re-attempt)
-        const acceptedKeys: string[] = [];
-        const acceptedProviderIds = new Map<string, string>(); // key → providerMessageId
-        const unknownKeys: string[] = [];
-        const unknownLeadIds: string[] = [];
-
-        for (const intent of stuckIntents) {
-          const msg = msgMap.get(intent.outreachMessageId);
-          if (msg?.deliveryState === "SENT" && msg.externalMessageId) {
-            acceptedKeys.push(intent.idempotencyKey);
-            acceptedProviderIds.set(intent.idempotencyKey, msg.externalMessageId);
-          } else {
-            unknownKeys.push(intent.idempotencyKey);
-            unknownLeadIds.push(intent.leadId);
-          }
-        }
-
-        // Two bounded set-based writes — run in parallel
-        const [acceptedResult, unknownResult] = await Promise.all([
-          acceptedKeys.length > 0
-            ? prisma.sendIntent.updateMany({
-                where: {
-                  idempotencyKey: { in: acceptedKeys },
-                  status: "DISPATCHING", // guard: only advance if still stuck
-                },
-                data: { status: "ACCEPTED", updatedAt: new Date() },
-              })
-            : Promise.resolve({ count: 0 }),
-          unknownKeys.length > 0
-            ? prisma.sendIntent.updateMany({
-                where: {
-                  idempotencyKey: { in: unknownKeys },
-                  status: "DISPATCHING",
-                },
-                data: { status: "UNKNOWN", updatedAt: new Date() },
-              })
-            : Promise.resolve({ count: 0 }),
-        ]);
-
-        intentReconciled = acceptedResult.count;
-
-        if (unknownResult.count > 0) {
-          log.warn(
-            { unknownCount: unknownResult.count, leadIds: unknownLeadIds },
-            "[maintenance.worker] recover-dlq: DISPATCHING SendIntent outcome unknown — marked UNKNOWN for re-attempt",
-          );
-        }
-      }
+      // Delegate to canonical fenced stale-lease & UNKNOWN reconciliation sweepers
+      // so SendIntent transitions, QuotaReservation states, and OutboxEvents remain valid.
+      const staleSweep = await sweepStaleLeases();
+      const unknownSweep = await sweepUnknownIntents();
+      const intentReconciled =
+        staleSweep.reclaimed +
+        staleSweep.routedToUnknown +
+        unknownSweep.resolvedSent +
+        unknownSweep.resolvedFailed +
+        unknownSweep.escalatedToHumanReview;
 
       log.info(
-        { leaseRecovered, intentReconciled, stuckIntents: stuckIntents.length },
+        {
+          leaseRecovered,
+          intentReconciled,
+          staleSweep,
+          unknownSweep,
+        },
         "[maintenance.worker] recover-dlq: Complete",
       );
-      return { leaseRecovered, intentReconciled };
+      return { leaseRecovered, intentReconciled, staleSweep, unknownSweep };
     }
 
     case "reconcile-operations": {
@@ -960,38 +1040,130 @@ async function processJob(job: import("bullmq").Job) {
 
     case "handle-send-intent-sent":
     case "handle-send-intent-failed": {
-      // OutboxEvent relay delivers SEND_INTENT_SENT / SEND_INTENT_FAILED here.
-      // At this point the DB is already in terminal state (finalizeSendIntent committed).
-      // This handler is the extension point for downstream reactions:
-      //   - lead state machine advancement
-      //   - reply-poll scheduling
-      //   - CRM sync
-      // Currently a structured log + no-op; replace with lead FSM call when ready.
-      const { outboxEventId, eventType, aggregateId, payload } = job.data;
-      log.info(
-        { outboxEventId, eventType, sendIntentId: aggregateId, payload },
-        `[maintenance.worker] ${job.name}: SendIntent terminal event received — downstream handlers pending`,
-      );
-      return { handled: true, outboxEventId, eventType };
+      const { outboxEventId, eventType, aggregateId, payload } = job.data ?? {};
+      const sendIntentId =
+        typeof payload?.sendIntentId === "string"
+          ? payload.sendIntentId
+          : typeof aggregateId === "string"
+            ? aggregateId
+            : "";
+      if (!sendIntentId) {
+        log.warn({ outboxEventId, eventType }, `[maintenance.worker] ${job.name}: missing sendIntentId`);
+        return { handled: false, outboxEventId, eventType };
+      }
+      const outcome = await handleSendIntentTerminalOutcome({
+        sendIntentId,
+        workerId: `maintenance-worker:${job.id ?? "unknown"}`,
+      });
+      return { ...outcome, outboxEventId, eventType };
     }
 
     case "handle-send-intent-human-review": {
-      const { outboxEventId, payload } = job.data;
-      log.error(
-        { outboxEventId, payload },
-        "[maintenance.worker] 🚨 SEND_INTENT_HUMAN_REVIEW_REQUIRED — operator must manually confirm delivery and settle quota",
-      );
-      return { handled: true, outboxEventId };
+      const { outboxEventId, aggregateId, payload } = job.data ?? {};
+      const sendIntentId =
+        typeof payload?.sendIntentId === "string"
+          ? payload.sendIntentId
+          : typeof aggregateId === "string"
+            ? aggregateId
+            : "";
+      const outcome = sendIntentId
+        ? await handleSendIntentHumanReviewEvent({
+            sendIntentId,
+            reason: typeof payload?.reason === "string" ? payload.reason : undefined,
+          })
+        : { handled: false, sendIntentId: "" };
+      return { ...outcome, outboxEventId };
+    }
+
+    case "handle-reply-classified": {
+      const { outboxEventId, aggregateId, payload } = job.data ?? {};
+      const replyId =
+        typeof payload?.replyId === "string"
+          ? payload.replyId
+          : typeof aggregateId === "string"
+            ? aggregateId
+            : "";
+      const intent = typeof payload?.intent === "string" ? payload.intent : "";
+      if (!replyId) {
+        log.warn({ outboxEventId }, "[maintenance.worker] handle-reply-classified: missing replyId");
+        return { handled: false, outboxEventId };
+      }
+
+      const draftable =
+        intent !== "" &&
+        intent !== "UNKNOWN" &&
+        intent !== "NOT_INTERESTED" &&
+        intent !== "NEGATIVE" &&
+        intent !== "OUT_OF_OFFICE";
+
+      if (draftable) {
+        const replyRow = await prisma.reply.findUnique({
+          where: { id: replyId },
+          select: { id: true, draftBody: true, draftIntent: true, deletedAt: true },
+        });
+        if (replyRow && !replyRow.deletedAt && (replyRow.draftBody === null || replyRow.draftIntent !== intent)) {
+          await emailGenerationQueue.add(
+            "generate-reply-draft",
+            { replyId },
+            {
+              jobId: `generate-reply-draft-${replyId}`,
+              attempts: 3,
+              backoff: { type: "exponential", delay: 10_000 },
+              removeOnComplete: { age: 300 },
+              removeOnFail: { age: 3600 },
+            },
+          );
+        }
+      }
+
+      return { handled: true, outboxEventId, replyId, intent };
+    }
+
+    case "handle-crm-sync-requested": {
+      const { outboxEventId, aggregateId, payload } = job.data ?? {};
+      const leadId =
+        typeof payload?.leadId === "string"
+          ? payload.leadId
+          : typeof aggregateId === "string"
+            ? aggregateId
+            : "";
+      const replyId = typeof payload?.replyId === "string" ? payload.replyId : undefined;
+      const intent = typeof payload?.intent === "string" ? payload.intent : "";
+
+      if (!leadId) {
+        log.warn({ outboxEventId }, "[maintenance.worker] handle-crm-sync-requested: missing leadId");
+        return { handled: false, outboxEventId };
+      }
+
+      if (intent === "POSITIVE" || intent === "MEETING_REQUEST") {
+        const leadRow = await prisma.lead.findUnique({
+          where: { id: leadId },
+          select: { campaign: { select: { orgId: true } } },
+        });
+        const orgId = leadRow?.campaign?.orgId;
+        if (orgId) {
+          await syncLeadToCrm({
+            orgId,
+            leadId,
+            replyId,
+            intent,
+            eventType: intent === "MEETING_REQUEST" ? "MEETING_REQUEST" : "POSITIVE_REPLY",
+          });
+        }
+      }
+
+      return { handled: true, outboxEventId, leadId, intent };
     }
 
     case "handle-outbox-event": {
-      // Generic handler for unrecognised outbox event types — structured log only.
-      const { outboxEventId, eventType, aggregateType, aggregateId } = job.data;
+      // Legacy EMAIL_SEND_REQUESTED events remain isolated and are never claimed as succeeded here.
+      const { outboxEventId, eventType, aggregateType, aggregateId } = job.data ?? {};
+      const legacyIsolated = eventType === "EMAIL_SEND_REQUESTED";
       log.info(
-        { outboxEventId, eventType, aggregateType, aggregateId },
-        "[maintenance.worker] Unhandled outbox event type received — no-op",
+        { outboxEventId, eventType, aggregateType, aggregateId, legacyIsolated },
+        "[maintenance.worker] Outbox event ignored — no handler bound",
       );
-      return { handled: false, outboxEventId, eventType };
+      return { handled: false, legacyIsolated, outboxEventId, eventType };
     }
 
     case "reconcile-quota": {
@@ -1022,6 +1194,72 @@ async function processJob(job: import("bullmq").Job) {
       const result = await sweepFailedProposalPersistences();
       log.info({ ...result }, "[maintenance.worker] Proposal persistence recovery complete");
       return result;
+    }
+
+    case "retry-not-found-enrichment": {
+      // Gap 6: Re-attempt email enrichment for NOT_FOUND leads that were enriched
+      // more than 7 days ago. This catches leads whose emails couldn't be found
+      // previously but may now resolve due to new API keys, provider recovery, or
+      // updated SERP/website data.
+      const RETRY_NOT_FOUND_STALENESS_MS = 7 * 24 * 60 * 60_000;
+      const RETRY_NOT_FOUND_BATCH_SIZE = 100;
+      const stalenessCutoff = new Date(Date.now() - RETRY_NOT_FOUND_STALENESS_MS);
+
+      const activeCampaigns = await prisma.campaign.findMany({
+        where: { status: { in: ["SENDING", "QUEUED"] }, deletedAt: null },
+        select: { id: true },
+      });
+
+      if (activeCampaigns.length === 0) {
+        return { checked: 0, requeued: 0 };
+      }
+
+      const campaignIds = activeCampaigns.map((c) => c.id);
+      let totalRequeued = 0;
+
+      for (const campaignId of campaignIds) {
+        // Only retry leads that:
+        // 1. Are NOT_FOUND (exhausted all providers last time)
+        // 2. Were last enriched more than 7 days ago (avoid tight retry loops)
+        // 3. Are not disqualified
+        // 4. Still have no email
+        const retryableleads = await prisma.lead.findMany({
+          where: {
+            campaignId,
+            deletedAt: null,
+            emailStatus: "NOT_FOUND",
+            email: null,
+            recommendedAction: { not: "DISQUALIFY" },
+            lastEnrichedAt: { lt: stalenessCutoff },
+          },
+          select: { id: true },
+          take: RETRY_NOT_FOUND_BATCH_SIZE,
+        });
+
+        if (retryableleads.length === 0) continue;
+
+        const leadIds = retryableleads.map((l) => l.id);
+
+        // Reset emailStatus to NOT_ATTEMPTED so the enrichment agent picks them up
+        await prisma.lead.updateMany({
+          where: { id: { in: leadIds }, emailStatus: "NOT_FOUND" },
+          data: { emailStatus: "NOT_ATTEMPTED" },
+        });
+
+        await enqueueEnrichmentBatches(leadIds, campaignId);
+        totalRequeued += leadIds.length;
+
+        log.info(
+          { campaignId, count: leadIds.length },
+          "[maintenance.worker] retry-not-found-enrichment: re-queued NOT_FOUND leads for enrichment retry",
+        );
+      }
+
+      log.info(
+        { campaigns: campaignIds.length, requeued: totalRequeued },
+        "[maintenance.worker] retry-not-found-enrichment complete",
+      );
+      return { checked: campaignIds.length, requeued: totalRequeued };
     }
 
     default:

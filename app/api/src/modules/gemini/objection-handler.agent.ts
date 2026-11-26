@@ -594,7 +594,7 @@ export async function runObjectionHandlerForCampaign(
     const replies = await prisma.reply.findMany({
         where: {
             lead: { campaignId },
-            intent: { in: ["POSITIVE", "MEETING_REQUEST", "QUESTION", "NOT_INTERESTED"] },
+            intent: { in: ["POSITIVE", "MEETING_REQUEST", "QUESTION"] },
             requiresHumanReview: true,
             draftBody: null,
             deletedAt: null,

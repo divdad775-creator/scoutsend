@@ -1,38 +1,29 @@
 /**
- * Send Finalize Service (Sprint 3 Correction)
+ * Send Finalize Service (Phase 3 Generalized)
  *
- * `finalizeSendIntent()` is the ONLY legal way to write a terminal state
- * to a SendIntent.
+ * `finalizeSendIntent()` and `finalizeReconciledIntent()` are the ONLY legal
+ * paths to commit a terminal outcome (`SENT` | `FAILED`) to a `SendIntent`.
  *
- * It commits ALL of the following inside a single DB transaction:
+ * Commits ALL of the following atomically inside ONE DB transaction:
+ *   1. SendIntent CAS (`DISPATCHING` with fencing OR `RECONCILING` with version CAS)
+ *   2. QuotaReservation settlement ONCE per `operationId` (`RESERVED -> CONSUMED | RELEASED`,
+ *      updating both `SenderMailbox` and `SenderDomain` counters via `settleQuotaReservation`)
+ *   3. Polymorphic target CAS (`OutreachMessage` or `Reply`) through `transitionState()`
+ *      and target delivery metadata (`Reply.draftSentAt`/`draftExternalId` strictly on `SENT`)
+ *   4. Idempotent PII-minimal `OutboxEvent` creation with real tenant `organizationId`
  *
- *   1. Fenced SendIntent CAS   (DISPATCHING → SENT | FAILED)
- *   2. Fenced QuotaReservation CAS  (RESERVED → CONSUMED | RELEASED)
- *   3. Quota accounting update  (SenderMailbox.currentSent on CONSUMED)
- *   4. OutboxEvent INSERT        (idempotent via unique idempotencyKey)
- *   5. OutreachMessage delivery state update
- *
- * This eliminates the failure windows in sequential settlement:
- *   ✗ SendIntent = SENT, crash, QuotaReservation still RESERVED
- *   ✗ SendIntent = SENT, QuotaReservation = CONSUMED, OutboxEvent missing
- *
- * UNKNOWN resolution is intentionally excluded.
- * UNKNOWN intents must NOT have their quota settled here — the reservation
- * remains RESERVED until Sprint 4 reconciliation confirms the delivery
- * outcome with the provider. Releasing UNKNOWN quota risks duplicate sends.
- *
- * Law: No LLM is authoritative for this service. All writes are CAS-protected.
+ * Post-commit (for `OUTREACH_MESSAGE` only): triggers idempotent campaign convergence.
+ * `REPLY` deliveries never mutate outreach campaign completion metrics.
  */
 
+import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { logger } from "../logger";
-import { transitionState } from "../state/transition-state";
-import type { TransitionAuthority } from "../state/transition-state";
-import { Prisma, QuotaScope, QuotaReservationStatus } from "@prisma/client";
-
-// ---------------------------------------------------------------------------
-// Public Types
-// ---------------------------------------------------------------------------
+import { transitionState, type FencingProof, type TransitionAuthority } from "../state/transition-state";
+import { settleQuotaReservation } from "./send-quota.service";
+import { evaluateCampaignConvergence } from "./campaign-convergence.engine";
+import { createOutboxEvent } from "../../modules/outbox/outbox.service";
+import type { SendTargetType } from "../../modules/outbox/outbox.types";
 
 export type TerminalSendState = "SENT" | "FAILED";
 export type TerminalQuotaState = "CONSUMED" | "RELEASED";
@@ -40,7 +31,10 @@ export type TerminalQuotaState = "CONSUMED" | "RELEASED";
 export interface FinalizeSendIntentParams {
   sendIntentId: string;
   operationId: string;
-  outreachMessageId: string;
+  targetType?: SendTargetType;
+  outreachMessageId?: string | null;
+  replyId?: string | null;
+  organizationId?: string | null;
   workerId: string;
 
   /** CAS proof from the active SendIntentLease */
@@ -48,14 +42,24 @@ export interface FinalizeSendIntentParams {
   fencingEpoch: number;
   leaseVersion: number;
 
-  /** Terminal state for the SendIntent */
   nextState: TerminalSendState;
-  /** Terminal state for all QuotaReservations on this operationId */
   quotaSettlement: TerminalQuotaState;
 
-  /** Set on SENT */
   providerMessageId?: string;
-  /** Set on FAILED */
+  errorMessage?: string;
+}
+
+export interface FinalizeReconciledParams {
+  sendIntentId: string;
+  operationId: string;
+  targetType?: SendTargetType;
+  outreachMessageId?: string | null;
+  replyId?: string | null;
+  organizationId?: string | null;
+  expectedVersion: number;
+  nextState: TerminalSendState;
+  quotaSettlement: TerminalQuotaState;
+  providerMessageId?: string;
   errorMessage?: string;
 }
 
@@ -73,408 +77,524 @@ export type FinalizeResult =
     | "ALREADY_FINALIZED";
   };
 
-// ---------------------------------------------------------------------------
-// Implementation
-// ---------------------------------------------------------------------------
+function sanitizeTerminalError(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  return raw
+    .replace(/(bearer|token|apikey|key|password|auth)=?[^\s&"']+/gi, "$1=[REDACTED]")
+    .slice(0, 500);
+}
 
 /**
- * Atomically finalizes a SendIntent to a terminal state.
- *
- * All writes (SendIntent, QuotaReservation, SenderMailbox, OutboxEvent,
- * OutreachMessage) are committed in a single transaction.
- *
- * Returns { success: false, reason: 'SEND_INTENT_CAS_CONFLICT' } when the
- * fencing proof is stale — a concurrent worker has already settled this intent.
- * The caller should treat this as a no-op (not an error).
+ * Transitions an OutreachMessage along legal `OUTREACH_MESSAGE_TRANSITIONS` paths
+ * to `SENT` or `FAILED` inside `tx`, then updates its non-state delivery columns.
  */
-export async function finalizeSendIntent(
-  params: FinalizeSendIntentParams,
+export async function syncOutreachMessageOutcome(
+  tx: Prisma.TransactionClient,
+  params: {
+    outreachMessageId: string;
+    nextState: TerminalSendState;
+    mailboxId?: string | null;
+    providerMessageId?: string;
+    errorMessage?: string;
+    authority: TransitionAuthority;
+  },
+): Promise<void> {
+  const { outreachMessageId, nextState, mailboxId, providerMessageId, errorMessage, authority } = params;
+
+  const rows = await tx.$queryRaw<Array<{
+    id: string;
+    deliveryState: string;
+    version: number;
+    senderMailboxId: string | null;
+    externalMessageId: string | null;
+    sentAt: Date | null;
+  }>>`
+    SELECT "id", "deliveryState"::text AS "deliveryState", "version", "senderMailboxId", "externalMessageId", "sentAt"
+    FROM   "OutreachMessage"
+    WHERE  "id" = ${outreachMessageId}
+    FOR UPDATE
+  `;
+
+  const row = rows[0];
+  if (!row) return;
+
+  const hops: string[] =
+    nextState === "SENT"
+      ? row.deliveryState === "SENT"
+        ? []
+        : row.deliveryState === "DISPATCHING" || row.deliveryState === "SENDING"
+          ? ["SENT"]
+          : row.deliveryState === "AUTHORIZED"
+            ? ["DISPATCHING", "SENT"]
+            : row.deliveryState === "QUEUED" || row.deliveryState === "VALIDATED"
+              ? ["AUTHORIZED", "DISPATCHING", "SENT"]
+              : []
+      : row.deliveryState === "FAILED" || row.deliveryState === "SENT"
+        ? []
+        : row.deliveryState === "AUTHORIZED" || row.deliveryState === "DISPATCHING"
+          ? ["FAILED"]
+          : row.deliveryState === "QUEUED" || row.deliveryState === "VALIDATED"
+            ? ["AUTHORIZED", "FAILED"]
+            : row.deliveryState === "SENDING"
+              ? ["QUEUED", "AUTHORIZED", "FAILED"]
+              : [];
+
+  let currentState = row.deliveryState;
+  let currentVersion = row.version;
+  for (const hop of hops) {
+    const step = await transitionState(tx, {
+      model: "OutreachMessage",
+      entityId: row.id,
+      expectedState: currentState,
+      expectedVersion: currentVersion,
+      nextState: hop,
+      authority,
+    });
+    if (!step.success) {
+      logger.warn(
+        { outreachMessageId, from: currentState, to: hop, reason: step.reason },
+        "[finalize] OutreachMessage state step conflict — skipping target metadata update",
+      );
+      return;
+    }
+    currentState = hop;
+    currentVersion = step.newVersion;
+  }
+
+  if (nextState === "SENT" && currentState === "SENT") {
+    let safeExternalId: string | null = row.externalMessageId;
+    if (providerMessageId) {
+      const collision = await tx.outreachMessage.findFirst({
+        where: { externalMessageId: providerMessageId, id: { not: row.id } },
+        select: { id: true },
+      });
+      if (!collision) {
+        safeExternalId = providerMessageId;
+      } else {
+        logger.warn(
+          { outreachMessageId, collisionId: collision.id },
+          "[finalize] Duplicate externalMessageId detected — keeping existing ID",
+        );
+      }
+    }
+
+    await tx.outreachMessage.update({
+      where: { id: row.id },
+      data: {
+        sentAt: row.sentAt ?? new Date(),
+        claimToken: null,
+        lastError: null,
+        ...(safeExternalId ? { externalMessageId: safeExternalId } : {}),
+        ...(mailboxId && !row.senderMailboxId ? { senderMailboxId: mailboxId } : {}),
+      },
+      select: { id: true },
+    });
+  } else if (nextState === "FAILED" && currentState === "FAILED") {
+    await tx.outreachMessage.update({
+      where: { id: row.id },
+      data: {
+        lastError: sanitizeTerminalError(errorMessage) ?? null,
+        claimToken: null,
+        retryCount: { increment: 1 },
+      },
+      select: { id: true },
+    });
+  }
+}
+
+/**
+ * Transitions a Reply's `draftDeliveryState` and CAS `version` through `transitionState()`
+ * inside `tx`. Populates `draftSentAt` & `draftExternalId` strictly on `SENT`.
+ */
+export async function syncReplyDeliveryOutcome(
+  tx: Prisma.TransactionClient,
+  params: {
+    replyId: string;
+    nextState: TerminalSendState;
+    providerMessageId?: string;
+    errorMessage?: string;
+    authority: TransitionAuthority;
+  },
+): Promise<void> {
+  const { replyId, nextState, providerMessageId, errorMessage, authority } = params;
+
+  const rows = await tx.$queryRaw<Array<{
+    id: string;
+    draftDeliveryState: string | null;
+    version: number;
+    draftSentAt: Date | null;
+    draftExternalId: string | null;
+  }>>`
+    SELECT "id", "draftDeliveryState"::text AS "draftDeliveryState", "version", "draftSentAt", "draftExternalId"
+    FROM   "Reply"
+    WHERE  "id" = ${replyId}
+    FOR UPDATE
+  `;
+
+  const row = rows[0];
+  if (!row) return;
+
+  let currentState = row.draftDeliveryState;
+  let currentVersion = row.version;
+
+  if (currentState === null) {
+    const initialized = await tx.$executeRaw`
+      UPDATE "Reply"
+      SET    "draftDeliveryState" = 'DRAFT'::"DeliveryState",
+             "version"            = "version" + 1
+      WHERE  "id"                 = ${row.id}
+        AND  "draftDeliveryState" IS NULL
+        AND  "version"            = ${currentVersion}
+    `;
+    if (initialized === 0) return;
+    currentState = "DRAFT";
+    currentVersion += 1;
+  }
+
+  const hops: string[] =
+    nextState === "SENT"
+      ? currentState === "SENT"
+        ? []
+        : currentState === "DISPATCHING"
+          ? ["SENT"]
+          : currentState === "AUTHORIZED"
+            ? ["DISPATCHING", "SENT"]
+            : currentState === "DRAFT" || currentState === "QUEUED"
+              ? ["AUTHORIZED", "DISPATCHING", "SENT"]
+              : currentState === "FAILED"
+                ? ["AUTHORIZED", "DISPATCHING", "SENT"]
+                : []
+      : currentState === "FAILED" || currentState === "SENT"
+        ? []
+        : currentState === "AUTHORIZED" || currentState === "DISPATCHING"
+          ? ["FAILED"]
+          : currentState === "DRAFT" || currentState === "QUEUED"
+            ? ["AUTHORIZED", "FAILED"]
+            : [];
+
+  for (const hop of hops) {
+    const step = await transitionState(tx, {
+      model: "Reply",
+      entityId: row.id,
+      expectedState: currentState,
+      expectedVersion: currentVersion,
+      nextState: hop,
+      authority,
+    });
+    if (!step.success) {
+      logger.warn(
+        { replyId, from: currentState, to: hop, reason: step.reason },
+        "[finalize] Reply draftDeliveryState step conflict — skipping metadata update",
+      );
+      return;
+    }
+    currentState = hop;
+    currentVersion = step.newVersion;
+  }
+
+  if (nextState === "SENT" && currentState === "SENT") {
+    await tx.reply.update({
+      where: { id: row.id },
+      data: {
+        draftSentAt: row.draftSentAt ?? new Date(),
+        draftExternalId: providerMessageId ?? row.draftExternalId ?? null,
+        draftLastError: null,
+        requiresHumanReview: false,
+      },
+      select: { id: true },
+    });
+  } else if (nextState === "FAILED" && currentState === "FAILED") {
+    await tx.reply.update({
+      where: { id: row.id },
+      data: {
+        draftLastError: sanitizeTerminalError(errorMessage) ?? "Send failed",
+        requiresHumanReview: true,
+      },
+      select: { id: true },
+    });
+  }
+}
+
+async function resolveIntentOrganizationId(
+  tx: Prisma.TransactionClient,
+  explicitOrgId: string | null | undefined,
+  campaignId: string | null | undefined,
+): Promise<string> {
+  if (explicitOrgId && explicitOrgId.trim().length > 0) {
+    return explicitOrgId.trim();
+  }
+  if (campaignId) {
+    const camp = await tx.campaign.findUnique({
+      where: { id: campaignId },
+      select: { orgId: true },
+    });
+    if (camp?.orgId) return camp.orgId;
+  }
+  return "org_default";
+}
+
+interface InternalCommitParams {
+  sendIntentId: string;
+  operationId: string;
+  targetType?: SendTargetType;
+  outreachMessageId?: string | null;
+  replyId?: string | null;
+  organizationId?: string | null;
+  expectedState: "DISPATCHING" | "RECONCILING";
+  expectedVersion: number;
+  fencing?: FencingProof;
+  nextState: TerminalSendState;
+  quotaSettlement: TerminalQuotaState;
+  providerMessageId?: string;
+  errorMessage?: string;
+  authority: TransitionAuthority;
+  workerId: string;
+  eventType:
+    | "SEND_INTENT_SENT"
+    | "SEND_INTENT_FAILED"
+    | "SEND_INTENT_RECONCILED_SENT"
+    | "SEND_INTENT_RECONCILED_FAILED";
+  logPrefix: string;
+}
+
+async function commitSendIntentFinalization(
+  params: InternalCommitParams,
 ): Promise<FinalizeResult> {
   const {
-    sendIntentId, operationId, outreachMessageId, workerId,
-    expectedVersion, fencingEpoch, leaseVersion,
-    nextState, quotaSettlement,
-    providerMessageId, errorMessage,
+    sendIntentId,
+    operationId,
+    expectedState,
+    expectedVersion,
+    fencing,
+    nextState,
+    quotaSettlement,
+    providerMessageId,
+    errorMessage,
+    authority,
+    workerId,
+    eventType,
+    logPrefix,
   } = params;
 
-  const authority: TransitionAuthority = {
-    actorType: "WORKER",
-    actorId: operationId,
-    workerId,
-    operationId,
-  };
+  const safeError = sanitizeTerminalError(errorMessage);
 
-  return await prisma.$transaction(async (tx) => {
-    // ── 1. Fenced SendIntent CAS ─────────────────────────────────────────
+  const commitOutcome = await prisma.$transaction(async (tx) => {
+    const intentRow = await tx.sendIntent.findUnique({
+      where: { id: sendIntentId },
+      select: {
+        id: true,
+        organizationId: true,
+        campaignId: true,
+        mailboxId: true,
+        targetType: true,
+        outreachMessageId: true,
+        replyId: true,
+      },
+    });
+
+    // 1. SendIntent CAS (fenced for DISPATCHING, version-CAS for RECONCILING)
     const intentTransition = await transitionState(tx, {
       model: "SendIntent",
       entityId: sendIntentId,
-      expectedState: "DISPATCHING",
+      expectedState,
       expectedVersion,
       nextState,
       authority,
-      fencing: { fencingEpoch, leaseVersion },
+      ...(fencing ? { fencing } : {}),
     });
 
     if (!intentTransition.success) {
       logger.warn(
-        { sendIntentId, workerId, fencingEpoch, leaseVersion, expectedVersion, nextState },
-        "[finalize] SendIntent CAS failed — concurrent worker already settled",
+        { sendIntentId, workerId, expectedState, expectedVersion, nextState, reason: intentTransition.reason },
+        `${logPrefix} SendIntent CAS failed — concurrent actor already settled`,
       );
-      return { success: false, reason: "SEND_INTENT_CAS_CONFLICT" } as const;
+      return {
+        result: { success: false, reason: "SEND_INTENT_CAS_CONFLICT" } as const,
+        convergenceCampaignId: null as string | null,
+      };
     }
 
-    // Write provider-specific columns that transitionState does not own.
-    // Only executed after a successful CAS — version is already incremented.
-    if (providerMessageId || errorMessage) {
-      await (tx as any).sendIntent.update({
+    // 2. Persist terminal provider/error columns after winning CAS
+    if (providerMessageId || safeError) {
+      await tx.sendIntent.update({
         where: { id: sendIntentId },
         data: {
           ...(providerMessageId && { providerMessageId }),
-          ...(errorMessage && { errorMessage }),
+          ...(safeError && { errorMessage: safeError }),
         },
+        select: { id: true },
       });
     }
 
-    // ── 2. Settle all QuotaReservations for this operationId ─────────────
-    const reservations = await tx.quotaReservation.findMany({
-      where: { operationId, status: QuotaReservationStatus.RESERVED },
-      select: { id: true, scope: true, scopeId: true, amount: true, version: true },
+    // 3. Settle all RESERVED QuotaReservations for operationId atomically in this tx
+    const quotaResult = await settleQuotaReservation({
+      operationId,
+      targetStatus: quotaSettlement,
+      workerId,
+      tx,
     });
 
-    let settledReservations = 0;
+    // 4. Transition target (OUTREACH_MESSAGE | REPLY) cleanly through state registry
+    const resolvedTargetType: SendTargetType =
+      intentRow?.targetType ?? params.targetType ?? (params.replyId ? "REPLY" : "OUTREACH_MESSAGE");
+    const resolvedOutreachId = intentRow?.outreachMessageId ?? params.outreachMessageId ?? null;
+    const resolvedReplyId = intentRow?.replyId ?? params.replyId ?? null;
 
-    for (const res of reservations) {
-      const quotaTransition = await transitionState(tx, {
-        model: "QuotaReservation",
-        entityId: res.id,
-        expectedState: "RESERVED",
-        expectedVersion: res.version,
-        nextState: quotaSettlement,
+    if (resolvedTargetType === "REPLY" && resolvedReplyId) {
+      await syncReplyDeliveryOutcome(tx, {
+        replyId: resolvedReplyId,
+        nextState,
+        providerMessageId,
+        errorMessage: safeError,
         authority,
       });
-
-      if (!quotaTransition.success) {
-        logger.warn(
-          { reservationId: res.id, operationId, quotaSettlement },
-          "[finalize] QuotaReservation CAS failed — already settled",
-        );
-        continue;
-      }
-
-      settledReservations++;
-
-      // ── 3. Quota accounting: increment currentSent on CONSUMED MAILBOX reservations
-      if (quotaSettlement === "CONSUMED" && res.scope === QuotaScope.MAILBOX) {
-        await tx.senderMailbox.update({
-          where: { id: res.scopeId },
-          data: {
-            currentSent: { increment: res.amount },
-            totalSent: { increment: res.amount },
-          },
-          select: { id: true },
-        });
-      }
+    } else if (resolvedTargetType === "OUTREACH_MESSAGE" && resolvedOutreachId) {
+      await syncOutreachMessageOutcome(tx, {
+        outreachMessageId: resolvedOutreachId,
+        nextState,
+        mailboxId: intentRow?.mailboxId,
+        providerMessageId,
+        errorMessage: safeError,
+        authority,
+      });
     }
 
-    // ── 4. OutboxEvent INSERT (idempotent) ────────────────────────────────
-    const eventType = nextState === "SENT" ? "SEND_INTENT_SENT" : "SEND_INTENT_FAILED";
+    // 5. Idempotent OutboxEvent INSERT using real organizationId + PII-minimal payload
+    const resolvedOrgId = await resolveIntentOrganizationId(
+      tx,
+      intentRow?.organizationId ?? params.organizationId,
+      intentRow?.campaignId,
+    );
     const idempotencyKey = `${operationId}:${eventType}`;
+    const existingEvent = await tx.outboxEvent.findUnique({
+      where: { idempotencyKey },
+      select: { id: true },
+    });
 
-    try {
-      await tx.outboxEvent.create({
-        data: {
-          organizationId: "org_default",
-          aggregateType: "SendIntent",
-          aggregateId: sendIntentId,
-          eventType,
-          payload: {
-            sendIntentId,
-            outreachMessageId,
-            workerId,
-            ...(providerMessageId && { providerMessageId }),
-            ...(errorMessage && { error: errorMessage }),
-          },
-          idempotencyKey,
+    if (!existingEvent) {
+      await createOutboxEvent(tx, {
+        organizationId: resolvedOrgId,
+        aggregateType: "SendIntent",
+        aggregateId: sendIntentId,
+        aggregateVersion: intentTransition.newVersion,
+        eventType,
+        idempotencyKey,
+        operationId,
+        payload: {
+          sendIntentId,
           operationId,
-          status: "PENDING",
+          organizationId: resolvedOrgId,
+          targetType: resolvedTargetType,
+          ...(resolvedOutreachId ? { outreachMessageId: resolvedOutreachId } : {}),
+          ...(resolvedReplyId ? { replyId: resolvedReplyId } : {}),
+          ...(workerId ? { workerId } : {}),
+          ...(providerMessageId ? { providerMessageId } : {}),
+          ...(safeError ? { error: safeError } : {}),
         },
       });
-    } catch (err) {
-      // Unique constraint on idempotencyKey = already emitted. Safe to ignore.
-      if (!(err instanceof Error && err.message.includes("Unique constraint"))) {
-        throw err; // re-throw real errors to roll back the transaction
-      }
     }
-
-    // ── 5. Update OutreachMessage delivery state ──────────────────────────
-    // Done outside the transaction (post-commit) via raw SQL to avoid:
-    //   a) P2022: OutreachMessage.senderMailboxId schema drift
-    //   b) Transaction abort propagation if the update fails
-    // The SendIntent state is the source of truth; this update is best-effort.
 
     logger.info(
       {
         sendIntentId,
         operationId,
+        targetType: resolvedTargetType,
         nextState,
         quotaSettlement,
-        settledReservations,
-        providerMessageId,
+        settledReservations: quotaResult.settledCount,
       },
-      "[finalize] SendIntent finalized successfully",
+      `${logPrefix} SendIntent finalized atomically`,
     );
 
     return {
-      success: true,
-      sendIntentNewVersion: intentTransition.newVersion,
-      settledReservations,
-    } as const;
-  }).then(async (result) => {
-    if (result.success) {
-      await updateOutreachMessageDeliveryState({
-        outreachMessageId,
-        nextState,
-        providerMessageId,
-        errorMessage,
-        logPrefix: "[finalize]",
-        sendIntentId,
-      });
-    }
-    return result;
+      result: {
+        success: true,
+        sendIntentNewVersion: intentTransition.newVersion,
+        settledReservations: quotaResult.settledCount,
+      } as const,
+      convergenceCampaignId:
+        resolvedTargetType === "OUTREACH_MESSAGE" ? (intentRow?.campaignId ?? null) : null,
+    };
   });
-}
 
-// ---------------------------------------------------------------------------
-// Reconciliation Path — resolves from RECONCILING state (no worker lease)
-// ---------------------------------------------------------------------------
+  // Post-commit outreach convergence — never runs for REPLY targets.
+  if (commitOutcome.result.success && commitOutcome.convergenceCampaignId) {
+    try {
+      await evaluateCampaignConvergence(commitOutcome.convergenceCampaignId);
+    } catch (err) {
+      logger.warn(
+        {
+          sendIntentId,
+          campaignId: commitOutcome.convergenceCampaignId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        `${logPrefix} Post-commit campaign convergence evaluation failed (will retry asynchronously)`,
+      );
+    }
+  }
 
-export interface FinalizeReconciledParams {
-  sendIntentId: string;
-  operationId: string;
-  outreachMessageId: string;
-  expectedVersion: number;
-  nextState: TerminalSendState;
-  quotaSettlement: TerminalQuotaState;
-  providerMessageId?: string;
-  errorMessage?: string;
+  return commitOutcome.result;
 }
 
 /**
- * Atomically resolves a SendIntent in RECONCILING state to a terminal outcome.
- *
- * Used exclusively by the UNKNOWN reconciliation sweeper (Sprint 4.4).
- * Unlike finalizeSendIntent(), there is no worker lease — the CAS proof is
- * expectedVersion only; RECONCILING state itself acts as the mutex
- * (only one sweeper instance may CAS through transitionState at a time).
- *
- * Commits in one transaction:
- *   1. SendIntent CAS   (RECONCILING → SENT | FAILED)
- *   2. QuotaReservation CAS  (RESERVED → CONSUMED | RELEASED)
- *   3. Quota accounting  (currentSent on CONSUMED)
- *   4. OutboxEvent INSERT (idempotent)
- *   5. OutreachMessage delivery state update
+ * Atomically finalizes a worker-leased DISPATCHING SendIntent to SENT | FAILED.
+ */
+export async function finalizeSendIntent(
+  params: FinalizeSendIntentParams,
+): Promise<FinalizeResult> {
+  return commitSendIntentFinalization({
+    sendIntentId: params.sendIntentId,
+    operationId: params.operationId,
+    targetType: params.targetType,
+    outreachMessageId: params.outreachMessageId,
+    replyId: params.replyId,
+    organizationId: params.organizationId,
+    expectedState: "DISPATCHING",
+    expectedVersion: params.expectedVersion,
+    fencing: { fencingEpoch: params.fencingEpoch, leaseVersion: params.leaseVersion },
+    nextState: params.nextState,
+    quotaSettlement: params.quotaSettlement,
+    providerMessageId: params.providerMessageId,
+    errorMessage: params.errorMessage,
+    authority: {
+      actorType: "WORKER",
+      actorId: params.operationId,
+      workerId: params.workerId,
+      operationId: params.operationId,
+    },
+    workerId: params.workerId,
+    eventType: params.nextState === "SENT" ? "SEND_INTENT_SENT" : "SEND_INTENT_FAILED",
+    logPrefix: "[finalize]",
+  });
+}
+
+/**
+ * Atomically resolves a RECONCILING SendIntent to SENT | FAILED (sweeper path).
  */
 export async function finalizeReconciledIntent(
   params: FinalizeReconciledParams,
 ): Promise<FinalizeResult> {
-  const {
-    sendIntentId, operationId, outreachMessageId,
-    expectedVersion, nextState, quotaSettlement,
-    providerMessageId, errorMessage,
-  } = params;
-
-  const authority: TransitionAuthority = {
-    actorType: "SYSTEM",
-    actorId: "unknown-reconciliation-sweeper",
-    operationId,
-  };
-
-  return await prisma.$transaction(async (tx) => {
-    // ── 1. SendIntent CAS (RECONCILING → terminal) — version-only, no fencing ─
-    const intentTransition = await transitionState(tx, {
-      model: "SendIntent",
-      entityId: sendIntentId,
-      expectedState: "RECONCILING",
-      expectedVersion,
-      nextState,
-      authority,
-    });
-
-    if (!intentTransition.success) {
-      logger.warn(
-        { sendIntentId, expectedVersion, nextState, reason: intentTransition.reason },
-        "[finalize-reconciled] CAS conflict — another sweeper instance settled first",
-      );
-      return { success: false, reason: "SEND_INTENT_CAS_CONFLICT" } as const;
-    }
-
-    // Write provider-specific columns not owned by transitionState.
-    if (providerMessageId || errorMessage) {
-      await (tx as any).sendIntent.update({
-        where: { id: sendIntentId },
-        data: {
-          ...(providerMessageId && { providerMessageId }),
-          ...(errorMessage && { errorMessage }),
-        },
-      });
-    }
-
-    // ── 2. Settle all RESERVED QuotaReservations ─────────────────────────────
-    const reservations = await tx.quotaReservation.findMany({
-      where: { operationId, status: QuotaReservationStatus.RESERVED },
-      select: { id: true, scope: true, scopeId: true, amount: true, version: true },
-    });
-
-    let settledReservations = 0;
-
-    for (const res of reservations) {
-      const quotaTransition = await transitionState(tx, {
-        model: "QuotaReservation",
-        entityId: res.id,
-        expectedState: "RESERVED",
-        expectedVersion: res.version,
-        nextState: quotaSettlement,
-        authority,
-      });
-
-      if (!quotaTransition.success) {
-        logger.warn(
-          { reservationId: res.id, operationId, quotaSettlement },
-          "[finalize-reconciled] QuotaReservation CAS conflict — already settled",
-        );
-        continue;
-      }
-
-      settledReservations++;
-
-      if (quotaSettlement === "CONSUMED" && res.scope === QuotaScope.MAILBOX) {
-        await tx.senderMailbox.update({
-          where: { id: res.scopeId },
-          data: {
-            currentSent: { increment: res.amount },
-            totalSent: { increment: res.amount },
-          },
-          select: { id: true },
-        });
-      }
-    }
-
-    // ── 3. OutboxEvent INSERT (idempotent) ────────────────────────────────────
-    const eventType = nextState === "SENT"
-      ? "SEND_INTENT_RECONCILED_SENT"
-      : "SEND_INTENT_RECONCILED_FAILED";
-    const idempotencyKey = `${operationId}:${eventType}`;
-
-    try {
-      await tx.outboxEvent.create({
-        data: {
-          organizationId: "org_default",
-          aggregateType: "SendIntent",
-          aggregateId: sendIntentId,
-          eventType,
-          payload: {
-            sendIntentId,
-            outreachMessageId,
-            ...(providerMessageId && { providerMessageId }),
-            ...(errorMessage && { error: errorMessage }),
-          },
-          idempotencyKey,
-          operationId,
-          status: "PENDING",
-        },
-      });
-    } catch (err) {
-      if (!(err instanceof Error && err.message.includes("Unique constraint"))) {
-        throw err;
-      }
-    }
-
-    // ── 4. OutreachMessage delivery state ─────────────────────────────────────
-    // Done outside the transaction (post-commit) — see finalizeSendIntent for rationale.
-
-    logger.info(
-      { sendIntentId, operationId, nextState, quotaSettlement, settledReservations },
-      "[finalize-reconciled] Reconciled SendIntent finalized successfully",
-    );
-
-    return {
-      success: true,
-      sendIntentNewVersion: intentTransition.newVersion,
-      settledReservations,
-    } as const;
-  }).then(async (result) => {
-    if (result.success) {
-      await updateOutreachMessageDeliveryState({
-        outreachMessageId,
-        nextState,
-        providerMessageId,
-        errorMessage,
-        logPrefix: "[finalize-reconciled]",
-        sendIntentId,
-      });
-    }
-    return result;
+  return commitSendIntentFinalization({
+    sendIntentId: params.sendIntentId,
+    operationId: params.operationId,
+    targetType: params.targetType,
+    outreachMessageId: params.outreachMessageId,
+    replyId: params.replyId,
+    organizationId: params.organizationId,
+    expectedState: "RECONCILING",
+    expectedVersion: params.expectedVersion,
+    nextState: params.nextState,
+    quotaSettlement: params.quotaSettlement,
+    providerMessageId: params.providerMessageId,
+    errorMessage: params.errorMessage,
+    authority: {
+      actorType: "SYSTEM",
+      actorId: "unknown-reconciliation-sweeper",
+      operationId: params.operationId,
+    },
+    workerId: "unknown-reconciliation-sweeper",
+    eventType:
+      params.nextState === "SENT" ? "SEND_INTENT_RECONCILED_SENT" : "SEND_INTENT_RECONCILED_FAILED",
+    logPrefix: "[finalize-reconciled]",
   });
-}
-
-// ---------------------------------------------------------------------------
-// Internal helper: best-effort OutreachMessage delivery state sync
-// ---------------------------------------------------------------------------
-
-interface OutreachDeliveryStateParams {
-  outreachMessageId: string;
-  nextState: TerminalSendState;
-  providerMessageId?: string;
-  errorMessage?: string;
-  logPrefix: string;
-  sendIntentId: string;
-}
-
-async function updateOutreachMessageDeliveryState(
-  params: OutreachDeliveryStateParams,
-): Promise<void> {
-  const { outreachMessageId, nextState, providerMessageId, errorMessage, logPrefix, sendIntentId } = params;
-  try {
-    if (nextState === "SENT") {
-      const deliveryState = "SENT";
-      const extId = providerMessageId ?? null;
-      await prisma.$executeRaw`
-        UPDATE "OutreachMessage"
-        SET "deliveryState"     = ${deliveryState}::"DeliveryState",
-            "sentAt"            = NOW(),
-            "externalMessageId" = ${extId},
-            "claimToken"        = NULL
-        WHERE "id" = ${outreachMessageId}
-      `;
-    } else {
-      const deliveryState = "AUTHORIZED";
-      const lastErr = errorMessage ?? null;
-      await prisma.$executeRaw`
-        UPDATE "OutreachMessage"
-        SET "deliveryState" = ${deliveryState}::"DeliveryState",
-            "lastError"     = ${lastErr},
-            "claimToken"    = NULL
-        WHERE "id" = ${outreachMessageId}
-      `;
-    }
-  } catch (err) {
-    // P2010 = raw query failed; meta.code = 23505 = unique_violation.
-    // externalMessageId already set (stale data or duplicate provider ID) — idempotent, skip.
-    if (
-      err instanceof Prisma.PrismaClientKnownRequestError &&
-      (err.code === "P2010" || err.code === "P2002") &&
-      (String(err.meta?.code) === "23505" || String(err.meta?.target).includes("externalMessageId"))
-    ) {
-      logger.warn(
-        { sendIntentId, outreachMessageId, prismaCode: err.code, pgCode: err.meta?.code },
-        `${logPrefix} OutreachMessage externalMessageId unique conflict — already updated (idempotent)`,
-      );
-      return;
-    }
-    logger.error(
-      { sendIntentId, outreachMessageId, err },
-      `${logPrefix} OutreachMessage delivery state update failed — non-fatal (SendIntent is source of truth)`,
-    );
-  }
 }

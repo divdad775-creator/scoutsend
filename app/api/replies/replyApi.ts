@@ -103,11 +103,15 @@ export async function patchReply(
     id: string,
     body: Record<string, unknown>
 ): Promise<void> {
-    await fetch(`/api/replies/${id}`, {
+    const res = await fetch(`/api/replies/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
     });
+    if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody?.error ?? errBody?.message ?? "Failed to update reply.");
+    }
 }
 
 export async function sendReplyDraft(
@@ -116,7 +120,7 @@ export async function sendReplyDraft(
     const res = await fetch(`/api/replies/${id}/send-draft`, { method: "POST" });
     if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body?.message ?? "Failed to send draft. Please try again.");
+        throw new Error(body?.error ?? body?.message ?? "Failed to send draft. Please try again.");
     }
     return res.json();
 }

@@ -134,7 +134,8 @@ export async function executeProposalOnce<T, R>(
       });
 
       if (existing?.status === "SUCCEEDED") {
-        if (!existing.outreachMessageId) {
+        const requiresOutreachIdentity = proposal.agentName.startsWith("outreach.");
+        if (requiresOutreachIdentity && !existing.outreachMessageId) {
           throw new ProposalExecutionIntegrityError(
             `SUCCEEDED proposal execution ${proposal.proposalId} has no persisted outreachMessageId identity`,
           );
@@ -146,8 +147,10 @@ export async function executeProposalOnce<T, R>(
         return {
           executionId: existing.id,
           proposalId: proposal.proposalId,
-          outreachMessageId: existing.outreachMessageId,
-          resource: { type: "OUTREACH_MESSAGE", id: existing.outreachMessageId },
+          outreachMessageId: existing.outreachMessageId ?? null,
+          resource: existing.outreachMessageId
+            ? { type: "OUTREACH_MESSAGE", id: existing.outreachMessageId }
+            : null,
           status: "SUCCEEDED" as ProposalExecutionStatus,
           isIdempotentReplay: true,
         };

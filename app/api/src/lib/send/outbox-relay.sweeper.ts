@@ -1,74 +1,109 @@
 /**
- * Outbox Relay Sweeper  (Sprint 4 — 4.5)
+ * Outbox Relay Sweeper (Phase 3 Wired)
  *
- * The transactional outbox pattern: events are first written to `OutboxEvent`
- * inside the same DB transaction as the business mutation (guaranteed atomic).
- * This sweeper is the *relay* — it polls PENDING OutboxEvents and publishes
- * them to BullMQ so downstream workers can react.
+ * Polls PENDING / retryable-FAILED / lease-expired PROCESSING OutboxEvents
+ * and publishes them durably to BullMQ:
+ *   SEND_INTENT_DISPATCH_REQUESTED -> sendQueue (`dispatch-send-intent`, honoring `scheduledFor` delay)
+ *   SEND_INTENT_SENT / RECONCILED_SENT -> maintenanceQueue (`handle-send-intent-sent`)
+ *   SEND_INTENT_FAILED / RECONCILED_FAILED -> maintenanceQueue (`handle-send-intent-failed`)
+ *   SEND_INTENT_UNKNOWN -> maintenanceQueue (`sweep-unknown-intents`)
+ *   SEND_INTENT_HUMAN_REVIEW_REQUIRED -> maintenanceQueue (`handle-send-intent-human-review`)
  *
- * Why BullMQ and not direct webhooks/Kafka here?
- *   - BullMQ is already the system's durable async bus.
- *   - Downstream event handlers (e.g. marking OutreachMessage SENT, triggering
- *     reply-poll, lead state transitions) all run as BullMQ workers.
- *   - This keeps the relay thin: it is not responsible for the business logic,
- *     only for moving PENDING → PUBLISHED in the queue.
- *
- * Event routing:
- *   SEND_INTENT_SENT              → maintenanceQueue  (lead state machine update)
- *   SEND_INTENT_FAILED            → maintenanceQueue  (lead state machine update)
- *   SEND_INTENT_RECONCILED_SENT   → maintenanceQueue
- *   SEND_INTENT_RECONCILED_FAILED → maintenanceQueue
- *   SEND_INTENT_UNKNOWN           → maintenanceQueue  (triggers sweep-unknown-intents)
- *   SEND_INTENT_HUMAN_REVIEW_*    → maintenanceQueue  (operator alert)
- *   (all others)                  → maintenanceQueue  (default)
- *
- * Idempotency:
- *   Each OutboxEvent has a unique `idempotencyKey`.
- *   BullMQ job IDs are set to `outbox:${event.idempotencyKey}` — a duplicate
- *   enqueue of the same key is silently ignored by BullMQ (deduplication).
- *
- * Safety contracts:
- *   1. The event status is updated to PUBLISHED only after BullMQ confirms enqueue.
- *   2. On BullMQ failure, status is marked FAILED with the error — retry on next tick.
- *   3. Events that fail > MAX_RELAY_ATTEMPTS times are marked DEAD — operator alert.
- *   4. The sweeper does NOT delete events — they are the durable audit trail.
- *   5. Batch size is bounded to prevent unbounded memory usage per tick.
+ * Legacy isolation: `EMAIL_SEND_REQUESTED` is NEVER claimed, published, marked
+ * SUCCEEDED/PUBLISHED, or routed into `dispatchSendIntent()` / `sendQueue`.
  */
 
+import { createHash, randomUUID } from "node:crypto";
 import { prisma } from "../prisma";
 import { logger } from "../logger";
-import { maintenanceQueue } from "../../modules/gemini/campaign.queue";
-
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
+import { sendQueue, maintenanceQueue } from "../../modules/gemini/campaign.queue";
 
 const RELAY_BATCH_SIZE = 100;
 const MAX_RELAY_ATTEMPTS = 5;
+const RELAY_LEASE_TTL_MS = 5 * 60 * 1000;
+const RELAY_BASE_BACKOFF_MS = 5_000;
+const RELAY_MAX_BACKOFF_MS = 10 * 60 * 1000;
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
+export interface RelayQueueLike {
+  add: (
+    name: string,
+    data: Record<string, unknown>,
+    opts?: {
+      jobId?: string;
+      delay?: number;
+      attempts?: number;
+      backoff?: { type: "exponential" | "fixed"; delay: number };
+      removeOnComplete?: boolean | { age: number };
+      removeOnFail?: boolean | { age: number };
+      priority?: number;
+    },
+  ) => Promise<unknown>;
+}
+
+export interface SweepOutboxOptions {
+  sendQueue?: RelayQueueLike;
+  maintenanceQueue?: RelayQueueLike;
+  now?: Date;
+}
 
 export interface OutboxRelaySweepResult {
   scanned: number;
   published: number;
   failed: number;
   dead: number;
+  skippedLegacy: number;
 }
 
 /**
- * Relay PENDING OutboxEvents to BullMQ.
- * Intended to run as a periodic BullMQ repeatable job (~every minute).
+ * Produces a BullMQ v5-safe deterministic jobId (no `:` characters, non-numeric,
+ * zero collisions across event generations).
  */
-export async function sweepOutboxEvents(): Promise<OutboxRelaySweepResult> {
-  // ── Query ──────────────────────────────────────────────────────────────────
-  // Include FAILED events that haven't exceeded MAX_RELAY_ATTEMPTS yet (retry).
-  // Order by createdAt ASC so oldest events are delivered first (FIFO).
+export function buildOutboxBullMqJobId(
+  eventType: string,
+  idempotencyKey: string,
+  payload?: unknown,
+): string {
+  const hash = createHash("sha256").update(idempotencyKey).digest("hex").slice(0, 16);
+  if (eventType === "SEND_INTENT_DISPATCH_REQUESTED" && payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    const intentId =
+      typeof rec.sendIntentId === "string"
+        ? rec.sendIntentId.replace(/[^a-zA-Z0-9_-]/g, "")
+        : "unknown";
+    const gen =
+      typeof rec.attemptGeneration === "number" && Number.isInteger(rec.attemptGeneration)
+        ? rec.attemptGeneration
+        : 1;
+    return `dispatch-send-intent_${intentId}_g${gen}_${hash}`;
+  }
+  return `outbox_${hash}`;
+}
+
+export function calculateRelayBackoffMs(nextAttempt: number): number {
+  const safeAttempt = Math.max(0, nextAttempt - 1);
+  return Math.min(RELAY_BASE_BACKOFF_MS * Math.pow(2, safeAttempt), RELAY_MAX_BACKOFF_MS);
+}
+
+/**
+ * Relay PENDING / due-retry / expired-lease OutboxEvents to BullMQ.
+ * Strictly isolates legacy `EMAIL_SEND_REQUESTED` events without mutating or routing them.
+ */
+export async function sweepOutboxEvents(
+  opts?: SweepOutboxOptions,
+): Promise<OutboxRelaySweepResult> {
+  const now = opts?.now ?? new Date();
+  const targetSendQueue: RelayQueueLike = opts?.sendQueue ?? sendQueue;
+  const targetMaintenanceQueue: RelayQueueLike = opts?.maintenanceQueue ?? maintenanceQueue;
+
   const events = await prisma.outboxEvent.findMany({
     where: {
-      status: { in: ["PENDING", "FAILED"] },
+      eventType: { not: "EMAIL_SEND_REQUESTED" },
       attempts: { lt: MAX_RELAY_ATTEMPTS },
+      OR: [
+        { status: "PENDING" },
+        { status: "FAILED", OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }] },
+        { status: "PROCESSING", leaseExpiresAt: { lte: now } },
+      ],
     },
     select: {
       id: true,
@@ -90,9 +125,14 @@ export async function sweepOutboxEvents(): Promise<OutboxRelaySweepResult> {
     published: 0,
     failed: 0,
     dead: 0,
+    skippedLegacy: 0,
   };
 
-  if (events.length === 0) return result;
+  if (events.length === 0) {
+    const deadOnly = await markDeadLetterRelayEvents();
+    result.dead += deadOnly;
+    return result;
+  }
 
   logger.info(
     { count: events.length },
@@ -100,34 +140,39 @@ export async function sweepOutboxEvents(): Promise<OutboxRelaySweepResult> {
   );
 
   for (const event of events) {
-    await relayEvent(event, result);
+    await relayEvent(event, now, targetSendQueue, targetMaintenanceQueue, result);
   }
 
-  // ── Dead-letter pass ──────────────────────────────────────────────────────
-  // Mark events that have exceeded MAX_RELAY_ATTEMPTS and are still FAILED.
-  const deadCount = await prisma.outboxEvent.updateMany({
-    where: {
-      status: "FAILED",
-      attempts: { gte: MAX_RELAY_ATTEMPTS },
-    },
-    data: { status: "DEAD_LETTER" },
-  });
-
-  if (deadCount.count > 0) {
-    result.dead += deadCount.count;
-    logger.error(
-      { dead: deadCount.count },
-      "[outbox-relay] 🚨 OutboxEvents exceeded max relay attempts — marked DEAD (operator attention required)",
-    );
-  }
+  result.dead += await markDeadLetterRelayEvents();
 
   logger.info(result, "[outbox-relay] Relay batch complete");
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Internal
-// ---------------------------------------------------------------------------
+async function markDeadLetterRelayEvents(): Promise<number> {
+  const deadCount = await prisma.outboxEvent.updateMany({
+    where: {
+      eventType: { not: "EMAIL_SEND_REQUESTED" },
+      status: "FAILED",
+      attempts: { gte: MAX_RELAY_ATTEMPTS },
+    },
+    data: {
+      status: "DEAD_LETTER",
+      nextRetryAt: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+    },
+  });
+
+  if (deadCount.count > 0) {
+    logger.error(
+      { dead: deadCount.count },
+      "[outbox-relay] OutboxEvents exceeded max relay attempts — marked DEAD_LETTER",
+    );
+  }
+
+  return deadCount.count;
+}
 
 type OutboxEventRow = {
   id: string;
@@ -141,21 +186,69 @@ type OutboxEventRow = {
   attempts: number;
 };
 
-import { randomUUID } from "node:crypto";
+interface RouteSpec {
+  queue: "send" | "maintenance";
+  jobName: string;
+  delayMs: number;
+  attempts: number;
+  backoffDelayMs: number;
+}
+
+function resolveRouteSpec(event: OutboxEventRow, now: Date): RouteSpec {
+  if (event.eventType === "SEND_INTENT_DISPATCH_REQUESTED") {
+    let delayMs = 0;
+    if (event.payload && typeof event.payload === "object") {
+      const scheduledFor = (event.payload as Record<string, unknown>).scheduledFor;
+      if (typeof scheduledFor === "string") {
+        const scheduledMs = new Date(scheduledFor).getTime();
+        if (Number.isFinite(scheduledMs) && scheduledMs > now.getTime()) {
+          delayMs = scheduledMs - now.getTime();
+        }
+      }
+    }
+    return {
+      queue: "send",
+      jobName: "dispatch-send-intent",
+      delayMs,
+      attempts: 3,
+      backoffDelayMs: 5_000,
+    };
+  }
+
+  return {
+    queue: "maintenance",
+    jobName: mapMaintenanceJobName(event.eventType),
+    delayMs: 0,
+    attempts: 3,
+    backoffDelayMs: 30_000,
+  };
+}
 
 async function relayEvent(
   event: OutboxEventRow,
+  now: Date,
+  targetSendQueue: RelayQueueLike,
+  targetMaintenanceQueue: RelayQueueLike,
   result: OutboxRelaySweepResult,
 ): Promise<void> {
-  const now = new Date();
-  const leaseToken = randomUUID();
-  const leaseExpiresAt = new Date(now.getTime() + 5 * 60 * 1000);
+  // Defense-in-depth isolation for legacy EMAIL_SEND_REQUESTED
+  if (event.eventType === "EMAIL_SEND_REQUESTED") {
+    result.skippedLegacy++;
+    return;
+  }
 
-  // Claim with leaseToken
+  const leaseToken = randomUUID();
+  const leaseExpiresAt = new Date(now.getTime() + RELAY_LEASE_TTL_MS);
+
   const claimed = await prisma.outboxEvent.updateMany({
     where: {
       id: event.id,
-      status: { in: ["PENDING", "FAILED"] },
+      attempts: { lt: MAX_RELAY_ATTEMPTS },
+      OR: [
+        { status: "PENDING" },
+        { status: "FAILED", OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }] },
+        { status: "PROCESSING", leaseExpiresAt: { lte: now } },
+      ],
     },
     data: {
       status: "PROCESSING",
@@ -166,9 +259,9 @@ async function relayEvent(
 
   if (claimed.count === 0) return;
 
-  const jobId = `outbox:${event.idempotencyKey}`;
-  const jobName = mapEventToJobName(event.eventType);
-  const jobData = {
+  const route = resolveRouteSpec(event, now);
+  const jobId = buildOutboxBullMqJobId(event.eventType, event.idempotencyKey, event.payload);
+  const jobData: Record<string, unknown> = {
     outboxEventId: event.id,
     eventType: event.eventType,
     aggregateType: event.aggregateType,
@@ -178,24 +271,27 @@ async function relayEvent(
     payload: event.payload,
   };
 
+  const targetQueue = route.queue === "send" ? targetSendQueue : targetMaintenanceQueue;
+
   try {
-    // BullMQ deduplicates on jobId — safe to call even if already enqueued.
-    await maintenanceQueue.add(jobName, jobData, {
+    await targetQueue.add(route.jobName, jobData, {
       jobId,
-      // Remove completed jobs quickly — the OutboxEvent row is the durable record.
+      ...(route.delayMs > 0 ? { delay: route.delayMs } : {}),
+      attempts: route.attempts,
+      backoff: { type: "exponential", delay: route.backoffDelayMs },
       removeOnComplete: { age: 300 },
-      // Keep failed jobs for 24h for debugging.
-      removeOnFail: { age: 86_400 },
+      removeOnFail: { age: route.queue === "send" ? 7 * 86_400 : 86_400 },
     });
 
-    // Fenced Mark as PUBLISHED in DB — only after BullMQ confirms enqueue.
     const fencedResult = await prisma.outboxEvent.updateMany({
       where: { id: event.id, status: "PROCESSING", leaseToken },
       data: {
         status: "PUBLISHED",
         publishedAt: new Date(),
+        nextRetryAt: null,
         leaseToken: null,
         leaseExpiresAt: null,
+        lastError: null,
         attempts: { increment: 1 },
       },
     });
@@ -203,7 +299,7 @@ async function relayEvent(
     if (fencedResult.count === 0) {
       logger.warn(
         { outboxEventId: event.id, leaseToken },
-        "[outbox-relay] Fencing breach — worker lost lease before PUBLISHED update",
+        "[outbox-relay] Fencing breach — relay lost lease before PUBLISHED update",
       );
       return;
     }
@@ -211,17 +307,20 @@ async function relayEvent(
     result.published++;
 
     logger.debug(
-      { outboxEventId: event.id, eventType: event.eventType, jobId },
+      { outboxEventId: event.id, eventType: event.eventType, queue: route.queue, jobName: route.jobName, jobId },
       "[outbox-relay] Event published to BullMQ",
     );
   } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    const nextAttempt = event.attempts + 1;
+    const nextRetryAt = new Date(now.getTime() + calculateRelayBackoffMs(nextAttempt));
 
     await prisma.outboxEvent.updateMany({
       where: { id: event.id, status: "PROCESSING", leaseToken },
       data: {
         status: "FAILED",
         lastError: errorMsg,
+        nextRetryAt,
         leaseToken: null,
         leaseExpiresAt: null,
         attempts: { increment: 1 },
@@ -234,24 +333,16 @@ async function relayEvent(
     });
 
     logger.warn(
-      { outboxEventId: event.id, eventType: event.eventType, attempt: event.attempts + 1, error: errorMsg },
-      "[outbox-relay] Failed to relay event — will retry on next tick",
+      { outboxEventId: event.id, eventType: event.eventType, attempt: nextAttempt, nextRetryAt, error: errorMsg },
+      "[outbox-relay] Failed to relay event — scheduled backoff retry",
     );
 
     result.failed++;
   }
 }
 
-/**
- * Map OutboxEvent eventType to a BullMQ job name in the maintenance queue.
- *
- * Convention: outbox-event handlers in the maintenance worker receive jobs
- * named `handle-outbox-event`. Specific high-priority events get dedicated
- * job names so they can be prioritized differently.
- */
-function mapEventToJobName(eventType: string): string {
+function mapMaintenanceJobName(eventType: string): string {
   switch (eventType) {
-    // High-priority: these drive lead state transitions
     case "SEND_INTENT_SENT":
     case "SEND_INTENT_RECONCILED_SENT":
       return "handle-send-intent-sent";
@@ -260,15 +351,18 @@ function mapEventToJobName(eventType: string): string {
     case "SEND_INTENT_RECONCILED_FAILED":
       return "handle-send-intent-failed";
 
-    // Reconciliation trigger
     case "SEND_INTENT_UNKNOWN":
       return "sweep-unknown-intents";
 
-    // Operator escalation
     case "SEND_INTENT_HUMAN_REVIEW_REQUIRED":
       return "handle-send-intent-human-review";
 
-    // Default: generic handler for extension
+    case "REPLY_INTENT_CLASSIFIED":
+      return "handle-reply-classified";
+
+    case "CRM_SYNC_REQUESTED":
+      return "handle-crm-sync-requested";
+
     default:
       return "handle-outbox-event";
   }

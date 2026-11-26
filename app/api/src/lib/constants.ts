@@ -92,12 +92,20 @@ export const DOMAIN_HEALTH_THRESHOLDS = {
 
 export const FREE_EMAIL_HOSTS = new Set([
   "gmail.com",
+  "googlemail.com",
   "yahoo.com",
   "hotmail.com",
   "outlook.com",
+  "live.com",
+  "msn.com",
   "icloud.com",
+  "me.com",
   "protonmail.com",
+  "proton.me",
+  "pm.me",
   "aol.com",
+  "zoho.com",
+  "fastmail.com",
 ]);
 
 export const API_BASE =

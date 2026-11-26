@@ -25,9 +25,14 @@ export const ReplyIntentSchema = z.object({
     "OBJECTION",
     "NEUTRAL",
     "UNKNOWN",
-  ]),
+  ]).transform((v) => {
+    if (v === "OBJECTION") return "QUESTION" as const;
+    if (v === "NEUTRAL") return "UNKNOWN" as const;
+    return v;
+  }),
   intentTier: z.enum(["HIGH", "MEDIUM", "LOW"]),
   confidence: z.number().min(0).max(1),
+  sentimentScore: z.number().min(-1).max(1).nullable().optional().transform((v) => v ?? null),
   evidence: z.array(z.string().min(1).max(300)).max(3),
   buyingStage: z.string().nullable().optional().transform((v) => v ?? null),
   painPoints: z.array(z.string()).optional().transform((v) => v ?? []),

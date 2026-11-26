@@ -173,6 +173,7 @@ async function generateReplyInternal(params: {
     messageId: string;
     senderName?: string;
     mailboxId?: string;
+    fallbackBookingUrl?: string | null;
     tenantId?: string;
     threadHistory?: Array<{ role: "prospect" | "sender"; body: string; sentAt?: string }>;
 }): Promise<InternalDraftResult | null> {
@@ -186,6 +187,7 @@ async function generateReplyInternal(params: {
         messageId,
         senderName,
         mailboxId,
+        fallbackBookingUrl,
         tenantId,
         threadHistory,
     } = params;
@@ -202,7 +204,9 @@ async function generateReplyInternal(params: {
         const rawLink = mailboxId
             ? await getCalendlySchedulingUrl(mailboxId).catch(() => null)
             : null;
-        bookingLink = validateBookingLink(rawLink ?? process.env.CALENDLY_URL);
+        bookingLink = validateBookingLink(
+            rawLink ?? fallbackBookingUrl ?? process.env.CALENDLY_URL ?? process.env.BOOKING_URL,
+        );
         meetingLinkInjected = bookingLink !== null;
     }
 
@@ -279,6 +283,7 @@ export async function generateMeetingRequestDraft(params: {
     messageId: string;
     senderName?: string;
     mailboxId?: string;
+    fallbackBookingUrl?: string | null;
     tenantId?: string;
     threadHistory?: Array<{ role: "prospect" | "sender"; body: string; sentAt?: string }>;
 }): Promise<MeetingDraftResult> {

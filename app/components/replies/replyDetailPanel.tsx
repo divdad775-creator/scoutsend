@@ -364,6 +364,8 @@ export function ReplyDetailPanel({
         reply.draftBody ?? "",
     );
     const [savingDraft, setSavingDraft] = useState(false);
+    const [composing, setComposing] = useState(false);
+    const [manualDraft, setManualDraft] = useState("");
 
     const [showSnoozeMenu, setShowSnoozeMenu] =
         useState(false);
@@ -396,6 +398,8 @@ export function ReplyDetailPanel({
         setSendError(null);
         setShowSnoozeMenu(false);
         setUpdatingIntent(null);
+        setComposing(false);
+        setManualDraft("");
     }, [reply.id, reply.draftBody]);
 
     useEffect(() => {
@@ -494,7 +498,7 @@ export function ReplyDetailPanel({
 
         try {
             const response = await fetch(
-                `/ api / replies / ${reply.id}/mark-meeting-booked`,
+                `/api/replies/${reply.id}/mark-meeting-booked`,
                 {
                     method: "POST",
                     headers: {
@@ -717,6 +721,56 @@ export function ReplyDetailPanel({
         } finally {
             setSending(false);
             setSavingDraft(false);
+        }
+    }
+
+    async function handleSendManualReply() {
+        if (sending || !manualDraft.trim()) return;
+
+        setSending(true);
+        setSendError(null);
+
+        try {
+            const subject = `Re: ${reply.outreachMessage.subject}`;
+            await patchReply(reply.id, {
+                draftSubject: subject,
+                draftBody: manualDraft.trim(),
+            });
+
+            await sendReplyDraft(reply.id);
+
+            if (reply.requiresHumanReview) {
+                try {
+                    await patchReply(reply.id, {
+                        requiresHumanReview: false,
+                    });
+                    onMarkReviewed(reply.id);
+                } catch (reviewError) {
+                    console.error(
+                        "Reply sent but failed to clear human review:",
+                        reviewError,
+                    );
+                    addToast(
+                        "info",
+                        "Reply sent, but review status could not be updated",
+                    );
+                }
+            }
+
+            onDraftSent(reply.id);
+            addToast("success", "Reply sent successfully");
+            setComposing(false);
+            setManualDraft("");
+        } catch (error) {
+            const message = getErrorMessage(
+                error,
+                "Failed to send reply",
+            );
+            console.error("Failed to send manual reply:", error);
+            setSendError(message);
+            addToast("error", message);
+        } finally {
+            setSending(false);
         }
     }
 
@@ -1267,6 +1321,55 @@ export function ReplyDetailPanel({
                     </div>
                 )}
 
+                {/* Manual compose – shown when no AI draft is available */}
+                {!hasDraft && !draftAlreadySent && composing && (
+                    <div className="space-y-2">
+                        <div className="flex items-center justify-between">
+                            <p className="text-[10px] font-semibold uppercase tracking-widest text-[var(--text-muted)]">
+                                Compose reply
+                            </p>
+
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setComposing(false);
+                                    setManualDraft("");
+                                    setSendError(null);
+                                }}
+                                disabled={sending}
+                                className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors focus-visible:outline-none disabled:opacity-50"
+                            >
+                                Cancel
+                            </button>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <textarea
+                                ref={textareaRef}
+                                value={manualDraft}
+                                onChange={(e) =>
+                                    setManualDraft(
+                                        e.target.value,
+                                    )
+                                }
+                                placeholder="Write your reply…"
+                                disabled={sending}
+                                className="w-full min-h-[120px] bg-[var(--navy-mid)] border border-[var(--border-red)] rounded-lg px-4 py-3 text-sm text-[var(--text-primary)] leading-relaxed resize-none focus:outline-none focus:ring-1 focus:ring-[var(--red)]/40 transition-colors duration-150 font-sans disabled:opacity-60 placeholder:text-[var(--text-muted)]"
+                                aria-label="Compose reply"
+                            />
+                        </div>
+
+                        {sendError && (
+                            <p
+                                className="text-xs text-red-400"
+                                role="alert"
+                            >
+                                {sendError}
+                            </p>
+                        )}
+                    </div>
+                )}
+
                 <p className="text-xs text-[var(--text-muted)]">
                     Received{" "}
                     {formatTimeAgo(reply.createdAt)} ·{" "}
@@ -1373,6 +1476,80 @@ export function ReplyDetailPanel({
                             Mark Reviewed
                         </button>
                     )}
+
+                {/* Compose Reply button — no AI draft available */}
+                {!hasDraft && !draftAlreadySent && !composing && (
+                    <button
+                        type="button"
+                        onClick={() => setComposing(true)}
+                        disabled={
+                            sending ||
+                            marking ||
+                            booking
+                        }
+                        className="flex-1 flex items-center justify-center gap-2 h-9 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-400 text-sm font-medium hover:bg-blue-500/20 transition-colors duration-150 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+                    >
+                        <svg
+                            width="14"
+                            height="14"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                        >
+                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                        </svg>
+                        Compose Reply
+                    </button>
+                )}
+
+                {/* Send manual compose */}
+                {composing && !hasDraft && !draftAlreadySent && (
+                    <button
+                        type="button"
+                        onClick={handleSendManualReply}
+                        disabled={
+                            sending ||
+                            !manualDraft.trim()
+                        }
+                        className="flex-1 flex items-center justify-center gap-2 h-9 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-400 text-sm font-medium hover:bg-blue-500/20 transition-colors duration-150 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+                    >
+                        {sending ? (
+                            <svg
+                                className="animate-spin w-3.5 h-3.5"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2.5"
+                            >
+                                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                            </svg>
+                        ) : (
+                            <svg
+                                width="14"
+                                height="14"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                            >
+                                <line
+                                    x1="22"
+                                    y1="2"
+                                    x2="11"
+                                    y2="13"
+                                />
+                                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                            </svg>
+                        )}
+                        Send Reply
+                    </button>
+                )}
 
                 <a
                     href={`/dashboard/leads?highlight=${reply.lead.id}`}

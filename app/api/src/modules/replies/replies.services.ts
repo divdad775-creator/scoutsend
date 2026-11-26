@@ -2,15 +2,18 @@ import { z } from "zod";
 import { Prisma, SignalType } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { transitionState } from "../../lib/state/transition-state";
-import { createOutboxEvent, buildEmailSendIdempotencyKey } from "../outbox/outbox.service";
+import {
+  authorizeAndCreateSendIntent,
+  checkMailboxQuota,
+  sweepOutboxEvents,
+} from "../../lib/send";
 import {
   createReplySchema,
   updateReplySchema,
   getRepliesQuerySchema,
 } from "./repliess.schema";
-import { evaluatePolicyWall } from "../conversation/policy/policy-wall";
+import { evaluateReplyDecision } from "../conversation/reply-decision.service";
 import {
-  classifyReply,
   generateDraftReply,
   generateMeetingRequestDraft,
   resolveOOOReturnDate,
@@ -29,15 +32,11 @@ import {
 } from "./pipeline.service";
 import { recordWin, recordLoss } from "../memory/memory.service";
 import { getBrandSettingsOrDefault } from "../brandSettings/brandsettings.service";
-import { renderEmailTemplate } from "../../lib/emailTemplate";
-import { AUDIT_EVENTS } from "../../lib/constants";
+import { AUDIT_EVENTS, FREE_EMAIL_HOSTS } from "../../lib/constants";
 import { logAudit } from "../audit/audit.service";
 import { syncLeadToCrm } from "../crm/crm-sync.service";
 import { logger } from "../../lib/logger";
-import { createMailProvider, MailboxCredentials } from "../../lib/mail";
-import { decryptMailboxCredentials, encryptJson } from "../../lib/mail/crypto";
-import { redis } from "../../lib/ioredis";
-import { campaignQueue, realtimeQueue } from "../gemini/campaign.queue";
+import { realtimeQueue, emailGenerationQueue } from "../gemini/campaign.queue";
 import { logLeadJourneyEvent } from "../../lib/leads/lead-journey.service";
 import { recomputeCompanyEngagement } from "../../lib/company/company-engagement.service";
 import { buildReplyEmbeddingText, updateReplyEmbedding } from "../../lib/embeddings/embedding.service";
@@ -81,21 +80,13 @@ const PIPELINE_INTENTS = new Set<ReplyIntent>([
   "NEGATIVE",
 ]);
 
-const FOLLOW_UP_SUPPRESSION_INTENTS = new Set<ReplyIntent>([
-  "NOT_INTERESTED",
-  "NEGATIVE",
-  "POSITIVE",
-  "MEETING_REQUEST",
-  "QUESTION",
-]);
-
 export function extractCleanReplyText(rawBody: string): string {
   if (!rawBody) return "";
 
   const quotePatterns: RegExp[] = [
     /\r?\n(?=On\s+[A-Za-z]+,\s+[A-Za-z]+\s+\d+.*wrote:)/i,
     /\r?\n(?=On\s+.*?\s+wrote:)/i,
-    /\r?\n(?=-----Original Message-----)/i,
+    /\r?\n(?=-{2,}\s*Original Message\s*-{2,})/i,
     /\r?\n(?=From:\s+.*?\r?\nSent:\s+)/i,
     /\r?\n(?=From:\s+.*?\r?\nDate:\s+)/i,
     /\r?\n(?=_{5,})/i,
@@ -130,6 +121,12 @@ function extractDomain(email: string): string | null {
   return parts.length === 2 && parts[1] ? parts[1].toLowerCase() : null;
 }
 
+function extractSuppressibleDomain(email: string): string | null {
+  const domain = extractDomain(email);
+  if (!domain || FREE_EMAIL_HOSTS.has(domain)) return null;
+  return domain;
+}
+
 async function handleUnsubscribeIfNeeded(
   replyBody: string,
   leadEmail: string | null,
@@ -137,9 +134,10 @@ async function handleUnsubscribeIfNeeded(
   orgId: string
 ): Promise<void> {
   if (!leadEmail) return;
-  if (!containsOptOutSignal(replyBody)) return;
+  const cleanBody = extractCleanReplyText(replyBody);
+  if (!containsOptOutSignal(cleanBody)) return;
 
-  const domain = extractDomain(leadEmail);
+  const domain = extractSuppressibleDomain(leadEmail);
 
   await Promise.all([
     prisma.suppression.upsert({
@@ -172,7 +170,7 @@ async function handleUnsubscribeIfNeeded(
 async function suppressPendingFollowUps(
   leadId: string,
   intent?: ReplyIntent,
-  tx?: any,
+  tx?: Prisma.TransactionClient,
 ): Promise<void> {
   const client = tx ?? prisma;
   const pendingMessages = await client.outreachMessage.findMany({
@@ -214,7 +212,7 @@ async function handleIntentSuppression(
 ): Promise<void> {
   if (!SUPPRESSION_INTENTS.has(intent) || !leadEmail) return;
 
-  const domain = extractDomain(leadEmail);
+  const domain = extractSuppressibleDomain(leadEmail);
 
   await Promise.all([
     prisma.suppression.upsert({
@@ -558,7 +556,7 @@ export async function createReply(
   });
 
   await Promise.all([
-    handleUnsubscribeIfNeeded(data.body, lead.email, lead.campaign.createdById, lead.campaign.orgId ?? ""),
+    handleUnsubscribeIfNeeded(extractCleanReplyText(data.body), lead.email, lead.campaign.createdById, lead.campaign.orgId ?? ""),
     suppressPendingFollowUps(lead.id),
   ]).catch((err) =>
     logger.error({ err, replyId: reply.id }, "[reply.service] handleUnsubscribeIfNeeded / suppressPendingFollowUps failed")
@@ -641,47 +639,30 @@ export async function processReplyAI(replyId: string): Promise<void> {
   let budgetSignal: string | null = null;
   let timelineSignal: string | null = null;
 
+  let isIdempotentReplay = false;
+
   if (!alreadyClassified) {
+    let persistedByDecisionService = false;
+    let persistedRequiresHumanReview: boolean | null = null;
+
     try {
-      const cleanReplyBody = extractCleanReplyText(reply.body);
-      const policyDecision = evaluatePolicyWall(cleanReplyBody || reply.body);
+      const threadHistory = await getLeadThreadHistory(reply.leadId);
+      const decision = await evaluateReplyDecision(replyId, { threadHistory });
 
-      if (policyDecision.action !== "CONTINUE_TO_CLASSIFIER") {
-        logger.info(
-          { replyId, action: policyDecision.action, matchedRules: policyDecision.matchedRules },
-          "[reply.service] Deterministic policy wall triggered — bypassing LLM classifier with 0 LLM calls"
-        );
-        if (policyDecision.action === "OPT_OUT") {
-          resolvedIntent = "NOT_INTERESTED";
-        } else if (policyDecision.action === "COMPLAINT") {
-          resolvedIntent = "NEGATIVE";
-        } else if (policyDecision.action === "SNOOZE") {
-          resolvedIntent = "OUT_OF_OFFICE";
-        }
-        confidence = 1.0;
-        sentimentScore = policyDecision.action === "OPT_OUT" || policyDecision.action === "COMPLAINT" ? -1.0 : 0.0;
-        requiresHumanReview = false;
-      } else {
-        const threadHistory = await getLeadThreadHistory(reply.leadId);
-        const classification = await classifyReply({
-          replyBody: cleanReplyBody || reply.body,
-          originalSubject: reply.outreachMessage.subject,
-          originalBody: reply.outreachMessage.body,
-          leadFirstName: reply.lead.firstName ?? undefined,
-          companyName: reply.lead.companyName,
-          messageId: reply.outreachMessage.id,
-          threadHistory,
-        });
+      persistedByDecisionService = true;
+      isIdempotentReplay = Boolean(decision.isIdempotentReplay);
+      resolvedIntent = decision.resolvedIntent;
+      sentimentScore = decision.sentimentScore;
+      confidence = decision.confidence;
+      requiresHumanReview = decision.requiresHumanReview;
+      persistedRequiresHumanReview = decision.requiresHumanReview;
 
-        resolvedIntent = classification.intent;
-        sentimentScore = classification.sentimentScore;
-        confidence = classification.confidence;
-        requiresHumanReview = classification.requiresHumanReview;
-        buyingStage = classification.buyingStage;
-        painPoints = classification.painPoints;
-        competitorsMentioned = classification.competitorsMentioned;
-        budgetSignal = classification.budgetSignal;
-        timelineSignal = classification.timelineSignal;
+      if (decision.proposal) {
+        buyingStage = decision.proposal.buyingStage;
+        painPoints = decision.proposal.painPoints;
+        competitorsMentioned = decision.proposal.competitorsMentioned;
+        budgetSignal = decision.proposal.budgetSignal;
+        timelineSignal = decision.proposal.timelineSignal;
       }
 
       const replyAnalysis: ConversationReplyAnalysis = {
@@ -698,14 +679,14 @@ export async function processReplyAI(replyId: string): Promise<void> {
       const conversationAction = evaluateConversationAction(replyAnalysis, reply.leadId);
 
       logger.info(
-        { replyId, leadId: reply.leadId, conversationAction: conversationAction.type },
-        "[reply.service] Conversation action evaluated",
+        { replyId, leadId: reply.leadId, conversationAction: conversationAction.type, executedAction: decision.executedAction },
+        "[reply.service] Conversation action evaluated via Control Plane",
       );
 
       if (conversationAction.type === "STOP_SEQUENCE") {
         await Promise.allSettled([
           suppressPendingFollowUps(reply.leadId, resolvedIntent),
-          handleUnsubscribeIfNeeded(reply.body, reply.lead.email, reply.lead.campaign.createdById, reply.lead.campaign.orgId ?? ""),
+          handleUnsubscribeIfNeeded(extractCleanReplyText(reply.body), reply.lead.email, reply.lead.campaign.createdById, reply.lead.campaign.orgId ?? ""),
         ]);
         requiresHumanReview = false;
       } else if (conversationAction.type === "SNOOZE_UNTIL") {
@@ -717,22 +698,24 @@ export async function processReplyAI(replyId: string): Promise<void> {
           logger.error({ err, replyId }, "[reply.service] suppressPendingFollowUps failed on snooze")
         );
       } else if (conversationAction.type === "BOOK_MEETING") {
-        await markLeadMeetingBooked({
-          leadId: reply.leadId,
-          replyId: reply.id,
-          campaignId: reply.lead.campaign.id,
-          auditUserId: reply.lead.campaign.createdById,
-        }).catch((err) =>
-          logger.error({ err, replyId }, "[reply.service] markLeadMeetingBooked failed")
-        );
+        if (!isIdempotentReplay) {
+          await markLeadMeetingBooked({
+            leadId: reply.leadId,
+            replyId: reply.id,
+            campaignId: reply.lead.campaign.id,
+            auditUserId: reply.lead.campaign.createdById,
+          }).catch((err) =>
+            logger.error({ err, replyId }, "[reply.service] markLeadMeetingBooked failed")
+          );
+        }
         requiresHumanReview = true;
       } else if (conversationAction.type === "HUMAN_REVIEW") {
         requiresHumanReview = true;
       }
 
       logger.info(
-        { replyId, intent: resolvedIntent, sentimentScore, confidence, requiresHumanReview },
-        "[reply.classifier] classified"
+        { replyId, intent: resolvedIntent, sentimentScore, confidence, requiresHumanReview, hybridScore: decision.hybridScore },
+        "[reply.classifier] classified via control plane"
       );
     } catch (err) {
       logger.error({ err, replyId }, "[reply.classifier] classification failed — defaulting to UNKNOWN");
@@ -740,35 +723,44 @@ export async function processReplyAI(replyId: string): Promise<void> {
       requiresHumanReview = true;
     }
 
-    await prisma.reply.update({
-      where: { id: replyId },
-      data: {
+    if (!persistedByDecisionService) {
+      await prisma.reply.update({
+        where: { id: replyId },
+        data: {
+          intent: resolvedIntent,
+          sentimentScore,
+          confidence,
+          requiresHumanReview,
+          classifiedAt: new Date(),
+          buyingStage,
+          painPoints: painPoints as unknown as Prisma.InputJsonValue,
+          competitorsMentioned: competitorsMentioned as unknown as Prisma.InputJsonValue,
+          budgetSignal,
+          timelineSignal,
+        },
+      });
+    } else if (persistedRequiresHumanReview !== requiresHumanReview) {
+      await prisma.reply.update({
+        where: { id: replyId },
+        data: { requiresHumanReview },
+      });
+    }
+
+    if (!isIdempotentReplay) {
+      const embeddingText = buildReplyEmbeddingText({
+        body: reply.body,
         intent: resolvedIntent,
-        sentimentScore,
-        confidence,
-        requiresHumanReview,
-        classifiedAt: new Date(),
         buyingStage,
-        painPoints: painPoints as unknown as Prisma.InputJsonValue,
-        competitorsMentioned: competitorsMentioned as unknown as Prisma.InputJsonValue,
+        painPoints,
         budgetSignal,
         timelineSignal,
-      },
-    });
-
-    const embeddingText = buildReplyEmbeddingText({
-      body: reply.body,
-      intent: resolvedIntent,
-      buyingStage,
-      painPoints,
-      budgetSignal,
-      timelineSignal,
-    });
-    await updateReplyEmbedding(replyId, embeddingText);
+      });
+      await updateReplyEmbedding(replyId, embeddingText);
+    }
   }
 
 
-  if (!alreadyClassified) {
+  if (!alreadyClassified && !isIdempotentReplay) {
     const postProcessingSteps: Promise<unknown>[] = [
       suppressPendingFollowUps(reply.leadId, resolvedIntent),
       handleIntentSuppression(resolvedIntent, reply.lead.email, reply.lead.campaign.createdById, reply.lead.campaign.orgId ?? ""),
@@ -783,17 +775,6 @@ export async function processReplyAI(replyId: string): Promise<void> {
     }
 
     if (resolvedIntent === "POSITIVE" || resolvedIntent === "MEETING_REQUEST") {
-      if (reply.lead.campaign.orgId) {
-        postProcessingSteps.push(
-          syncLeadToCrm({
-            orgId: reply.lead.campaign.orgId,
-            leadId: reply.lead.id,
-            replyId: reply.id,
-            intent: resolvedIntent,
-            eventType: resolvedIntent === "MEETING_REQUEST" ? "MEETING_REQUEST" : "POSITIVE_REPLY",
-          })
-        );
-      }
       postProcessingSteps.push(
         notifyPositiveReply({
           intent: resolvedIntent,
@@ -814,6 +795,12 @@ export async function processReplyAI(replyId: string): Promise<void> {
         })
       );
     }
+
+    postProcessingSteps.push(
+      sweepOutboxEvents().catch((err) =>
+        logger.warn({ err, replyId }, "[reply.service] Non-fatal: immediate outbox relay sweep failed; maintenance sweeper will retry")
+      )
+    );
 
     if (PIPELINE_INTENTS.has(resolvedIntent)) {
       postProcessingSteps.push(
@@ -880,7 +867,7 @@ export async function processReplyAI(replyId: string): Promise<void> {
     const draftStale = reply.draftBody !== null && reply.draftIntent !== resolvedIntent;
     const needsDraft = reply.draftBody === null || draftStale;
     if (needsDraft) {
-      await realtimeQueue.add(
+      await emailGenerationQueue.add(
         "generate-reply-draft",
         { replyId },
         {
@@ -895,6 +882,7 @@ export async function processReplyAI(replyId: string): Promise<void> {
     }
   }
 }
+
 
 /**
  * Fix 12: Generates and saves an AI draft reply for the given replyId.
@@ -952,9 +940,18 @@ export async function generateReplyDraft(replyId: string): Promise<{ replyId: st
     if (resolvedIntent === "MEETING_REQUEST") {
       try {
         let senderName: string | undefined;
+        let fallbackBookingUrl: string | null = null;
         try {
           const brand = await getBrandSettingsOrDefault(reply.lead.campaign.createdById);
           senderName = brand.senderName;
+          if (
+            brand.website &&
+            /(?:calendly\.com|cal\.com|savvycal\.com|tidycal\.com|hubspot\.com\/meetings|\/(?:book|demo|schedule|calendar|meet)\b)/i.test(
+              brand.website,
+            )
+          ) {
+            fallbackBookingUrl = brand.website;
+          }
         } catch { }
 
         const meetingDraft = await generateMeetingRequestDraft({
@@ -962,9 +959,10 @@ export async function generateReplyDraft(replyId: string): Promise<{ replyId: st
           originalSubject: reply.outreachMessage.subject,
           leadFirstName: reply.lead.firstName ?? undefined,
           companyName: reply.lead.companyName,
-          messageId: reply.outreachMessage.id,
+          messageId: reply.id,
           senderName,
           mailboxId: reply.lead.campaign.senderMailboxId ?? undefined,
+          fallbackBookingUrl,
           threadHistory,
         });
         draftSubject = meetingDraft.subject;
@@ -1004,7 +1002,7 @@ export async function generateReplyDraft(replyId: string): Promise<{ replyId: st
           originalSubject: reply.outreachMessage.subject,
           leadFirstName: reply.lead.firstName ?? undefined,
           companyName: reply.lead.companyName,
-          messageId: reply.outreachMessage.id,
+          messageId: reply.id,
           threadHistory,
         });
         if (fallbackDraft) {
@@ -1106,7 +1104,7 @@ export async function generateReplyDraft(replyId: string): Promise<{ replyId: st
 export async function sendReplyDraft(
   replyId: string,
   sentByUserId: string
-): Promise<{ success: true; externalId: string | undefined }> {
+): Promise<{ success: true; externalId: string | undefined; sendIntentId?: string }> {
   const reply = await prisma.reply.findUnique({
     where: { id: replyId },
     include: {
@@ -1120,12 +1118,19 @@ export async function sendReplyDraft(
             select: {
               id: true,
               orgId: true,
+              status: true,
               createdById: true,
               senderMailbox: {
                 select: {
                   id: true,
                   emailAddress: true,
-                  credentials: true,
+                  health: true,
+                },
+              },
+              senderMailboxes: {
+                select: {
+                  id: true,
+                  emailAddress: true,
                   health: true,
                 },
               },
@@ -1137,43 +1142,82 @@ export async function sendReplyDraft(
         },
       },
       outreachMessage: {
-        select: { id: true, subject: true },
+        select: {
+          id: true,
+          subject: true,
+          senderMailboxId: true,
+          senderMailbox: {
+            select: {
+              id: true,
+              emailAddress: true,
+              health: true,
+            },
+          },
+        },
       },
     },
   });
 
-  if (!reply) throw Object.assign(new Error("Reply not found"), { statusCode: 404 });
+  if (!reply || reply.deletedAt) {
+    throw Object.assign(new Error("Reply not found"), { statusCode: 404 });
+  }
 
-  if (!reply.draftSubject || !reply.draftBody) {
+  if (!reply.draftSubject?.trim() || !reply.draftBody?.trim()) {
     throw Object.assign(
       new Error("No draft available for this reply"),
       { statusCode: 422 }
     );
   }
 
-  if (reply.draftSentAt) {
+  if (reply.draftSentAt || reply.draftDeliveryState === "SENT") {
     throw Object.assign(
       new Error("Draft has already been sent"),
       { statusCode: 409 }
     );
   }
 
-  const leadEmail = reply.lead.email;
-  if (!leadEmail) {
+  if (
+    reply.draftDeliveryState === "AUTHORIZED" ||
+    reply.draftDeliveryState === "DISPATCHING"
+  ) {
+    throw Object.assign(
+      new Error("Draft is already queued for delivery"),
+      { statusCode: 409 }
+    );
+  }
+
+  const leadEmail = reply.lead.email?.trim().toLowerCase() ?? "";
+  if (!leadEmail || !leadEmail.includes("@")) {
     throw Object.assign(
       new Error("Lead has no email address"),
       { statusCode: 422 }
     );
   }
 
-  const { senderMailbox, senderDomain, createdById } = reply.lead.campaign;
+  const { senderMailbox, senderMailboxes, senderDomain, createdById, orgId } =
+    reply.lead.campaign;
 
+  if (!orgId) {
+    throw Object.assign(
+      new Error("Campaign is missing required organization context"),
+      { statusCode: 422 }
+    );
+  }
+
+  const emailDomain = leadEmail.split("@")[1] ?? "";
   const suppressed = await prisma.suppression.findFirst({
     where: {
-      userId: createdById,
       OR: [
-        { email: leadEmail },
-        { domain: leadEmail.split("@")[1] },
+        { userId: createdById },
+        { orgId },
+      ],
+      AND: [
+        {
+          OR: [
+            { email: { equals: leadEmail, mode: "insensitive" as const } },
+            ...(emailDomain ? [{ domain: { equals: emailDomain, mode: "insensitive" as const } }] : []),
+          ],
+        },
       ],
     },
     select: { id: true },
@@ -1186,101 +1230,126 @@ export async function sendReplyDraft(
     );
   }
 
-  if (!senderMailbox && !senderDomain) {
+  // Build ordered candidate mailbox list:
+  // 1) mailbox that sent the original outreach message (thread continuity)
+  // 2) campaign.senderMailbox
+  // 3) campaign.senderMailboxes (M:N pool)
+  const candidateMailboxesMap = new Map<
+    string,
+    { id: string; emailAddress: string; health: string }
+  >();
+  for (const mb of [
+    ...(reply.outreachMessage.senderMailbox ? [reply.outreachMessage.senderMailbox] : []),
+    ...(senderMailbox ? [senderMailbox] : []),
+    ...senderMailboxes,
+  ]) {
+    if (mb && !candidateMailboxesMap.has(mb.id)) {
+      candidateMailboxesMap.set(mb.id, mb);
+    }
+  }
+  const candidateMailboxes = Array.from(candidateMailboxesMap.values());
+
+  if (candidateMailboxes.length === 0 && !senderDomain) {
     throw Object.assign(
       new Error("Campaign has no sender mailbox or domain configured"),
       { statusCode: 422 }
     );
   }
 
-  if (senderMailbox && senderMailbox.health === "BLOCKED") {
-    throw Object.assign(
-      new Error("Sender mailbox is blocked — draft cannot be sent"),
-      { statusCode: 422 }
-    );
-  }
-
-  if (!senderMailbox && senderDomain?.health === "BLOCKED") {
-    throw Object.assign(
-      new Error("Sender domain is blocked — draft cannot be sent"),
-      { statusCode: 422 }
-    );
-  }
-
-  const brand = await getBrandSettingsOrDefault(createdById);
-
-  const { html, text } = renderEmailTemplate(brand, {
-    subject: reply.draftSubject,
-    greeting: `Hi ${reply.lead.firstName ?? "there"},`,
-    opening: "",
-    body: reply.draftBody,
-    ctaText: "",
-    closing: `Best,\n${brand.senderName}`,
-  });
-
-  if (!senderMailbox) {
+  if (candidateMailboxes.length === 0) {
     throw Object.assign(
       new Error("No sender mailbox configured — legacy domain-only path not supported for reply drafts"),
       { statusCode: 422 }
     );
   }
 
-  const from = `${brand.senderName} <${senderMailbox.emailAddress}>`;
+  const nonBlockedMailboxes = candidateMailboxes.filter((mb) => mb.health !== "BLOCKED");
+  if (nonBlockedMailboxes.length === 0) {
+    throw Object.assign(
+      new Error("Sender mailbox is blocked — draft cannot be sent"),
+      { statusCode: 422 }
+    );
+  }
 
-  const creds = decryptMailboxCredentials<MailboxCredentials>(senderMailbox.credentials, `mailbox:${senderMailbox.id}`);
-  const mailboxId = senderMailbox.id;
-  const provider = createMailProvider(creds, {
-    outlook:
-      creds.type === "OUTLOOK"
-        ? {
-          mailboxId,
-          redis,
-          onTokenRotation: async (refreshToken) => {
-            await prisma.senderMailbox.update({
-              where: { id: mailboxId },
-              data: {
-                credentials: encryptJson({
-                  ...creds,
-                  refreshToken,
-                }),
-              },
-            });
-          },
-        }
-        : undefined,
+  let chosenMailbox = nonBlockedMailboxes[0]!;
+  let quotaAllowed = false;
+  for (const mb of nonBlockedMailboxes) {
+    const quota = await prisma.$transaction((tx) =>
+      checkMailboxQuota({ mailboxId: mb.id, tx }),
+    );
+    if (quota.allowed) {
+      chosenMailbox = mb;
+      quotaAllowed = true;
+      break;
+    }
+  }
+
+  if (!quotaAllowed) {
+    throw Object.assign(
+      new Error("Daily send limit reached for all configured sender mailboxes"),
+      { statusCode: 422 }
+    );
+  }
+
+  // Record who initiated the send and clear human-review flag without setting draftSentAt
+  // (draftSentAt and draftExternalId are populated by finalizeSendIntent only after confirmed delivery).
+  await prisma.reply.update({
+    where: { id: replyId },
+    data: { draftSentBy: sentByUserId, requiresHumanReview: false },
+    select: { id: true },
   });
-  // Enqueue via Transactional Outbox — Atomically commit draft state & OutboxEvent
-  await prisma.$transaction(async (tx) => {
-    await tx.reply.update({
-      where: { id: replyId },
-      data: {
-        draftSentAt: new Date(),
-        draftSentBy: sentByUserId,
-      },
-    });
 
-    await tx.senderMailbox.update({
-      where: { id: senderMailbox.id },
-      data: {
-        currentSent: { increment: 1 },
-        totalSent: { increment: 1 },
-      },
-    });
-
-    await createOutboxEvent(tx, {
-      organizationId: reply.lead.campaign.orgId ?? "org_default",
-      eventType: "EMAIL_SEND_REQUESTED",
-      aggregateType: "Reply",
-      aggregateId: replyId,
-      idempotencyKey: buildEmailSendIdempotencyKey(`reply:${replyId}`),
-      payload: {
-        outreachMessageId: `reply:${replyId}`,
-        leadId: reply.lead.email ? reply.lead.email : reply.lead.id,
-        campaignId: reply.lead.campaign.id,
-        senderMailboxId: senderMailbox.id,
-      },
-    });
+  const priorAttempts = await prisma.sendIntent.count({
+    where: {
+      replyId,
+      targetType: "REPLY",
+    },
   });
+  const attemptGeneration = priorAttempts + 1;
+  const idempotencyKey = `reply:${replyId}:v${reply.version}:g${attemptGeneration}`;
+  const operationId = `op:reply:${replyId}:g${attemptGeneration}`;
+
+  let authResult;
+  try {
+    authResult = await authorizeAndCreateSendIntent({
+      operationId,
+      organizationId: orgId,
+      targetType: "REPLY",
+      replyId,
+      leadId: reply.lead.id,
+      campaignId: reply.lead.campaign.id,
+      mailboxId: chosenMailbox.id,
+      idempotencyKey,
+      attemptGeneration,
+      expectedReplyVersion: reply.version,
+      actorType: "OPERATOR",
+      actorId: sentByUserId,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const statusCode =
+      msg.includes("ALREADY_SENT") || msg.includes("STATE_INVALID") || msg.includes("VERSION")
+        ? 409
+        : 422;
+    throw Object.assign(new Error(`Reply send authorization failed: ${msg}`), {
+      statusCode,
+    });
+  }
+
+  if (!authResult.success) {
+    const reason = authResult.reason;
+    const statusCode =
+      reason.includes("ALREADY_SENT") || reason.includes("STATE_INVALID") || reason.includes("VERSION")
+        ? 409
+        : 422;
+    throw Object.assign(new Error(`Reply send authorization failed: ${reason}`), {
+      statusCode,
+    });
+  }
+
+  await sweepOutboxEvents().catch((err) =>
+    logger.warn({ err, replyId }, "[reply.service] Non-fatal: immediate outbox relay sweep failed; maintenance sweeper will retry"),
+  );
 
   if (reply.intent === "MEETING_REQUEST") {
     advanceLeadPipeline({
@@ -1301,17 +1370,19 @@ export async function sendReplyDraft(
     entityId: replyId,
     metadata: {
       leadEmail,
+      sendIntentId: authResult.sendIntentId,
+      mailboxId: chosenMailbox.id,
       meetingLinkInjected: reply.meetingLinkInjected,
       objectionCategory: reply.objectionCategory,
     },
   });
 
   logger.info(
-    { replyId, leadEmail, sentByUserId },
-    "[reply.service] Draft reply queued for delivery via transactional outbox"
+    { replyId, sendIntentId: authResult.sendIntentId, mailboxId: chosenMailbox.id, leadEmail, sentByUserId },
+    "[reply.service] Draft reply authorized and queued for Phase 3 delivery"
   );
 
-  return { success: true, externalId: undefined };
+  return { success: true, externalId: undefined, sendIntentId: authResult.sendIntentId };
 }
 
 export async function markMeetingBooked(params: {
