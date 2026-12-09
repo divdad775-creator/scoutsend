@@ -54,24 +54,55 @@ export function registerForShutdown(target: Worker | Queue) {
   else openQueues.push(target);
 }
 
-export async function shutdownAll(): Promise<void> {
-  await Promise.all(openWorkers.map((w) => w.close()));
-  await Promise.all(openQueues.map((q) => q.close()));
-  await prisma.$disconnect();
+const SHUTDOWN_GRACE_MS = Number.parseInt(process.env.WORKER_SHUTDOWN_GRACE_MS ?? "", 10) || 45_000;
+
+let shutdownPromise: Promise<void> | null = null;
+
+async function closeWorkers(): Promise<void> {
+  const graceful = Promise.allSettled(openWorkers.map((w) => w.close()));
+  const timedOut = new Promise<"timeout">((resolve) => {
+    setTimeout(() => resolve("timeout"), SHUTDOWN_GRACE_MS).unref();
+  });
+  const outcome = await Promise.race([graceful, timedOut]);
+  if (outcome === "timeout") {
+    logger.warn({ graceMs: SHUTDOWN_GRACE_MS }, "[worker-runtime] Graceful shutdown timed out, forcing workers closed");
+    await Promise.allSettled(openWorkers.map((w) => w.close(true)));
+  }
+}
+
+async function performShutdown(): Promise<void> {
+  await closeWorkers();
+  const results = await Promise.allSettled([...openQueues.map((q) => q.close()), prisma.$disconnect()]);
+  for (const result of results) {
+    if (result.status === "rejected") {
+      logger.error({ err: result.reason }, "[worker-runtime] Resource failed to close during shutdown");
+    }
+  }
+}
+
+export function shutdownAll(): Promise<void> {
+  if (!shutdownPromise) shutdownPromise = performShutdown();
+  return shutdownPromise;
 }
 
 let shutdownWired = false;
 export function wireProcessShutdown(): void {
   if (shutdownWired) return;
   shutdownWired = true;
-  process.on("SIGINT", async () => {
-    await shutdownAll();
-    process.exit(0);
-  });
-  process.on("SIGTERM", async () => {
-    await shutdownAll();
-    process.exit(0);
-  });
+  const handle = (signal: NodeJS.Signals) => {
+    logger.info({ signal }, "[worker-runtime] Shutdown signal received");
+    shutdownAll()
+      .then(
+        () => 0,
+        (err) => {
+          logger.error({ err }, "[worker-runtime] Shutdown failed");
+          return 1;
+        },
+      )
+      .then((code) => process.exit(code));
+  };
+  process.on("SIGINT", handle);
+  process.on("SIGTERM", handle);
 }
 
 export function wireWorkerEvents(w: Worker, queueName: string): void {
@@ -171,6 +202,10 @@ export function wireWorkerEvents(w: Worker, queueName: string): void {
         errorMessage: err.message?.slice(0, 2000),
       },
     }).catch((e) => logger.error({ e, jobId: job.id }, "[worker-runtime] QueueJob update (failed) failed"));
+  });
+
+  w.on("stalled", (jobId) => {
+    logger.warn({ jobId, queueName }, "[worker-runtime] Job stalled");
   });
 
   w.on("error", (error) => {
