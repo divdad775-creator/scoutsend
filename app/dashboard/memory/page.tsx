@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserMessage } from "@/lib/user-error";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -258,7 +259,7 @@ export default function MemoryPage() {
             setWins(w.data ?? []);
             setLosses(l.data ?? []);
         } catch (e) {
-            setError(e instanceof Error ? e.message : "Unknown error");
+            setError(toUserMessage(e, "Couldn't load win/loss insights right now. Please try again."));
         } finally {
             setLoading(false);
         }

@@ -1,10 +1,17 @@
+import { hasMailboxVerifier } from "../../lib/mail/verifier-chain";
+import { unknownSendWhereClauses } from "../../lib/email-verification";
 import { Prisma, SignalType } from "@prisma/client";
 import pLimit from "p-limit";
 import { createHash } from "crypto";
 import { prisma } from "../../lib/prisma";
 import { redis } from "../../lib/ioredis";
 import { callGemini, extractJSON, MODELS } from "./gemini.client";
-import { BreakdownScores, LEAD_SCORING_SYSTEM_PROMPT, runBatchLeadScoringAgent } from "./lead-scoring.agent";
+import {
+  BreakdownScores,
+  calculateLeadQualification,
+  LEAD_SCORING_JSON_SYSTEM_PROMPT,
+  runBatchLeadScoringAgent,
+} from "./lead-scoring.agent";
 import { logger } from "../../lib/logger";
 import { enqueueEnrichmentBatches, enqueueEmailRevealForQualifiedLeads } from "./email-enrichment.queue";
 import { EMAIL_SOURCE, EMAIL_STATUS, runBatchEmailEnrichmentAgent, verifyEnrichmentBarrier } from "./email-enrichment.agent";
@@ -13,8 +20,20 @@ import { initializeLeadSequence } from "./linkedin-outreach.agent";
 import { assertPauseGuard } from "./orchestration.graph";
 import { ApiKeyVault } from "../../lib/key-manager";
 import { serperSearch } from "../../lib/serper";
-import { discoverProspects } from "../../lib/discovery";
-import type { DiscoveryProspect, DiscoverySignalItem } from "../../lib/discovery";
+import {
+  buildLeadEmailUpdatePreservingVerification,
+  discoverProspects,
+  mergeDiscoveryEnrichmentData,
+  normaliseProviderNamespace,
+  qualifyCanonicalProspectId,
+  qualifyProviderSourceId,
+  serializeDiscoveryProvenance,
+} from "../../lib/discovery";
+import type {
+  DiscoveryProspect,
+  DiscoveryProvenance,
+  DiscoverySignalItem,
+} from "../../lib/discovery";
 import { upsertCompany } from "../../lib/company/company.upsert";
 import {
   buildApolloApiSearchUrl,
@@ -141,6 +160,8 @@ interface ApolloContact {
   _source?: string;
   _sourceId?: string;
   _signals?: DiscoverySignalItem[];
+  _provenance?: DiscoveryProvenance;
+  _rankScore?: number;
 }
 
 export interface ApolloFilters {
@@ -259,88 +280,140 @@ export function assertEnv(): void {
   }
 }
 
-const RESEARCH_SCORING_SYSTEM_PROMPT = `${LEAD_SCORING_SYSTEM_PROMPT}
+const RESEARCH_SCORING_SYSTEM_PROMPT = `${LEAD_SCORING_JSON_SYSTEM_PROMPT}
 
-Additionally extract signals observed in the web data. Append a "signals" array to the JSON:
-  "signals": [
-    { "type": string, "value": string, "confidence": number (0–1), "explanation": string }
-  ]
+For this research pipeline, return a JSON object containing:
+- breakdownScores: icpMatch, intentStrength, fundingSignals, hiringVelocity, techFit, and recency, each a number from 0 to 100.
+- qualificationReason: a concise explanation grounded in the supplied evidence.
+- evidenceTriggers: an array of specific supporting observations.
+- signals: an array of { "type": string, "value": string, "confidence": number from 0 to 1, "explanation": string }.
 
-Signal types: HIRING_SIGNAL, FUNDING_SIGNAL, GROWTH_SIGNAL, TECH_SIGNAL, INTENT_SIGNAL, RISK_SIGNAL, WEBSITE_COPY.`;
+Signal types: HIRING_SIGNAL, FUNDING_SIGNAL, GROWTH_SIGNAL, TECH_SIGNAL, INTENT_SIGNAL, RISK_SIGNAL, WEBSITE_COPY.
 
-function validateScoringResult(raw: unknown): ResearchScoringResult {
-  if (!raw || typeof raw !== "object") {
+Do not return an overall qualificationScore. The application calculates it from the six breakdown scores.
+You may return recommendedAction = "DISQUALIFY" only when direct evidence establishes a hard exclusion. Otherwise omit recommendedAction; the application calculates all other actions.
+
+Treat the ICP market context as general background, NOT evidence that this particular company matches the ICP.
+Do not invent employee counts, industry, location, technologies, funding, hiring activity, or other company attributes.
+Prefer evidence explicitly tied to the prospect's company name or website/domain. Distinguish unknown information from confirmed mismatches.`;
+
+export function validateScoringResult(
+  raw: unknown,
+  hasPersonEnrichment: boolean,
+): ResearchScoringResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Scoring result is not an object");
   }
 
   const r = raw as Record<string, unknown>;
+  const rawBreakdown = r.breakdownScores;
 
-  const rawScore =
-    typeof r.qualificationScore === "number"
-      ? r.qualificationScore
-      : NaN;
+  if (
+    !rawBreakdown ||
+    typeof rawBreakdown !== "object" ||
+    Array.isArray(rawBreakdown)
+  ) {
+    throw new Error("Scoring result is missing breakdownScores");
+  }
 
-  const normalised = rawScore > 1 ? rawScore / 100 : rawScore;
+  const scoreRecord = rawBreakdown as Record<string, unknown>;
+  const readScore = (key: string): number => {
+    const value = scoreRecord[key];
 
-  const qualificationScore = isNaN(rawScore)
-    ? 0
-    : Math.min(1, Math.max(0, normalised));
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      value < 0 ||
+      value > 100
+    ) {
+      throw new Error(`Invalid breakdownScores.${key}; expected a number from 0 to 100`);
+    }
+
+    return value;
+  };
+
+  const breakdownScores: BreakdownScores = {
+    icpMatch: readScore("icpMatch"),
+    intentStrength: readScore("intentStrength"),
+    fundingSignals: readScore("fundingSignals"),
+    hiringVelocity: readScore("hiringVelocity"),
+    techFit: readScore("techFit"),
+    recency: readScore("recency"),
+  };
+
+  const decision = calculateLeadQualification(
+    breakdownScores,
+    hasPersonEnrichment,
+  );
+
+  breakdownScores.personEnrichmentHit = decision.personEnrichmentHit;
+  breakdownScores.confidenceScore = decision.confidenceScore;
 
   const qualificationReason =
-    typeof r.qualificationReason === "string"
-      ? r.qualificationReason
+    typeof r.qualificationReason === "string" && r.qualificationReason.trim()
+      ? r.qualificationReason.trim()
       : "No reason provided";
 
-  const breakdownScores =
-    r.breakdownScores && typeof r.breakdownScores === "object"
-      ? (r.breakdownScores as BreakdownScores)
-      : ({} as BreakdownScores);
-
   const evidenceTriggers = Array.isArray(r.evidenceTriggers)
-    ? (r.evidenceTriggers as string[]).filter(
-      (t) => typeof t === "string"
-    )
+    ? r.evidenceTriggers.filter(
+        (trigger): trigger is string => typeof trigger === "string",
+      )
     : [];
-
-  const validActions = [
-    "HIGH_PRIORITY",
-    "STANDARD",
-    "NURTURE",
-    "DISQUALIFY",
-  ] as const;
-
-  const recommendedAction = validActions.includes(
-    r.recommendedAction as (typeof validActions)[number]
-  )
-    ? (r.recommendedAction as ResearchScoringResult["recommendedAction"])
-    : "STANDARD";
 
   const signals = Array.isArray(r.signals)
     ? (r.signals as unknown[])
-      .filter(
-        (s): s is Record<string, unknown> =>
-          !!s && typeof s === "object"
-      )
-      .map((s) => ({
-        type: typeof s.type === "string" ? s.type : "UNKNOWN",
-        value: typeof s.value === "string" ? s.value : "",
-        confidence:
-          typeof s.confidence === "number"
-            ? Math.min(1, Math.max(0, s.confidence))
-            : 0,
-        explanation:
-          typeof s.explanation === "string" ? s.explanation : "",
-      }))
+        .filter(
+          (signal): signal is Record<string, unknown> =>
+            Boolean(signal) &&
+            typeof signal === "object" &&
+            !Array.isArray(signal),
+        )
+        .map((signal) => ({
+          type: typeof signal.type === "string" ? signal.type : "UNKNOWN",
+          value: typeof signal.value === "string" ? signal.value : "",
+          confidence:
+            typeof signal.confidence === "number" &&
+            Number.isFinite(signal.confidence)
+              ? Math.min(1, Math.max(0, signal.confidence))
+              : 0,
+          explanation:
+            typeof signal.explanation === "string"
+              ? signal.explanation
+              : "",
+        }))
     : [];
 
+  // The model may veto a prospect, but it cannot override the deterministic
+  // score by supplying a more favourable recommendation.
+  const recommendedAction =
+    r.recommendedAction === "DISQUALIFY"
+      ? "DISQUALIFY"
+      : decision.recommendedAction;
+
   return {
-    qualificationScore,
+    qualificationScore: decision.qualificationScore / 100,
     qualificationReason,
     breakdownScores,
     evidenceTriggers,
     recommendedAction,
     signals,
   };
+}
+
+export function shouldPersistResearchLead(
+  lead: Pick<ScoredLead, "qualificationScore" | "recommendedAction">,
+  threshold: number,
+): boolean {
+  const hasPersistableAction =
+    lead.recommendedAction === "HIGH_PRIORITY" ||
+    lead.recommendedAction === "STANDARD" ||
+    lead.recommendedAction === "NURTURE";
+
+  return (
+    hasPersistableAction &&
+    Number.isFinite(lead.qualificationScore) &&
+    lead.qualificationScore >= threshold
+  );
 }
 
 function resolveQualificationThreshold(
@@ -758,13 +831,13 @@ export async function searchApollo(params: {
 
     const relaxedResults = await callApolloApi(
       relaxedFilters,
-      undefined,
+      targetRegion,
       limit
     );
 
     logger.info(
       { count: relaxedResults.length },
-      "[research.agent] Apollo relaxed query returned contacts (region constraint dropped)"
+      "[research.agent] Apollo relaxed query returned contacts (region constraint preserved)"
     );
 
     const primaryIds = new Set(
@@ -1074,6 +1147,15 @@ Contact: ${contact.first_name ?? ""} ${contact.last_name ?? ""
 Website: ${contact.organization?.website_url ?? "none"
       }
 LinkedIn: ${contact.linkedin_url ?? "none"}
+Discovery source: ${contact._source ?? "unknown"}
+Provider-discovered company/person signals:
+${(contact._signals ?? [])
+        .slice(0, 8)
+        .map(
+          (signal, index) =>
+            `${index + 1}. ${signal.type} | confidence=${signal.confidence} | source=${signal.source ?? "unknown"} | evidence=${signal.value} | ${signal.explanation}`,
+        )
+        .join("\n") || "None discovered"}
 Google Places: ${placeData
         ? JSON.stringify({
           rating: placeData.rating,
@@ -1082,7 +1164,7 @@ Google Places: ${placeData
         })
         : "not found"
       }
-ICP Market Context (top 3 results for this target segment):
+ICP Market Context (top 3 results for this target segment; general background only, not company-specific evidence):
 ${icpWebContext
         .slice(0, 3)
         .map(
@@ -1090,12 +1172,12 @@ ${icpWebContext
             `${i + 1}. ${r.title}: ${r.snippet}`
         )
         .join("\n")}
-Company Web Signals (top 5):
+Company Web Signals (top 5; include the source URL for evidence review):
 ${companyWebResults
         .slice(0, 5)
         .map(
           (r, i) =>
-            `${i + 1}. ${r.title}: ${r.snippet}`
+            `${i + 1}. ${r.title} (${r.link}): ${r.snippet}`
         )
         .join("\n")}`,
     metadata: {
@@ -1110,7 +1192,10 @@ ${companyWebResults
 
   try {
     const raw = extractJSON<unknown>(text);
-    scored = validateScoringResult(raw);
+    scored = validateScoringResult(
+      raw,
+      Boolean(contact.title?.trim() || contact.linkedin_url?.trim()),
+    );
   } catch (firstParseErr) {
     logger.warn(
       {
@@ -1146,7 +1231,10 @@ ${companyWebResults
       const raw =
         extractJSON<unknown>(correctedText);
 
-      scored = validateScoringResult(raw);
+      scored = validateScoringResult(
+      raw,
+      Boolean(contact.title?.trim() || contact.linkedin_url?.trim()),
+    );
     } catch (repairErr) {
       logger.error(
         {
@@ -1208,6 +1296,10 @@ ${companyWebResults
       : "serper",
   }));
 
+  const serializedProvenance = serializeDiscoveryProvenance(
+    contact._provenance,
+  );
+
   return {
     companyName,
     website: resolvedWebsite,
@@ -1230,6 +1322,12 @@ ${companyWebResults
       webSignals: companyWebResults.slice(0, 5),
       icpMarketContext:
         icpWebContext.slice(0, 3),
+      ...(serializedProvenance
+        ? { discoveryProvenance: serializedProvenance }
+        : {}),
+      ...(typeof contact._rankScore === "number"
+        ? { discoveryRankScore: contact._rankScore }
+        : {}),
     },
     signals: [...preDiscoveredSignals, ...scoredSignals],
     apolloId: contact.id,
@@ -1301,13 +1399,14 @@ async function loadDeduplicationSets(
       select: {
         email: true,
         externalId: true,
+        source: true,
       },
     });
 
   const existingEmailsInCampaign =
     new Set(
       existingLeads
-        .map((l) => l.email)
+        .map((l) => l.email?.toLowerCase())
         .filter(Boolean) as string[]
     );
 
@@ -1315,8 +1414,18 @@ async function loadDeduplicationSets(
     new Set<string>();
   for (const l of existingLeads) {
     if (l.externalId) {
-      existingExternalIdsInCampaign.add(l.externalId);
-      existingExternalIdsInCampaign.add(l.externalId.replace(/^apollo:/i, ""));
+      const trimmed = l.externalId.trim();
+      existingExternalIdsInCampaign.add(trimmed);
+      const qualified = qualifyCanonicalProspectId({
+        id: trimmed,
+        _source: l.source ?? "apollo",
+      });
+      if (qualified) {
+        existingExternalIdsInCampaign.add(qualified);
+      }
+      if (!trimmed.includes(":") && normaliseProviderNamespace(l.source ?? "apollo") === "apollo") {
+        existingExternalIdsInCampaign.add(`apollo:${trimmed}`);
+      }
     }
   }
 
@@ -1398,14 +1507,21 @@ function isDuplicate(
     };
   }
 
+  const qualifiedCanonicalId = qualifyCanonicalProspectId({
+    id: apolloId,
+    _source: contact._source ?? "apollo",
+  });
+  const qualifiedSourceId = qualifyProviderSourceId(
+    contact._source ?? "apollo",
+    contact._sourceId,
+  );
+
   if (
-    sets.existingExternalIdsInCampaign.has(
-      apolloId
-    ) ||
-    (contact._sourceId &&
-      sets.existingExternalIdsInCampaign.has(
-        contact._sourceId
-      ))
+    sets.existingExternalIdsInCampaign.has(apolloId) ||
+    (qualifiedCanonicalId != null &&
+      sets.existingExternalIdsInCampaign.has(qualifiedCanonicalId)) ||
+    (qualifiedSourceId != null &&
+      sets.existingExternalIdsInCampaign.has(qualifiedSourceId))
   ) {
     return {
       duplicate: true,
@@ -1447,6 +1563,8 @@ function prospectToApolloContact(
     _source: prospect._source,
     _sourceId: prospect._sourceId,
     _signals: prospect._signals,
+    _provenance: prospect._provenance,
+    _rankScore: prospect._rankScore,
   };
 }
 
@@ -1683,13 +1801,39 @@ export async function runProspectResearchAgent(
         campaignId,
       });
 
-    const emailStatus = scored.email
-      ? EMAIL_STATUS.FOUND
-      : lead.emailStatus;
+    const singleLeadNeedsVerification =
+      !campaign.linkedInAccountId ||
+      hasMailboxVerifier() ||
+      Boolean(campaign.requireVerifiedEmailForGeneration);
 
-    const emailSource = scored.email
-      ? EMAIL_SOURCE.APOLLO_SEARCH
+    const incomingSingleEmailStatus =
+      scored.email && !singleLeadNeedsVerification
+        ? EMAIL_STATUS.FOUND
+        : EMAIL_STATUS.NOT_ATTEMPTED;
+
+    const incomingSingleEmailSource = scored.email
+      ? scored.source === "pdl"
+        ? EMAIL_SOURCE.PDL_SEARCH
+        : EMAIL_SOURCE.APOLLO_SEARCH
       : lead.emailSource;
+
+    const {
+      emailPatch: singleLeadEmailPatch,
+      alternateEmailToRecord: singleLeadAltEmail,
+    } = buildLeadEmailUpdatePreservingVerification({
+      existingLead: lead,
+      incomingEmail: scored.email,
+      incomingEmailStatus: incomingSingleEmailStatus,
+      incomingEmailSource: incomingSingleEmailSource,
+      incomingDiscoverySource: scored.source,
+      incomingSourceId: scored.rawSourceId,
+    });
+
+    const mergedSingleEnrichmentData = mergeDiscoveryEnrichmentData({
+      existingEnrichmentData: lead.enrichmentData,
+      incomingEnrichmentData: scored.enrichmentData,
+      alternateEmailCandidate: singleLeadAltEmail,
+    });
 
     await prisma.$transaction(
       async (tx) => {
@@ -1705,12 +1849,15 @@ export async function runProspectResearchAgent(
             recommendedAction:
               scored.recommendedAction,
             enrichmentData:
-              scored.enrichmentData as Prisma.InputJsonValue,
-            ...(scored.email && {
-              email: scored.email,
-              emailStatus,
-              emailSource,
-            }),
+              mergedSingleEnrichmentData as Prisma.InputJsonValue,
+            ...(singleLeadEmailPatch.email
+              ? {
+                  email: singleLeadEmailPatch.email,
+                  emailStatus:
+                    singleLeadEmailPatch.emailStatus as typeof EMAIL_STATUS[keyof typeof EMAIL_STATUS],
+                  emailSource: singleLeadEmailPatch.emailSource,
+                }
+              : {}),
           },
         });
 
@@ -1898,7 +2045,11 @@ export async function runProspectResearchAgent(
               undefined,
             limit: apolloLimit,
             oversampleMultiplier: 1.5,
-            targetQualifiedContactable: Math.max(
+            maxCandidates: Math.min(
+              APOLLO_MAX_TOTAL_CONTACTS,
+              Math.ceil(apolloLimit * 1.5),
+            ),
+            targetContactableYield: Math.max(
               10,
               campaign.dailySendLimit * 2
             ),
@@ -2011,7 +2162,19 @@ export async function runProspectResearchAgent(
   const allApolloIds = [
     ...new Set(
       apolloContacts
-        .flatMap((c) => [c.id, c._sourceId])
+        .flatMap((c) => {
+          const isApollo =
+            normaliseProviderNamespace(c._source ?? "apollo") === "apollo";
+          const qualifiedSource = qualifyProviderSourceId(
+            c._source ?? "apollo",
+            c._sourceId,
+          );
+          const legacyBareApollo =
+            isApollo && c._sourceId
+              ? c._sourceId.replace(/^apollo:/i, "")
+              : undefined;
+          return [c.id, qualifiedSource, legacyBareApollo];
+        })
         .filter((id): id is string => Boolean(id))
     ),
   ];
@@ -2290,11 +2453,21 @@ export async function runProspectResearchAgent(
             id: {
               in: qualifiedIds,
             },
-            emailStatus: {
-              notIn: [
-                EMAIL_STATUS.FOUND,
-              ],
-            },
+            OR: [
+              {
+                emailStatus: {
+                  notIn: [
+                    EMAIL_STATUS.FOUND,
+                  ],
+                },
+              },
+              {
+                emailStatus: EMAIL_STATUS.FOUND,
+                emailVerified: false,
+                emailValidationStatus: "UNKNOWN",
+                emailVerificationProvider: null,
+              },
+            ],
           },
           select: {
             id: true,
@@ -2331,6 +2504,35 @@ export async function runProspectResearchAgent(
             deletedAt: null,
             email: { not: null },
             emailStatus: EMAIL_STATUS.FOUND,
+            ...(!campaign.linkedInAccountId
+              ? campaign.catchAllPolicy === "SEND"
+                ? {
+                    OR: [
+                      { emailVerified: true, emailValidationStatus: "VALID" },
+                      { emailValidationStatus: "CATCH_ALL" },
+                      { emailCatchAll: true },
+                      ...unknownSendWhereClauses(),
+                    ],
+                  }
+                : {
+                    OR: [
+                      {
+                        emailVerified: true,
+                        emailValidationStatus: "VALID",
+                        emailCatchAll: false,
+                      },
+                      ...unknownSendWhereClauses(),
+                    ],
+                  }
+              : {}),
+          },
+        });
+
+        const pendingVerificationCount = await prisma.lead.count({
+          where: {
+            campaignId,
+            deletedAt: null,
+            emailStatus: "PENDING_VERIFICATION",
           },
         });
 
@@ -2339,6 +2541,7 @@ export async function runProspectResearchAgent(
           isLinkedInCampaign: Boolean(campaign.linkedInAccountId),
           contactableLeadCount,
           enrichmentError,
+          pendingVerificationCount,
         });
       }
     }
@@ -2593,10 +2796,8 @@ export async function runProspectResearchAgent(
       chunkScored
         .filter(
           (l) =>
-            l.qualificationScore >=
-            qualificationThreshold &&
-            persistedCount <
-            persistCap
+            shouldPersistResearchLead(l, qualificationThreshold) &&
+            persistedCount < persistCap
         )
         .sort(
           (a, b) =>
@@ -2610,7 +2811,8 @@ export async function runProspectResearchAgent(
           limiters.persist(
             async () => {
               const needsEmailVerification =
-                Boolean(process.env.ZEROBOUNCE_API_KEY) ||
+                !campaign.linkedInAccountId ||
+                hasMailboxVerifier() ||
                 Boolean(campaign.requireVerifiedEmailForGeneration);
 
               const emailStatus =
@@ -2646,6 +2848,13 @@ export async function runProspectResearchAgent(
               } =
                 await prisma.$transaction(
                   async (tx) => {
+                    const isApolloLead =
+                      normaliseProviderNamespace(lead.source) === "apollo";
+                    const legacyBareApolloId =
+                      isApolloLead && lead.rawSourceId
+                        ? lead.rawSourceId.replace(/^apollo:/i, "")
+                        : null;
+
                     const existingLead =
                       await tx.lead.findFirst(
                         {
@@ -2653,9 +2862,9 @@ export async function runProspectResearchAgent(
                             campaignId,
                             OR: [
                               { externalId: lead.apolloId },
-                              ...(lead.rawSourceId &&
-                                lead.rawSourceId !== lead.apolloId
-                                ? [{ externalId: lead.rawSourceId }]
+                              ...(legacyBareApolloId &&
+                                legacyBareApolloId !== lead.apolloId
+                                ? [{ externalId: legacyBareApolloId }]
                                 : []),
                               ...(lead.email
                                 ? [{ email: lead.email.toLowerCase() }]
@@ -2664,6 +2873,15 @@ export async function runProspectResearchAgent(
                           },
                           select: {
                             id: true,
+                            email: true,
+                            emailStatus: true,
+                            emailSource: true,
+                            emailVerified: true,
+                            emailValidationStatus: true,
+                            emailVerifiedAddress: true,
+                            emailVerifiedAt: true,
+                            emailVerificationProvider: true,
+                            enrichmentData: true,
                           },
                         }
                       );
@@ -2673,35 +2891,57 @@ export async function runProspectResearchAgent(
 
                     const recordResult =
                       existingLead
-                        ? await tx.lead.update(
-                          {
-                            where: {
-                              id: existingLead.id,
-                            },
-                            data: {
-                              qualificationScore:
-                                lead.qualificationScore,
-                              qualificationReason:
-                                lead.qualificationReason,
-                              breakdownScores:
-                                lead.breakdownScores as unknown as Prisma.InputJsonValue,
-                              recommendedAction:
-                                lead.recommendedAction,
-                              enrichmentData:
-                                lead.enrichmentData as Prisma.InputJsonValue,
-                              sequenceInitError:
-                                null,
-                              ...(leadDomain ? { domain: leadDomain } : {}),
-                              ...(companyId ? { companyId } : {}),
-                              ...(lead.email && {
-                                email:
-                                  lead.email.toLowerCase(),
-                                emailStatus,
-                                emailSource,
-                              }),
-                            },
-                          }
-                        )
+                        ? await (() => {
+                          const {
+                            emailPatch,
+                            alternateEmailToRecord,
+                          } = buildLeadEmailUpdatePreservingVerification({
+                            existingLead,
+                            incomingEmail: lead.email,
+                            incomingEmailStatus: emailStatus,
+                            incomingEmailSource: emailSource,
+                            incomingDiscoverySource: lead.source,
+                            incomingSourceId: lead.rawSourceId,
+                          });
+
+                          const mergedEnrichment = mergeDiscoveryEnrichmentData({
+                            existingEnrichmentData: existingLead.enrichmentData,
+                            incomingEnrichmentData: lead.enrichmentData,
+                            alternateEmailCandidate: alternateEmailToRecord,
+                          });
+
+                          return tx.lead.update(
+                            {
+                              where: {
+                                id: existingLead.id,
+                              },
+                              data: {
+                                qualificationScore:
+                                  lead.qualificationScore,
+                                qualificationReason:
+                                  lead.qualificationReason,
+                                breakdownScores:
+                                  lead.breakdownScores as unknown as Prisma.InputJsonValue,
+                                recommendedAction:
+                                  lead.recommendedAction,
+                                enrichmentData:
+                                  mergedEnrichment as Prisma.InputJsonValue,
+                                sequenceInitError:
+                                  null,
+                                ...(leadDomain ? { domain: leadDomain } : {}),
+                                ...(companyId ? { companyId } : {}),
+                                ...(emailPatch.email
+                                  ? {
+                                      email: emailPatch.email,
+                                      emailStatus:
+                                        emailPatch.emailStatus as typeof EMAIL_STATUS[keyof typeof EMAIL_STATUS],
+                                      emailSource: emailPatch.emailSource,
+                                    }
+                                  : {}),
+                              },
+                            }
+                          );
+                        })()
                         : await tx.lead.create(
                           {
                             data: {
@@ -2898,7 +3138,7 @@ export async function runProspectResearchAgent(
                 }
               }
 
-              if (emailStatus === EMAIL_STATUS.NOT_ATTEMPTED) {
+              if (record.emailStatus === EMAIL_STATUS.NOT_ATTEMPTED) {
                 leadsNeedingEnrichment.push(
                   record.id
                 );
@@ -3063,6 +3303,42 @@ export async function runProspectResearchAgent(
   // generate-message.execution.ts requires `email != null` and `emailStatus = "FOUND"`.
   // Running batch email enrichment inline ensures SERP, LinkedIn, and Apollo leads
   // have resolved, verified emails ready before generatorNode runs.
+  const verifiedContactableWhere: Prisma.LeadWhereInput =
+    !campaign.linkedInAccountId
+      ? campaign.catchAllPolicy === "SEND"
+        ? {
+            campaignId,
+            deletedAt: null,
+            email: { not: null },
+            emailStatus: EMAIL_STATUS.FOUND,
+            OR: [
+              { emailVerified: true, emailValidationStatus: "VALID" },
+              { emailValidationStatus: "CATCH_ALL" },
+              { emailCatchAll: true },
+              ...unknownSendWhereClauses(),
+            ],
+          }
+        : {
+            campaignId,
+            deletedAt: null,
+            email: { not: null },
+            emailStatus: EMAIL_STATUS.FOUND,
+            OR: [
+              {
+                emailVerified: true,
+                emailValidationStatus: "VALID",
+                emailCatchAll: false,
+              },
+              ...unknownSendWhereClauses(),
+            ],
+          }
+      : {
+          campaignId,
+          deletedAt: null,
+          email: { not: null },
+          emailStatus: EMAIL_STATUS.FOUND,
+        };
+
   if (
     leadsNeedingEnrichment.length >
     0
@@ -3086,12 +3362,7 @@ export async function runProspectResearchAgent(
     }
 
     const contactableLeadCount = await prisma.lead.count({
-      where: {
-        campaignId,
-        deletedAt: null,
-        email: { not: null },
-        emailStatus: EMAIL_STATUS.FOUND,
-      },
+      where: verifiedContactableWhere,
     });
 
     const pendingVerificationCount = await prisma.lead.count({
@@ -3111,12 +3382,7 @@ export async function runProspectResearchAgent(
     });
   } else {
     const contactableLeadCount = await prisma.lead.count({
-      where: {
-        campaignId,
-        deletedAt: null,
-        email: { not: null },
-        emailStatus: EMAIL_STATUS.FOUND,
-      },
+      where: verifiedContactableWhere,
     });
 
     const pendingVerificationCount = await prisma.lead.count({

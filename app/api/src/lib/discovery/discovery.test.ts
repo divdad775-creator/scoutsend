@@ -11,6 +11,18 @@ import {
 } from "./discovery.registry";
 
 import {
+  buildLeadEmailUpdatePreservingVerification,
+  mergeDiscoveryEnrichmentData,
+  qualifyProviderSourceId,
+  serializeDiscoveryProvenance,
+} from "./provenance";
+
+import {
+  rankDiscoveryProspects,
+  selectRankedDiscoveryCandidates,
+} from "./ranking";
+
+import {
   buildCanonicalExternalId,
   extractDomainFromUrlOrEmail,
   normaliseLinkedInUrl,
@@ -23,7 +35,7 @@ import {
 } from "./types";
 
 import { buildXrayTitleClusters } from "./providers/serp-xray.discovery";
-import { buildPDLQuery, normalisePDLPerson } from "./providers/pdl.discovery";
+import { buildPDLQuery, extractTitleSQL, normalisePDLPerson } from "./providers/pdl.discovery";
 import {
   buildApolloApiSearchUrl,
   sanitizeApolloLastName,
@@ -373,7 +385,7 @@ describe("Production _runStagedDiscoveryCore — staged cost-aware execution", (
       {
         ...DEFAULT_QUERY,
         limit: 5,
-        targetQualifiedContactable: 5, // Need at least 5 expected contactable leads!
+        targetContactableYield: 5, // Need at least 5 expected contactable leads!
         oversampleMultiplier: 2,       // Allow pool up to 10 candidates
       },
       {
@@ -382,11 +394,75 @@ describe("Production _runStagedDiscoveryCore — staged cost-aware execution", (
       },
     );
 
-    assert.equal(result.earlyStopped, false, "Must NOT early-stop when contactable yield is below targetQualifiedContactable");
+    assert.equal(result.earlyStopped, false, "Must NOT early-stop when contactable yield is below targetContactableYield");
     assert.ok(pdlRequestedShortfall >= 4, `Expected Stage 2 to request contactable shortfall >= 4, got ${pdlRequestedShortfall}`);
     assert.equal(result.prospects.length, 9);
     assert.ok((result.estimatedContactableYield ?? 0) >= 5.5);
   });
+  it("retains paid Stage 2 prospects when Stage 1 already fills the oversampled pool", async () => {
+    const lowYieldStage1 = makeFakeProvider({
+      name: "serp_xray",
+      tier: 1,
+      prospects: Array.from({ length: 10 }, (_, i) =>
+        makeProspect({
+          id: `li:full-pool-${i}`,
+          first_name: `Stage${i}`,
+          last_name: "Contact",
+          email: undefined,
+          linkedin_url: `https://linkedin.com/in/full-pool-${i}`,
+          organization: {
+            name: `StageCo_${i}`,
+            website_url: undefined,
+            primary_domain: undefined,
+          },
+          _confidence: 0.85,
+        }),
+      ),
+    });
+
+    let pdlRequestedLimit = 0;
+    const paidPdl = makeFakeProvider({
+      name: "pdl",
+      tier: 3,
+      estimatedCostPerProspectCents: 10,
+      onSearch: (query) => {
+        pdlRequestedLimit = query.limit;
+      },
+      prospects: Array.from({ length: 2 }, (_, i) =>
+        makeProspect({
+          id: `pdl:contactable-${i}`,
+          first_name: `Paid${i}`,
+          last_name: "Contact",
+          email: `paid.${i}@pdlco-${i}.com`,
+          _source: "pdl",
+          _confidence: 1,
+        }),
+      ),
+    });
+
+    const result = await _runStagedDiscoveryCore(
+      {
+        ...DEFAULT_QUERY,
+        limit: 5,
+        oversampleMultiplier: 2,
+        targetContactableYield: 5,
+      },
+      {
+        providers: [lowYieldStage1, paidPdl],
+        log: makeSilentLogger(),
+      },
+    );
+
+    assert.equal(pdlRequestedLimit, 2);
+    assert.equal(result.prospects.length, 12);
+    assert.equal(
+      result.prospects.filter((prospect) => prospect._source === "pdl").length,
+      2,
+      "Paid Stage 2 prospects must not be discarded by the final candidate limit",
+    );
+    assert.ok((result.estimatedContactableYield ?? 0) >= 5);
+  });
+
 });
 
 // ─── 2. Production ProspectDeduplicator & Canonical ID tests ────────
@@ -492,6 +568,891 @@ describe("Production ProspectDeduplicator & buildCanonicalExternalId", () => {
 
     assert.equal(accepted.length, 1);
     assert.equal(accepted[0].id, "li:3");
+  });
+
+  it("merges cross-provider discoveries in-place while preserving primary _source/_sourceId and recording provenance", async () => {
+    // Stage 1 SERP X-Ray finds Jane Doe on LinkedIn with partial fields & hiring signal
+    const serpProspect = makeProspect({
+      id: "li:jane-doe",
+      first_name: "Jane",
+      last_name: "D***",
+      email: undefined,
+      title: undefined,
+      linkedin_url: "https://www.linkedin.com/in/Jane-Doe/?trk=public_profile",
+      organization: {
+        name: "Acme Cloud",
+        website_url: undefined,
+        primary_domain: undefined,
+      },
+      _source: "serp_xray",
+      _sourceId: "li:jane-doe",
+      _confidence: 0.82,
+      _signals: [
+        {
+          type: "HIRING_SIGNAL",
+          value: "Hiring 4 Enterprise AEs",
+          confidence: 0.8,
+          explanation: "Greenhouse posting",
+          source: "serp_xray",
+        },
+      ],
+    });
+
+    // Stage 2 Apollo discovers the same LinkedIn profile with full last name, domain, email, and funding signal
+    const apolloProspect = makeProspect({
+      id: "apollo:64f1a2b3c4",
+      first_name: "Jane",
+      last_name: "Doe",
+      email: "jane.doe@acmecloud.io",
+      title: "VP of Revenue",
+      linkedin_url: "http://linkedin.com/in/jane-doe",
+      organization: {
+        name: "Acme Cloud Inc.",
+        website_url: "https://acmecloud.io",
+        primary_domain: "acmecloud.io",
+      },
+      _source: "apollo",
+      _sourceId: "64f1a2b3c4",
+      _confidence: 0.93,
+      _signals: [
+        {
+          type: "HIRING_SIGNAL",
+          value: "Hiring 4 Enterprise AEs",
+          confidence: 0.85,
+          explanation: "Greenhouse posting",
+          source: "apollo",
+        },
+        {
+          type: "FUNDING_SIGNAL",
+          value: "Raised $18M Series A",
+          confidence: 0.91,
+          explanation: "Series A press release",
+          source: "apollo",
+        },
+      ],
+    });
+
+    // Secondary paid source (PDL) discovers the same person with an alternate email candidate
+    const pdlProspect = makeProspect({
+      id: "pdl:qEnOZ5Oh0poWnQ1",
+      first_name: "Jane",
+      last_name: "Doe",
+      email: "jdoe@acmecloud.io",
+      title: "Vice President of Revenue",
+      linkedin_url: "linkedin.com/in/jane-doe/",
+      organization: {
+        name: "Acme Cloud",
+        website_url: "https://www.acmecloud.io",
+        primary_domain: "acmecloud.io",
+      },
+      _source: "pdl",
+      _sourceId: "qEnOZ5Oh0poWnQ1",
+      _confidence: 0.88,
+    });
+
+    const stage1 = makeFakeProvider({
+      name: "serp_xray",
+      tier: 1,
+      prospects: [serpProspect],
+    });
+    const stage2Apollo = makeFakeProvider({
+      name: "apollo",
+      tier: 3,
+      estimatedCostPerProspectCents: 1,
+      prospects: [apolloProspect],
+    });
+    const stage2Pdl = makeFakeProvider({
+      name: "pdl",
+      tier: 3,
+      estimatedCostPerProspectCents: 10,
+      prospects: [pdlProspect],
+    });
+
+    const result = await _runStagedDiscoveryCore(
+      {
+        ...DEFAULT_QUERY,
+        limit: 2,
+        targetContactableYield: 0.9,
+      },
+      {
+        providers: [stage1, stage2Apollo, stage2Pdl],
+        log: makeSilentLogger(),
+      },
+    );
+
+    assert.equal(result.prospects.length, 1, "Cross-provider match must merge into 1 prospect");
+    const merged = result.prospects[0];
+
+    // Original canonical ID and _source/_sourceId pairing preserved
+    assert.equal(merged.id, "li:jane-doe");
+    assert.equal(merged._source, "serp_xray");
+    assert.equal(merged._sourceId, "li:jane-doe");
+
+    // Missing & obfuscated fields filled without clobbering already-populated fields
+    assert.equal(merged.first_name, "Jane");
+    assert.equal(merged.last_name, "Doe");
+    assert.equal(merged.email, "jane.doe@acmecloud.io", "First usable email fills missing email; later email must not overwrite it");
+    assert.equal(merged.title, "VP of Revenue");
+    assert.equal(merged.organization?.name, "Acme Cloud");
+    assert.equal(merged.organization?.website_url, "https://acmecloud.io");
+    assert.equal(merged.organization?.primary_domain, "acmecloud.io");
+    assert.equal(merged._confidence, 0.93);
+
+    // Unique signals combined without duplicating identical (type, value)
+    assert.equal(merged._signals?.length, 2);
+    const hiringSig = merged._signals?.find((s) => s.type === "HIRING_SIGNAL");
+    const fundingSig = merged._signals?.find((s) => s.type === "FUNDING_SIGNAL");
+    assert.equal(hiringSig?.confidence, 0.85);
+    assert.equal(fundingSig?.value, "Raised $18M Series A");
+
+    // Secondary provider IDs and email candidates recorded in provenance
+    assert.ok(merged._provenance);
+    assert.deepEqual(merged._provenance.mergedSources, ["serp_xray", "apollo", "pdl"]);
+    assert.deepEqual(merged._provenance.secondaryProviderIds, [
+      {
+        source: "apollo",
+        sourceId: "64f1a2b3c4",
+        qualifiedId: "apollo:64f1a2b3c4",
+        canonicalId: "apollo:64f1a2b3c4",
+      },
+      {
+        source: "pdl",
+        sourceId: "qEnOZ5Oh0poWnQ1",
+        qualifiedId: "pdl:qEnOZ5Oh0poWnQ1",
+        canonicalId: "pdl:qEnOZ5Oh0poWnQ1",
+      },
+    ]);
+    assert.deepEqual(
+      merged._provenance.emailCandidates.map((c) => ({
+        email: c.email,
+        source: c.source,
+        isPrimary: c.isPrimary,
+      })),
+      [
+        { email: "jane.doe@acmecloud.io", source: "apollo", isPrimary: true },
+        { email: "jdoe@acmecloud.io", source: "pdl", isPrimary: false },
+      ],
+    );
+
+    // Contactable yield reflects the merged email + domain (1.0 * 0.93 = 0.93)
+    assert.equal(estimateProspectContactableYield(merged), 0.93);
+    const apolloRun = result.providerResults.find((r) => r.provider === "apollo");
+    assert.equal(apolloRun?.uniqueAdded, 0);
+    assert.equal(apolloRun?.mergedExisting, 1);
+  });
+
+  it("prevents raw provider-ID collisions across providers and legacy bare Apollo externalIds", () => {
+    assert.equal(qualifyProviderSourceId("apollo", "shared-raw-777"), "apollo:shared-raw-777");
+    assert.equal(qualifyProviderSourceId("pdl", "shared-raw-777"), "pdl:shared-raw-777");
+
+    const deduplicator = new ProspectDeduplicator({
+      ...DEFAULT_QUERY,
+      existingExternalIds: new Set(["apollo:existing-100", "legacy-bare-200"]),
+    });
+
+    const accepted = deduplicator.acceptBatch([
+      // 1. Apollo and PDL prospects sharing identical raw _sourceId must NOT collide
+      makeProspect({
+        id: "apollo:shared-raw-777",
+        first_name: "Clara",
+        last_name: "Oswald",
+        email: "clara@tardis.io",
+        linkedin_url: "https://linkedin.com/in/clara-oswald",
+        _source: "apollo",
+        _sourceId: "shared-raw-777",
+      }),
+      makeProspect({
+        id: "pdl:shared-raw-777",
+        first_name: "Danny",
+        last_name: "Pink",
+        email: "danny@coalhill.org",
+        linkedin_url: "https://linkedin.com/in/danny-pink",
+        _source: "pdl",
+        _sourceId: "shared-raw-777",
+      }),
+      // 2. PDL prospects whose raw _sourceId matches an existing Apollo ID must NOT be rejected
+      makeProspect({
+        id: "pdl:existing-100",
+        first_name: "Martha",
+        last_name: "Jones",
+        email: "martha@unit.org",
+        _source: "pdl",
+        _sourceId: "existing-100",
+      }),
+      makeProspect({
+        id: "pdl:legacy-bare-200",
+        first_name: "Donna",
+        last_name: "Noble",
+        email: "donna@chiswick.co.uk",
+        _source: "pdl",
+        _sourceId: "legacy-bare-200",
+      }),
+      // 3. Apollo prospects matching existing Apollo IDs (prefixed or legacy bare) ARE rejected
+      makeProspect({
+        id: "apollo:existing-100",
+        first_name: "Dup",
+        last_name: "One",
+        email: "dup1@apollo.io",
+        _source: "apollo",
+        _sourceId: "existing-100",
+      }),
+      makeProspect({
+        id: "apollo:legacy-bare-200",
+        first_name: "Dup",
+        last_name: "Two",
+        email: "dup2@apollo.io",
+        _source: "apollo",
+        _sourceId: "legacy-bare-200",
+      }),
+    ]);
+
+    assert.equal(accepted.length, 4);
+    assert.deepEqual(
+      accepted.map((p) => p.id),
+      [
+        "apollo:shared-raw-777",
+        "pdl:shared-raw-777",
+        "pdl:existing-100",
+        "pdl:legacy-bare-200",
+      ],
+    );
+  });
+
+  it("guards against conflicting identity evidence instead of falsely merging distinct people", () => {
+    const deduplicator = new ProspectDeduplicator(DEFAULT_QUERY);
+
+    const ava = makeProspect({
+      id: "apollo:ava-1",
+      first_name: "Ava",
+      last_name: "Chen",
+      email: "founders@novalabs.ai",
+      title: "CEO",
+      linkedin_url: "https://www.linkedin.com/in/ava-chen",
+      organization: { name: "NovaLabs", primary_domain: "novalabs.ai" },
+      _source: "apollo",
+      _sourceId: "ava-1",
+    });
+
+    // Shares `founders@novalabs.ai` with Ava, but has a completely different LinkedIn profile
+    const liam = makeProspect({
+      id: "pdl:liam-2",
+      first_name: "Liam",
+      last_name: "Patel",
+      email: "founders@novalabs.ai",
+      title: "CTO",
+      linkedin_url: "https://www.linkedin.com/in/liam-patel",
+      organization: { name: "NovaLabs", primary_domain: "novalabs.ai" },
+      _source: "pdl",
+      _sourceId: "liam-2",
+    });
+
+    // Exact same provider-qualified ID (`apollo:ava-1`) returned with a conflicting LinkedIn URL
+    const corruptedSameProviderId = makeProspect({
+      id: "apollo:ava-1",
+      first_name: "Someone",
+      last_name: "Else",
+      email: "someone@other.io",
+      linkedin_url: "https://www.linkedin.com/in/someone-else",
+      _source: "apollo",
+      _sourceId: "ava-1",
+    });
+
+    const accepted = deduplicator.acceptBatch([ava, liam, corruptedSameProviderId]);
+
+    assert.equal(accepted.length, 2, "Ava and Liam must stay separate; corrupted duplicate provider ID is rejected");
+    const [acceptedAva, acceptedLiam] = accepted;
+
+    assert.equal(acceptedAva.id, "apollo:ava-1");
+    assert.equal(acceptedAva.linkedin_url, "https://www.linkedin.com/in/ava-chen");
+    assert.equal(acceptedAva.email, "founders@novalabs.ai");
+    assert.equal(acceptedAva._provenance?.secondaryProviderIds.length, 0, "Liam's PDL ID must NOT merge into Ava");
+    assert.ok(
+      acceptedAva._provenance?.identityConflicts.some(
+        (c) => c.reason === "CONFLICTING_LINKEDIN_SLUGS" && c.matchedOn === "email",
+      ),
+    );
+    assert.ok(
+      acceptedAva._provenance?.identityConflicts.some(
+        (c) => c.reason === "CONFLICTING_LINKEDIN_SLUGS" && c.matchedOn === "qualified_id",
+      ),
+    );
+
+    assert.equal(acceptedLiam.id, "pdl:liam-2");
+    assert.equal(acceptedLiam.linkedin_url, "https://www.linkedin.com/in/liam-patel");
+    assert.equal(
+      acceptedLiam.email,
+      undefined,
+      "Already-claimed conflicted email must not be assigned twice across distinct people",
+    );
+    assert.deepEqual(acceptedLiam._provenance?.emailCandidates, [
+      {
+        email: "founders@novalabs.ai",
+        source: "pdl",
+        sourceId: "liam-2",
+        isPrimary: false,
+        conflicted: true,
+      },
+    ]);
+    assert.ok(
+      acceptedLiam._provenance?.reviewSignals.some(
+        (s) => s.type === "CONFLICTING_IDENTITY" && s.relatedProspectId === "apollo:ava-1",
+      ),
+    );
+  });
+
+  it("accepts two different people sharing the same name at the same company and attaches review signals", () => {
+    const deduplicator = new ProspectDeduplicator(DEFAULT_QUERY);
+
+    const johnSales = makeProspect({
+      id: "li:john-smith-vp-sales",
+      first_name: "John",
+      last_name: "Smith",
+      email: undefined,
+      title: "VP of Sales",
+      linkedin_url: "https://www.linkedin.com/in/john-smith-vp-sales",
+      organization: {
+        name: "Acme Corporation",
+        website_url: "https://acme.com",
+        primary_domain: "acme.com",
+      },
+      _source: "serp_xray",
+      _sourceId: "li:john-smith-vp-sales",
+    });
+
+    const johnSecurity = makeProspect({
+      id: "apollo:john-sec-900",
+      first_name: "John",
+      last_name: "Smith",
+      email: "j.smith.sec@acme.com",
+      title: "Director of Information Security",
+      linkedin_url: "https://www.linkedin.com/in/john-smith-security",
+      organization: {
+        name: "Acme Corp.",
+        website_url: "https://acme.com",
+        primary_domain: "acme.com",
+      },
+      _source: "apollo",
+      _sourceId: "john-sec-900",
+    });
+
+    const accepted = deduplicator.acceptBatch([johnSales, johnSecurity]);
+
+    assert.equal(
+      accepted.length,
+      2,
+      "Name+company and name+domain must NOT reject a second person sharing a name at the same company",
+    );
+    assert.equal(accepted[0].id, "li:john-smith-vp-sales");
+    assert.equal(accepted[1].id, "apollo:john-sec-900");
+
+    assert.ok(
+      accepted[0]._provenance?.reviewSignals.some(
+        (s) =>
+          s.type === "SAME_NAME_AT_DOMAIN" &&
+          s.relatedProspectId === "apollo:john-sec-900",
+      ),
+    );
+    assert.ok(
+      accepted[1]._provenance?.reviewSignals.some(
+        (s) =>
+          s.type === "SAME_NAME_AT_DOMAIN" &&
+          s.relatedProspectId === "li:john-smith-vp-sales",
+      ),
+    );
+    assert.ok(
+      accepted[1]._provenance?.reviewSignals.some(
+        (s) =>
+          s.type === "SAME_NAME_AT_COMPANY" &&
+          s.relatedProspectId === "li:john-smith-vp-sales",
+      ),
+    );
+  });
+
+  it("carries discovery provenance into enrichmentData without overwriting existing metadata or email-verification evidence", () => {
+    const deduplicator = new ProspectDeduplicator(DEFAULT_QUERY);
+    const primary = makeProspect({
+      id: "li:elena-rostova",
+      first_name: "Elena",
+      last_name: "Rostova",
+      email: "elena@stellar.io",
+      linkedin_url: "https://linkedin.com/in/elena-rostova",
+      _source: "serp_signals",
+      _sourceId: "li:elena-rostova",
+    });
+    const secondary = makeProspect({
+      id: "apollo:elena-42",
+      first_name: "Elena",
+      last_name: "Rostova",
+      email: "elena.rostova@stellar.io",
+      linkedin_url: "https://www.linkedin.com/in/elena-rostova/",
+      _source: "apollo",
+      _sourceId: "elena-42",
+    });
+
+    const [mergedProspect] = deduplicator.acceptBatch([primary, secondary]);
+    const serializedProvenance = serializeDiscoveryProvenance(mergedProspect._provenance);
+
+    const existingLeadSnapshot = {
+      email: "verified.elena@stellar.io",
+      emailStatus: "FOUND",
+      emailSource: "HUNTER",
+      emailVerified: true,
+      emailValidationStatus: "VALID",
+      emailVerifiedAddress: "verified.elena@stellar.io",
+      emailVerifiedAt: "2026-11-20T10:00:00.000Z",
+      emailVerificationProvider: "ZEROBOUNCE",
+      enrichmentData: {
+        apolloId: "preexisting-apollo-id",
+        discoverySource: "csv_import",
+        discoveryScript: { hook: "Custom opener" },
+        emailVerification: {
+          retryCount: 0,
+          exhausted: false,
+          verifiedBy: "ZEROBOUNCE",
+        },
+      },
+    };
+
+    const { emailPatch, alternateEmailToRecord } =
+      buildLeadEmailUpdatePreservingVerification({
+        existingLead: existingLeadSnapshot,
+        incomingEmail: mergedProspect.email,
+        incomingEmailStatus: "NOT_ATTEMPTED",
+        incomingEmailSource: "APOLLO_SEARCH",
+        incomingDiscoverySource: mergedProspect._source,
+        incomingSourceId: mergedProspect._sourceId,
+      });
+
+    // Existing verified email and status must NOT be overwritten
+    assert.deepEqual(emailPatch, {});
+    assert.deepEqual(alternateEmailToRecord, {
+      email: "elena@stellar.io",
+      source: "serp_signals",
+      sourceId: "li:elena-rostova",
+    });
+
+    const mergedEnrichmentData = mergeDiscoveryEnrichmentData({
+      existingEnrichmentData: existingLeadSnapshot.enrichmentData,
+      incomingEnrichmentData: {
+        apolloId: "should-not-overwrite",
+        discoverySource: "serp_signals",
+        domain: "stellar.io",
+        webSignals: [{ title: "Series B", link: "https://stellar.io/news", snippet: "News" }],
+        discoveryProvenance: serializedProvenance,
+      },
+      alternateEmailCandidate: alternateEmailToRecord,
+    });
+
+    // Existing metadata & emailVerification evidence preserved intact
+    assert.equal(mergedEnrichmentData.apolloId, "preexisting-apollo-id");
+    assert.equal(mergedEnrichmentData.discoverySource, "csv_import");
+    assert.deepEqual(mergedEnrichmentData.discoveryScript, { hook: "Custom opener" });
+    assert.deepEqual(mergedEnrichmentData.emailVerification, {
+      retryCount: 0,
+      exhausted: false,
+      verifiedBy: "ZEROBOUNCE",
+    });
+
+    // Missing metadata filled and discoveryProvenance carried in with all candidates
+    assert.equal(mergedEnrichmentData.domain, "stellar.io");
+    const prov = mergedEnrichmentData.discoveryProvenance as Record<string, unknown>;
+    assert.ok(prov);
+    assert.equal(prov.primarySource, "serp_signals");
+    assert.deepEqual(prov.secondaryProviderIds, [
+      {
+        source: "apollo",
+        sourceId: "elena-42",
+        qualifiedId: "apollo:elena-42",
+        canonicalId: "apollo:elena-42",
+      },
+    ]);
+    const candidates = prov.emailCandidates as Array<{ email: string; source: string }>;
+    assert.ok(candidates.some((c) => c.email === "elena@stellar.io"));
+    assert.ok(candidates.some((c) => c.email === "elena.rostova@stellar.io"));
+  });
+});
+
+// ─── 2b. Aggregate Candidate Ranking & Limit Strategy tests ─────────
+
+describe("Production rankDiscoveryProspects & aggregate candidate limit strategy", () => {
+  it("ranks corroborated signal-rich contactable prospects first and skeletal/conflicted prospects last", () => {
+    const deduplicator = new ProspectDeduplicator(DEFAULT_QUERY);
+
+    // 1. Skeletal uncontactable Stage 1 prospect
+    const skeletal = makeProspect({
+      id: "serp:skeletal-1",
+      first_name: "Alex",
+      last_name: undefined,
+      email: undefined,
+      title: undefined,
+      linkedin_url: undefined,
+      organization: { name: "Mystery LLC", website_url: undefined, primary_domain: undefined },
+      _source: "serp_xray",
+      _sourceId: "serp:skeletal-1",
+      _confidence: 0.6,
+    });
+
+    // 2. Conflicted identity pair (second person loses claimed email and carries hard conflict penalty)
+    const emailOwner = makeProspect({
+      id: "li:owner-one",
+      first_name: "Nina",
+      last_name: "Patel",
+      email: "team@sharedco.io",
+      title: "CEO",
+      linkedin_url: "https://linkedin.com/in/nina-patel",
+      organization: { name: "SharedCo", primary_domain: "sharedco.io" },
+      _source: "serp_xray",
+      _sourceId: "li:owner-one",
+      _confidence: 0.85,
+    });
+    const conflictedPeer = makeProspect({
+      id: "li:conflicted-two",
+      first_name: "Omar",
+      last_name: "Khan",
+      email: "team@sharedco.io",
+      title: "CTO",
+      linkedin_url: "https://linkedin.com/in/omar-khan",
+      organization: { name: "OtherOrg", primary_domain: "otherorg.io" },
+      _source: "serp_xray",
+      _sourceId: "li:conflicted-two",
+      _confidence: 0.85,
+    });
+
+    // 3. Paid Stage 2 contactable prospect
+    const paidDirect = makeProspect({
+      id: "pdl:paid-direct-1",
+      first_name: "Rachel",
+      last_name: "Green",
+      email: "rachel@ralphco.com",
+      title: "VP Marketing",
+      linkedin_url: "https://linkedin.com/in/rachel-green",
+      organization: { name: "RalphCo", website_url: "https://ralphco.com", primary_domain: "ralphco.com" },
+      _source: "pdl",
+      _sourceId: "paid-direct-1",
+      _confidence: 0.9,
+    });
+
+    // 4. Cross-provider merged prospect with buying signals + email + Apollo corroboration
+    const mergedStage1 = makeProspect({
+      id: "li:star-cro",
+      first_name: "Maya",
+      last_name: "Lin",
+      email: undefined,
+      title: "Chief Revenue Officer",
+      linkedin_url: "https://linkedin.com/in/maya-lin-cro",
+      organization: { name: "HyperScale AI" },
+      _source: "serp_signals",
+      _sourceId: "li:star-cro",
+      _confidence: 0.88,
+      _signals: [
+        {
+          type: "FUNDING_SIGNAL",
+          value: "Raised $32M Series B",
+          confidence: 0.95,
+          explanation: "Series B announcement",
+          source: "funding_news",
+        },
+      ],
+    });
+    const mergedStage2 = makeProspect({
+      id: "apollo:maya-777",
+      first_name: "Maya",
+      last_name: "Lin",
+      email: "maya@hyperscale.ai",
+      title: "Chief Revenue Officer",
+      linkedin_url: "https://www.linkedin.com/in/maya-lin-cro/",
+      organization: {
+        name: "HyperScale AI",
+        website_url: "https://hyperscale.ai",
+        primary_domain: "hyperscale.ai",
+      },
+      _source: "apollo",
+      _sourceId: "maya-777",
+      _confidence: 0.94,
+      _signals: [
+        {
+          type: "HIRING_SIGNAL",
+          value: "Hiring 6 Enterprise AEs",
+          confidence: 0.9,
+          explanation: "ATS job board",
+          source: "apollo",
+        },
+      ],
+    });
+
+    const unique = deduplicator.acceptBatch([
+      skeletal,
+      emailOwner,
+      conflictedPeer,
+      paidDirect,
+      mergedStage1,
+      mergedStage2,
+    ]);
+    assert.equal(unique.length, 5);
+
+    const ranked = rankDiscoveryProspects(unique);
+    assert.equal(ranked[0].id, "li:star-cro", "Corroborated signal-rich contactable prospect must rank #1");
+    assert.equal(ranked[1].id, "pdl:paid-direct-1", "Paid complete contactable prospect must rank ahead of uncorroborated/conflicted Stage 1 rows");
+    assert.equal(ranked[ranked.length - 1].id, "serp:skeletal-1", "Skeletal uncontactable prospect must rank last");
+
+    const conflictedRank = ranked.findIndex((p) => p.id === "li:conflicted-two");
+    const cleanOwnerRank = ranked.findIndex((p) => p.id === "li:owner-one");
+    assert.ok(cleanOwnerRank < conflictedRank, "Clean identity must rank ahead of conflicted identity");
+  });
+
+  it("applies progressive company-concentration dampening so one company cannot monopolize the candidate cap", () => {
+    const megaCorpProspects = Array.from({ length: 5 }, (_, i) =>
+      makeProspect({
+        id: `li:megacorp-${i}`,
+        first_name: `Exec${i}`,
+        last_name: "Leader",
+        email: `exec${i}@megacorp.io`,
+        title: "VP Sales",
+        linkedin_url: `https://linkedin.com/in/megacorp-${i}`,
+        organization: {
+          name: "MegaCorp",
+          website_url: "https://megacorp.io",
+          primary_domain: "megacorp.io",
+        },
+        _source: "serp_xray",
+        _sourceId: `li:megacorp-${i}`,
+        _confidence: 0.9,
+      }),
+    );
+
+    const peerCompanyProspects = Array.from({ length: 2 }, (_, i) =>
+      makeProspect({
+        id: `li:peerco-${i}`,
+        first_name: `Founder${i}`,
+        last_name: "Builder",
+        email: `founder${i}@peerco-${i}.io`,
+        title: "CEO",
+        linkedin_url: `https://linkedin.com/in/peerco-${i}`,
+        organization: {
+          name: `PeerCo_${i}`,
+          website_url: `https://peerco-${i}.io`,
+          primary_domain: `peerco-${i}.io`,
+        },
+        _source: "serp_xray",
+        _sourceId: `li:peerco-${i}`,
+        _confidence: 0.88,
+      }),
+    );
+
+    const selection = selectRankedDiscoveryCandidates(
+      [...megaCorpProspects, ...peerCompanyProspects],
+      {
+        limit: 4,
+        maxCandidates: 4,
+        maxPerCompanySoftCap: 2,
+      },
+    );
+
+    assert.equal(selection.selected.length, 4);
+    assert.equal(selection.droppedCount, 3);
+
+    const selectedPeerCount = selection.selected.filter((p) =>
+      p.id.startsWith("li:peerco-"),
+    ).length;
+    const selectedMegaCount = selection.selected.filter((p) =>
+      p.id.startsWith("li:megacorp-"),
+    ).length;
+
+    assert.equal(selectedPeerCount, 2, "Both peer companies must enter top-4 ahead of MegaCorp's 3rd-5th contacts");
+    assert.equal(selectedMegaCount, 2, "First 2 MegaCorp contacts are kept without penalty while 3rd-5th are dampened");
+  });
+
+  it("caps parallel Stage 1 over-collection to targetPoolSize while retaining the highest-ranked prospects", async () => {
+    const stage1A = makeFakeProvider({
+      name: "serp_xray",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `li:xray-${i}`,
+          first_name: `Xray${i}`,
+          last_name: "User",
+          email: undefined,
+          linkedin_url: `https://linkedin.com/in/xray-${i}`,
+          organization: { name: `XrayCo_${i}`, primary_domain: `xray-${i}.io` },
+          _source: "serp_xray",
+          _confidence: 0.8,
+        }),
+      ),
+    });
+
+    const stage1B = makeFakeProvider({
+      name: "serp_signals",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `li:sig-${i}`,
+          first_name: `Sig${i}`,
+          last_name: "Leader",
+          email: `sig${i}@sigco-${i}.io`,
+          linkedin_url: `https://linkedin.com/in/sig-${i}`,
+          organization: { name: `SigCo_${i}`, primary_domain: `sigco-${i}.io` },
+          _source: "serp_signals",
+          _confidence: 0.92,
+          _signals: [
+            {
+              type: "FUNDING_SIGNAL",
+              value: "Series A",
+              confidence: 0.9,
+              explanation: "Recent round",
+              source: "funding_news",
+            },
+          ],
+        }),
+      ),
+    });
+
+    const stage1C = makeFakeProvider({
+      name: "unipile",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `li:uni-${i}`,
+          first_name: `Uni${i}`,
+          last_name: "Member",
+          email: undefined,
+          linkedin_url: `https://linkedin.com/in/uni-${i}`,
+          organization: { name: `UniCo_${i}` },
+          _source: "unipile",
+          _confidence: 0.75,
+        }),
+      ),
+    });
+
+    const result = await _runStagedDiscoveryCore(
+      {
+        ...DEFAULT_QUERY,
+        limit: 4,
+        oversampleMultiplier: 1.5, // targetPoolSize = 6 (while 3 Stage 1 providers return 18 total)
+        targetContactableYield: 4,
+      },
+      {
+        providers: [stage1A, stage1B, stage1C],
+        log: makeSilentLogger(),
+      },
+    );
+
+    assert.equal(result.totalUniqueDiscovered, 18);
+    assert.equal(result.prospects.length, 6, "Aggregate candidate limit must trim parallel Stage 1 surplus to targetPoolSize (6)");
+    assert.equal(result.droppedByCandidateLimit, 12);
+    assert.ok(
+      result.prospects.every((p) => p._source === "serp_signals"),
+      "All 6 signal-rich direct-email prospects must beat uncontactable Stage 1 surplus",
+    );
+  });
+
+  it("prevents Stage 1 volume bloat from masking low window yield and ranks paid Stage 2 prospects ahead under explicit maxCandidates", async () => {
+    // Three parallel Stage 1 providers each return 6 skeletal prospects (18 total):
+    // 18 * 0.2125 = 3.825 raw yield > targetContactableYield (3.0), which would
+    // falsely early-stop Stage 2 if uncapped, even though maxCandidates=6 only
+    // holds 6 * 0.2125 = 1.275 yield!
+    const bloatA = makeFakeProvider({
+      name: "serp_xray",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `serp:bloat-a-${i}`,
+          first_name: `BloatA${i}`,
+          last_name: undefined,
+          email: undefined,
+          linkedin_url: undefined,
+          organization: { name: `BloatCoA_${i}`, website_url: undefined, primary_domain: undefined },
+          _source: "serp_xray",
+          _confidence: 0.85,
+        }),
+      ),
+    });
+    const bloatB = makeFakeProvider({
+      name: "serp_signals",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `serp:bloat-b-${i}`,
+          first_name: `BloatB${i}`,
+          last_name: undefined,
+          email: undefined,
+          linkedin_url: undefined,
+          organization: { name: `BloatCoB_${i}`, website_url: undefined, primary_domain: undefined },
+          _source: "serp_signals",
+          _confidence: 0.85,
+        }),
+      ),
+    });
+    const bloatC = makeFakeProvider({
+      name: "unipile",
+      tier: 1,
+      prospects: Array.from({ length: 6 }, (_, i) =>
+        makeProspect({
+          id: `serp:bloat-c-${i}`,
+          first_name: `BloatC${i}`,
+          last_name: undefined,
+          email: undefined,
+          linkedin_url: undefined,
+          organization: { name: `BloatCoC_${i}`, website_url: undefined, primary_domain: undefined },
+          _source: "unipile",
+          _confidence: 0.85,
+        }),
+      ),
+    });
+
+    let apolloCalled = false;
+    let apolloRequestedLimit = 0;
+    const paidApollo = makeFakeProvider({
+      name: "apollo",
+      tier: 3,
+      estimatedCostPerProspectCents: 1,
+      onSearch: (q) => {
+        apolloCalled = true;
+        apolloRequestedLimit = q.limit;
+      },
+      prospects: Array.from({ length: 4 }, (_, i) =>
+        makeProspect({
+          id: `apollo:gapfill-${i}`,
+          first_name: `Paid${i}`,
+          last_name: "Executive",
+          email: `paid${i}@gapfill-${i}.io`,
+          title: "VP of Sales",
+          linkedin_url: `https://linkedin.com/in/paid-exec-${i}`,
+          organization: {
+            name: `GapFill_${i}`,
+            website_url: `https://gapfill-${i}.io`,
+            primary_domain: `gapfill-${i}.io`,
+          },
+          _source: "apollo",
+          _sourceId: `gapfill-${i}`,
+          _confidence: 0.95,
+        }),
+      ),
+    });
+
+    const result = await _runStagedDiscoveryCore(
+      {
+        ...DEFAULT_QUERY,
+        limit: 6,
+        maxCandidates: 6,
+        targetContactableYield: 3.0,
+      },
+      {
+        providers: [bloatA, bloatB, bloatC, paidApollo],
+        log: makeSilentLogger(),
+      },
+    );
+
+    assert.equal(apolloCalled, true, "Stage 2 must run because top-6 Stage 1 window yield (1.275) is below 3.0 despite 3.825 raw Stage 1 sum");
+    assert.equal(apolloRequestedLimit, 3, "Replacement-aware shortfall must request 3 paid leads so net yield reaches >= 3.0");
+    assert.equal(result.prospects.length, 6, "Explicit maxCandidates=6 must cap final returned pool");
+    assert.equal(result.totalUniqueDiscovered, 21);
+    assert.equal(result.droppedByCandidateLimit, 15);
+    assert.deepEqual(
+      result.prospects.slice(0, 3).map((p) => p.id),
+      ["apollo:gapfill-0", "apollo:gapfill-1", "apollo:gapfill-2"],
+      "Paid Stage 2 contactable prospects must be retained and ranked at the front of the capped pool",
+    );
+    assert.ok((result.estimatedContactableYield ?? 0) >= 3.0);
   });
 });
 
@@ -847,6 +1808,20 @@ describe("Production Apollo, PDL & SERP X-Ray helpers", () => {
 
     const clusters = buildXrayTitleClusters("Target CEOs and VP of Sales at B2B companies");
     assert.ok(clusters.length >= 2);
+  });
+
+  it("PDL title filters match role abbreviations as whole words", () => {
+    const ordinaryIcp = "B2B SaaS founders in Europe with 75–750 employees";
+
+    assert.equal(extractTitleSQL(ordinaryIcp), null);
+    assert.equal(
+      extractTitleSQL("Seeking an IT Director"),
+      "job_title LIKE '%it%'",
+    );
+    assert.equal(
+      extractTitleSQL("Seeking an HR Manager"),
+      "job_title LIKE '%hr%'",
+    );
   });
 
   it("normaliseLinkedInUrl and extractDomainFromUrlOrEmail handle protocol/query edge cases", () => {

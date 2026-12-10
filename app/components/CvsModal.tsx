@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -115,14 +116,16 @@ export function CsvImportModal({ campaigns, defaultCampaignId, onClose, onImport
                 headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
                 body: formData,
             });
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't read columns from this CSV file. Check that it's a valid CSV."));
+            }
             const data = await res.json();
-            if (!res.ok) throw new Error(data?.error ?? `Error ${res.status}`);
 
             setDetectResult(data as DetectResult);
             setMappings(data.suggestedMappings);
             setStep("map");
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Detection failed");
+            setError(toUserMessage(err, "Couldn't read columns from this CSV file. Check that it's a valid CSV and try again."));
         } finally {
             setDetecting(false);
         }
@@ -161,14 +164,16 @@ export function CsvImportModal({ campaigns, defaultCampaignId, onClose, onImport
                     body: formData,
                 }
             );
+            if (!res.ok && res.status !== 207) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't import leads from this CSV file."));
+            }
             const data = await res.json();
-            if (!res.ok && res.status !== 207) throw new Error(data?.error ?? `Server error ${res.status}`);
 
             setResult(data as CsvImportResult);
             setStep("done");
             onImported();
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Import failed");
+            setError(toUserMessage(err, "Couldn't import leads from this CSV file. Please check your file and try again."));
         } finally {
             setImporting(false);
         }

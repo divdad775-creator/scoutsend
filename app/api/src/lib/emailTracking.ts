@@ -1,4 +1,4 @@
-import { createHmac } from "crypto";
+import { createHmac, timingSafeEqual } from "crypto";
 
 function getWebhookSecret(): string {
     const secret = process.env.WEBHOOK_SECRET;
@@ -126,4 +126,12 @@ export function generateUnsubscribeToken(messageId: string): string {
     return createHmac("sha256", getWebhookSecret())
         .update(`unsubscribe:${messageId}`)
         .digest("hex");
+}
+
+export function verifyUnsubscribeToken(messageId: string, token: string): boolean {
+    if (!messageId || !token) return false;
+    const expected = generateUnsubscribeToken(messageId);
+    const a = Buffer.from(token);
+    const b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
 }

@@ -16,14 +16,39 @@ wireProcessShutdown();
 
 startPostmasterWorker();
 
-startCampaignScheduler().catch((err) => {
-  logger.error({ err }, "[worker] Failed to start campaign scheduler — will retry in 30s");
-  setTimeout(() => {
-    startCampaignScheduler().catch((retryErr) => {
-      logger.error({ retryErr }, "[worker] Campaign scheduler retry failed — scheduler disabled, other workers continue");
-    });
-  }, 30_000);
+const SCHEDULER_RETRY_BASE_MS = 5_000;
+const SCHEDULER_RETRY_MAX_MS = 60_000;
+
+let shuttingDown = false;
+process.once("SIGINT", () => {
+  shuttingDown = true;
 });
+process.once("SIGTERM", () => {
+  shuttingDown = true;
+});
+
+async function startSchedulerWithRetry(): Promise<void> {
+  let attempt = 0;
+  while (!shuttingDown) {
+    try {
+      await startCampaignScheduler();
+      logger.info({ attempt }, "[worker] Campaign scheduler started");
+      return;
+    } catch (err) {
+      attempt += 1;
+      const delayMs = Math.min(
+        SCHEDULER_RETRY_BASE_MS * 2 ** (attempt - 1),
+        SCHEDULER_RETRY_MAX_MS,
+      );
+      logger.error({ err, attempt, delayMs }, "[worker] Campaign scheduler failed to start, retrying");
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delayMs).unref();
+      });
+    }
+  }
+}
+
+void startSchedulerWithRetry();
 
 logger.info("[worker] Standalone BullMQ worker process initialized");
 

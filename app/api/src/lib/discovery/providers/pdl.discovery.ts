@@ -219,9 +219,13 @@ export function extractTitleSQL(icp: string): string | null {
     "partnerships",
   ];
 
-  const lower = icp.toLowerCase();
+  const containsWholeKeyword = (keyword: string): boolean => {
+    const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escapedKeyword}\\b`, "i").test(icp);
+  };
+
   for (const kw of roleKeywords) {
-    if (lower.includes(kw)) {
+    if (containsWholeKeyword(kw)) {
       titlePatterns.push(`job_title LIKE '%${escapeSQLString(kw)}%'`);
     }
   }

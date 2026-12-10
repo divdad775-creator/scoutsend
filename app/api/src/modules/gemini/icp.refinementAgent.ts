@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { z } from "zod";
 import { callGateway } from "../../lib/llm-gateway";
@@ -66,6 +67,63 @@ export interface RefinedICP {
     refinementNotes: string;
 }
 
+interface IcpBaseline {
+    original: string;
+    refined: string;
+    industry: string | null;
+    region: string | null;
+    notes: string;
+}
+
+export interface IcpRefinementDb {
+    campaign: {
+        findUnique: (args: Prisma.CampaignFindUniqueArgs) => Promise<{
+            id?: string;
+            name?: string;
+            icpDescription?: string;
+            targetIndustry?: string | null;
+            targetRegion?: string | null;
+            enrichmentData?: Prisma.JsonValue | null;
+        } | null>;
+        update: (args: Prisma.CampaignUpdateArgs) => Promise<unknown>;
+    };
+    lead: {
+        count: (args: Prisma.LeadCountArgs) => Promise<number>;
+    };
+    outreachMessage: {
+        count: (args: Prisma.OutreachMessageCountArgs) => Promise<number>;
+    };
+    reply: {
+        count: (args: Prisma.ReplyCountArgs) => Promise<number>;
+    };
+    leadSignal: {
+        groupBy: (args: {
+            by: ["signalType"];
+            where: Record<string, unknown>;
+            _count: { id: true };
+            orderBy: { _count: { id: "desc" } };
+            take: number;
+        }) => Promise<Array<{ signalType: string }>>;
+    };
+    campaignStateStore: {
+        findUnique: (args: Prisma.CampaignStateStoreFindUniqueArgs) => Promise<{
+            approvalStatuses?: Prisma.JsonValue | null;
+        } | null>;
+        upsert: (args: Prisma.CampaignStateStoreUpsertArgs) => Promise<unknown>;
+    };
+    $transaction?: <T>(
+        fn: (tx: {
+            campaign: IcpRefinementDb["campaign"];
+        }) => Promise<T>,
+    ) => Promise<T>;
+}
+
+export interface IcpRefinementDeps {
+    prismaClient?: IcpRefinementDb;
+    callGatewayFn?: typeof callGateway;
+    enqueueRescoreFn?: (campaignId: string) => Promise<unknown>;
+}
+
 interface CampaignPerformanceStats {
     totalLeads: number;
     contacted: number;
@@ -75,7 +133,43 @@ interface CampaignPerformanceStats {
     topSignalTypes: string[];
 }
 
-async function getCampaignPerformance(campaignId: string): Promise<CampaignPerformanceStats> {
+function asJsonRecord(value: unknown): Record<string, unknown> {
+    return value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : {};
+}
+
+function normalizeOptionalFilter(value: unknown): string | null {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseIcpBaseline(enrichment: Record<string, unknown>): IcpBaseline | null {
+    const raw = enrichment.icpBaseline;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if (
+        typeof obj.original !== "string" ||
+        typeof obj.refined !== "string" ||
+        obj.original.trim().length === 0 ||
+        obj.refined.trim().length === 0
+    ) {
+        return null;
+    }
+    return {
+        original: obj.original,
+        refined: obj.refined,
+        industry: normalizeOptionalFilter(obj.industry),
+        region: normalizeOptionalFilter(obj.region),
+        notes: typeof obj.notes === "string" ? obj.notes : "",
+    };
+}
+
+async function getCampaignPerformance(
+    campaignId: string,
+    db: IcpRefinementDb = prisma as unknown as IcpRefinementDb,
+): Promise<CampaignPerformanceStats> {
     const scoredLeadFilter = {
         campaignId,
         deletedAt: null,
@@ -87,8 +181,8 @@ async function getCampaignPerformance(campaignId: string): Promise<CampaignPerfo
 
     const [totalLeads, contacted, sent, opened, replied, positiveReplies, topSignals] =
         await Promise.all([
-            prisma.lead.count({ where: scoredLeadFilter }),
-            prisma.lead.count({
+            db.lead.count({ where: scoredLeadFilter }),
+            db.lead.count({
                 where: {
                     ...scoredLeadFilter,
                     outreachMessages: {
@@ -98,29 +192,29 @@ async function getCampaignPerformance(campaignId: string): Promise<CampaignPerfo
                     },
                 },
             }),
-            prisma.outreachMessage.count({
+            db.outreachMessage.count({
                 where: {
                     lead: scoredLeadFilter,
                     deliveryState: { in: ["SENT", "DELIVERED", "OPENED", "REPLIED"] },
                 },
             }),
-            prisma.outreachMessage.count({
+            db.outreachMessage.count({
                 where: {
                     lead: scoredLeadFilter,
                     deliveryState: { in: ["OPENED", "REPLIED"] },
                 },
             }),
-            prisma.outreachMessage.count({
+            db.outreachMessage.count({
                 where: { lead: scoredLeadFilter, deliveryState: "REPLIED" },
             }),
-            prisma.reply.count({
+            db.reply.count({
                 where: {
                     lead: scoredLeadFilter,
                     intent: { in: ["POSITIVE", "MEETING_REQUEST"] },
                     deletedAt: null,
                 },
             }),
-            prisma.leadSignal.groupBy({
+            db.leadSignal.groupBy({
                 by: ["signalType"],
                 where: { lead: scoredLeadFilter },
                 _count: { id: true },
@@ -139,8 +233,28 @@ async function getCampaignPerformance(campaignId: string): Promise<CampaignPerfo
     };
 }
 
-export async function runIcpRefinementAgent(campaignId: string): Promise<RefinedICP> {
-    const campaign = await prisma.campaign.findUnique({
+export async function runIcpRefinementAgent(
+    campaignId: string,
+    deps: IcpRefinementDeps = {},
+): Promise<RefinedICP> {
+    const db = deps.prismaClient ?? (prisma as unknown as IcpRefinementDb);
+    const runGateway = deps.callGatewayFn ?? callGateway;
+    const enqueueRescore =
+        deps.enqueueRescoreFn ??
+        ((id: string) =>
+            leadScoringQueue.add(
+                "rescore-after-icp-refinement",
+                { campaignId: id, pipelineStageFilter: "PROSPECT" },
+                {
+                    jobId: `rescore-icp-${id}`,
+                    attempts: 2,
+                    backoff: { type: "fixed", delay: 30_000 },
+                    removeOnComplete: { age: 3600 },
+                    removeOnFail: { age: 3600 },
+                },
+            ));
+
+    const campaign = await db.campaign.findUnique({
         where: { id: campaignId },
         select: {
             id: true,
@@ -148,16 +262,45 @@ export async function runIcpRefinementAgent(campaignId: string): Promise<Refined
             icpDescription: true,
             targetIndustry: true,
             targetRegion: true,
+            enrichmentData: true,
         },
     });
 
     if (!campaign) throw new Error("Campaign not found");
 
-    const previousIcp = campaign.icpDescription;
+    const previousIcp = campaign.icpDescription ?? "";
 
     logger.info({ campaignId }, "[icp-refinement.agent] Starting ICP refinement");
 
-    const stats = await getCampaignPerformance(campaignId);
+    const stats = await getCampaignPerformance(campaignId, db);
+
+    // Preserve the user's original ICP across refinements and short-circuit repeats before outreach begins.
+    const existingEnrichment = asJsonRecord(campaign.enrichmentData);
+    const storedBaseline = parseIcpBaseline(existingEnrichment);
+    const currentIcp = previousIcp.trim();
+    const currentIndustry = normalizeOptionalFilter(campaign.targetIndustry);
+    const currentRegion = normalizeOptionalFilter(campaign.targetRegion);
+    const userEdited = !storedBaseline || storedBaseline.refined.trim() !== currentIcp;
+    const baselineIcp = storedBaseline && !userEdited ? storedBaseline.original : currentIcp;
+
+    if (
+        storedBaseline &&
+        !userEdited &&
+        stats.contacted === 0 &&
+        storedBaseline.industry === currentIndustry &&
+        storedBaseline.region === currentRegion
+    ) {
+        logger.info(
+            { campaignId },
+            "[icp-refinement.agent] Inputs unchanged and no outreach data - reusing cached refinement (no LLM call)",
+        );
+        return {
+            icpDescription: storedBaseline.refined,
+            targetIndustry: storedBaseline.industry,
+            targetRegion: storedBaseline.region,
+            refinementNotes: storedBaseline.notes || "ICP unchanged - reused cached refinement.",
+        };
+    }
 
     const hasPerformanceData = stats.contacted > 0;
 
@@ -173,7 +316,7 @@ export async function runIcpRefinementAgent(campaignId: string): Promise<Refined
 Use this data to sharpen the ICP using the observed outreach performance and the most common qualifying lead signals. Preserve the original target market while making the ICP more actionable.`
         : `No outreach data yet â€” sharpen the ICP description linguistically without data-driven narrowing.`;
 
-    const proposal = await callGateway<{
+    const proposal = await runGateway<{
         icpDescription: string;
         targetIndustry: string | null;
         targetRegion: string | null;
@@ -197,10 +340,10 @@ Return ONLY a JSON object:
   "targetRegion": string | null â€” refined region string; null means leave the existing region unchanged,
   "refinementNotes": string
 }`,
-        userPrompt: `Campaign: ${campaign.name}
+        userPrompt: `Campaign: ${campaign.name ?? ""}
 
 Original ICP description:
-${campaign.icpDescription}
+${baselineIcp}
 
 Current industry filter: ${campaign.targetIndustry ?? "not set"}
 Current region filter: ${campaign.targetRegion ?? "not set"}
@@ -239,13 +382,13 @@ Rewrite the ICP to be more specific and actionable. Preserve the user's intent â
         return {
             ...refined,
             refinementNotes,
-            icpDescription: previousIcp ?? "",
+            icpDescription: previousIcp,
         };
     }
 
-    const icpChanged = validDescription.trim() !== (previousIcp ?? "").trim();
+    const icpChanged = validDescription.trim() !== previousIcp.trim();
 
-    const existingState = await prisma.campaignStateStore.findUnique({
+    const existingState = await db.campaignStateStore.findUnique({
         where: { campaignId },
         select: { approvalStatuses: true },
     }).catch(() => null);
@@ -293,28 +436,72 @@ Rewrite the ICP to be more specific and actionable. Preserve the user's intent â
             ? { targetRegion: refined.targetRegion.trim() }
             : {};
 
-    await prisma.campaign.update({
-        where: { id: campaignId },
-        data: {
-            icpDescription: validDescription,
-            ...targetIndustryUpdate,
-            ...targetRegionUpdate,
-        },
-    });
+    const applyUpdate = async (
+        campaignRepo: IcpRefinementDb["campaign"],
+    ): Promise<{ appliedIndustry: string | null; appliedRegion: string | null }> => {
+        // Re-read enrichmentData inside the write transaction so concurrent updates
+        // to sibling keys (e.g. clientUrls) during the LLM call are preserved.
+        const latestCampaign = await campaignRepo.findUnique({
+            where: { id: campaignId },
+            select: {
+                targetIndustry: true,
+                targetRegion: true,
+                enrichmentData: true,
+            },
+        });
+        const latestEnrichment = asJsonRecord(latestCampaign?.enrichmentData ?? existingEnrichment);
+        const appliedIndustry =
+            "targetIndustry" in targetIndustryUpdate
+                ? normalizeOptionalFilter(targetIndustryUpdate.targetIndustry)
+                : normalizeOptionalFilter(latestCampaign?.targetIndustry ?? currentIndustry);
+        const appliedRegion =
+            "targetRegion" in targetRegionUpdate
+                ? normalizeOptionalFilter(targetRegionUpdate.targetRegion)
+                : normalizeOptionalFilter(latestCampaign?.targetRegion ?? currentRegion);
+
+        const nextBaseline: IcpBaseline = {
+            original: baselineIcp,
+            refined: validDescription,
+            industry: appliedIndustry,
+            region: appliedRegion,
+            notes: refinementNotes,
+        };
+
+        await campaignRepo.update({
+            where: { id: campaignId },
+            data: {
+                icpDescription: validDescription,
+                ...targetIndustryUpdate,
+                ...targetRegionUpdate,
+                enrichmentData: JSON.parse(
+                    JSON.stringify({
+                        ...latestEnrichment,
+                        icpBaseline: nextBaseline,
+                    }),
+                ) as Prisma.InputJsonValue,
+            },
+        });
+
+        return { appliedIndustry, appliedRegion };
+    };
+
+    const { appliedIndustry, appliedRegion } = db.$transaction
+        ? await db.$transaction(async (tx) => applyUpdate(tx.campaign))
+        : await applyUpdate(db.campaign);
 
     let attempts = 0;
     while (attempts < 5) {
         try {
-            await prisma.campaignStateStore.upsert({
+            await db.campaignStateStore.upsert({
                 where: { campaignId },
                 create: {
                     campaignId,
                     currentNode: "icp-refined",
                     regenAttemptsCount: 0,
-                    approvalStatuses: nextApprovalStatuses,
+                    approvalStatuses: nextApprovalStatuses as Prisma.InputJsonValue,
                 },
                 update: {
-                    approvalStatuses: nextApprovalStatuses,
+                    approvalStatuses: nextApprovalStatuses as Prisma.InputJsonValue,
                 },
             });
             break;
@@ -326,17 +513,7 @@ Rewrite the ICP to be more specific and actionable. Preserve the user's intent â
     }
 
     if (icpChanged) {
-        await leadScoringQueue.add(
-            "rescore-after-icp-refinement",
-            { campaignId, pipelineStageFilter: "PROSPECT" },
-            {
-                jobId: `rescore-icp-${campaignId}`,
-                attempts: 2,
-                backoff: { type: "fixed", delay: 30_000 },
-                removeOnComplete: { age: 3600 },
-                removeOnFail: { age: 3600 },
-            },
-        );
+        await enqueueRescore(campaignId);
 
         logger.info(
             { campaignId, notes: refinementNotes },
@@ -349,7 +526,12 @@ Rewrite the ICP to be more specific and actionable. Preserve the user's intent â
         "[icp-refinement.agent] ICP refined and saved",
     );
 
-    return { ...refined, refinementNotes, icpDescription: validDescription };
+    return {
+        icpDescription: validDescription,
+        targetIndustry: appliedIndustry,
+        targetRegion: appliedRegion,
+        refinementNotes,
+    };
 }
 
 const AUTO_REFINE_MIN_SENDS = 100;

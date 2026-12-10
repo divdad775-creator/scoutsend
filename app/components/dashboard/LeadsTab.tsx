@@ -6,6 +6,15 @@ import { ScoreIndicator } from "@/app/components/ui/ScoreIndicator";
 import { SignalBadge } from "@/app/components/ui/Badge";
 import { useToast } from "@/app/hooks/useToast";
 import { ToastRegion } from "@/app/components/dashboard/ToastRegion";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
+import {
+    formatWebsiteDomain,
+    getAvatarToneClass,
+    getEmailTrustMeta,
+    getPaginationRangeLabel,
+    getPaginationWindow,
+    resolveLeadIdentity,
+} from "@/lib/leads-view";
 
 interface Signal {
     id: string;
@@ -32,6 +41,8 @@ interface Lead {
     title: string | null;
     companyName: string;
     website: string | null;
+    domain?: string | null;
+    linkedinUrl?: string | null;
     qualificationScore: number | null;
     qualificationReason: string | null;
     breakdownScores: ScoreBreakdown | null;
@@ -44,7 +55,10 @@ interface Lead {
     createdAt: string;
     enrichmentData: any;
     lastEnrichedAt: string | null;
+    emailStatus?: string | null;
+    emailValidationStatus?: string | null;
     emailVerified?: boolean;
+    emailVerifiedAddress?: string | null;
     outreachMessages?: Array<{
         id: string;
         approvalStatus: string;
@@ -211,18 +225,19 @@ function SetupChecklist({
         },
     ];
 
+    if (!isOpen) return null;
+
     return (
         <>
             <div
-                className={`fixed inset-0 z-30 transition-opacity duration-200 ${isOpen ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"}`}
+                className="fixed inset-0 z-30 bg-black/30 backdrop-blur-[1px] transition-opacity duration-200"
                 onClick={onClose}
                 aria-hidden="true"
             />
             <aside
                 role="complementary"
                 aria-label="Campaign setup checklist"
-                className={`fixed top-0 right-0 h-screen z-40 w-[360px] bg-[var(--navy-mid)] border-l border-[var(--border)] shadow-2xl flex flex-col transition-transform duration-200 ease-out ${isOpen ? "translate-x-0" : "translate-x-full"
-                    }`}
+                className="fixed top-0 right-0 h-screen z-40 w-[360px] bg-[var(--navy-mid)] border-l border-[var(--border)] shadow-2xl flex flex-col"
             >
                 <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)] flex-shrink-0">
                     <div>
@@ -342,7 +357,7 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
         setError(null);
         try {
             const res = await fetch(`/api/outreach-messages?leadId=${lead.id}`);
-            if (!res.ok) throw new Error("Failed to fetch messages");
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't load the draft message."));
             const data = await res.json();
             if (data.data && data.data.length > 0) {
                 const message = data.data[0];
@@ -353,7 +368,7 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
                 setMsg(null);
             }
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Error loading message");
+            setError(toUserMessage(err, "Couldn't load the draft message right now."));
         } finally {
             setLoading(false);
         }
@@ -374,8 +389,7 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
                 body: JSON.stringify({ tone: selectedTone }),
             });
             if (!res.ok) {
-                const body = await res.json().catch(() => ({}));
-                throw new Error(body.error ?? "Failed to generate message");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't draft a message for this lead right now."));
             }
             const data = await res.json();
             setMsg(data);
@@ -383,7 +397,7 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
             setEditedBody(data.body);
             if (onRefresh) onRefresh();
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Generation failed");
+            setError(toUserMessage(err, "Couldn't draft a message right now. Please try again."));
         } finally {
             setGenerating(false);
         }
@@ -400,18 +414,18 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ subject: editedSubject, body: editedBody }),
                 });
-                if (!res.ok) throw new Error("Failed to save changes");
+                if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't save your draft edits."));
             }
             const appRes = await fetch(`/api/outreach-messages/${msg.id}/approve`, {
                 method: "POST",
             });
-            if (!appRes.ok) throw new Error("Failed to approve message");
+            if (!appRes.ok) throw new Error(await toUserErrorFromResponse(appRes, "Couldn't approve this draft."));
 
             setEditing(false);
             await loadMessage();
             if (onRefresh) onRefresh();
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Action failed");
+            setError(toUserMessage(err, "Couldn't save and approve this draft. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -424,11 +438,11 @@ function LeadDetailModal({ lead, onClose, onRefresh }: { lead: Lead; onClose: ()
             const res = await fetch(`/api/outreach-messages/${msg.id}/reject`, {
                 method: "POST",
             });
-            if (!res.ok) throw new Error("Failed to reject message");
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't mark this draft as rejected."));
             await loadMessage();
             if (onRefresh) onRefresh();
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Rejection failed");
+            setError(toUserMessage(err, "Couldn't update this draft's status. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -692,8 +706,10 @@ function BulkActionBar({ count, campaignId, selectedIds, selectedLeads, onClear,
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({ campaignId, leadIds: selectedIds, ...extra }),
             });
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't complete that bulk action right now."));
+            }
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data?.error ?? `Request failed (${res.status})`);
             let msgText = "";
             if (action === "suppress") msgText = `${data.deleted ?? selectedIds.length} leads suppressed`;
             else if (action === "rescore") msgText = `${data.queued ?? selectedIds.length} leads queued for re-scoring`;
@@ -705,7 +721,7 @@ function BulkActionBar({ count, campaignId, selectedIds, selectedLeads, onClear,
             setResult(msgText);
             setTimeout(() => { setResult(null); onDone(); }, 2500);
         } catch (err) {
-            setResult(err instanceof Error ? err.message : "Action failed");
+            setResult(toUserMessage(err, "Couldn't complete that bulk action. Please try again."));
             setTimeout(() => setResult(null), 4000);
         } finally {
             setBusy(null);
@@ -855,24 +871,8 @@ function BulkActionBar({ count, campaignId, selectedIds, selectedLeads, onClear,
     );
 }
 
-const ApolloLogo = () => (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-amber-500 inline-block mr-1 flex-shrink-0">
-        <path d="M4.5 16.5c-1.5 1.25-2.5 3.5-2.5 3.5s2.25-1 3.5-2.5" />
-        <path d="M12 12l9-9-9 9z" />
-        <path d="M12 12c-1.5 1.5-3 3.5-3.5 5.5-.5 2 0 3.5 0 3.5s1.5.5 3.5 0c2-.5 4-2 5.5-3.5" />
-        <path d="M19 9c.5-1.5 0-3-1.5-4.5S14.5 4 13 4.5l-6 6c-2 2-3 4-3.5 6-.5 2 0 3.5 0 3.5s1-.5 3-0c2-.5 4-1.5 6-3.5l6-6z" />
-    </svg>
-);
-
-const GoogleMapsLogo = () => (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="text-emerald-500 inline-block mr-1 flex-shrink-0">
-        <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
-        <circle cx="12" cy="10" r="3" />
-    </svg>
-);
-
 const GlobeIcon = () => (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-sky-400 inline-block mr-1 flex-shrink-0">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-sky-400 inline-block mr-1 flex-shrink-0" aria-hidden="true">
         <circle cx="12" cy="12" r="10" />
         <line x1="2" y1="12" x2="22" y2="12" />
         <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
@@ -887,7 +887,7 @@ const getCompanyLocation = (lead: Lead) => {
             return data.city ? `${data.city}, ${data.country}` : data.country;
         }
     }
-    return lead.companyName || "—";
+    return "—";
 };
 
 interface InteractiveCellProps {
@@ -1014,7 +1014,7 @@ function InteractiveCell({ value, onSave, placeholder = "—", cellRef, onNaviga
             }}
             onKeyDown={handleCellKeyDown}
         >
-            <span className={`truncate mr-6 ${!value ? "text-[var(--text-muted)] italic" : "text-[var(--text-secondary)]"}`}>
+            <span className={`text-[13px] truncate mr-6 ${!value ? "text-[var(--text-muted)] italic text-xs" : "text-[var(--text-secondary)]"}`}>
                 {value || placeholder}
             </span>
             {value && (
@@ -1049,17 +1049,18 @@ interface ColumnConfig {
 }
 
 const INITIAL_COLUMNS: ColumnConfig[] = [
-    { id: "lead", label: "Lead", width: 180, visible: true, resizable: true },
-    { id: "title", label: "Title", width: 160, visible: true, resizable: true },
-    { id: "email", label: "Email", width: 200, visible: true, resizable: true },
-    { id: "location", label: "Location", width: 180, visible: true, resizable: true },
-    { id: "website", label: "Website", width: 180, visible: true, resizable: true },
-    { id: "status", label: "Status", width: 130, visible: true, resizable: true },
-    { id: "score", label: "Score", width: 110, visible: true, resizable: true },
-    { id: "signals", label: "Signals", width: 220, visible: true, resizable: true },
-    { id: "messages", label: "Messages", width: 90, visible: true, resizable: true },
-    { id: "replies", label: "Replies", width: 85, visible: true, resizable: true },
-    { id: "enrich", label: "Enrich", width: 130, visible: true, resizable: true },
+    { id: "lead", label: "Lead", width: 235, visible: true, resizable: true },
+    { id: "company", label: "Company", width: 155, visible: true, resizable: true },
+    { id: "email", label: "Email", width: 205, visible: true, resizable: true },
+    { id: "status", label: "Status", width: 115, visible: true, resizable: true },
+    { id: "score", label: "Score", width: 80, visible: true, resizable: true },
+    { id: "signals", label: "Signals", width: 145, visible: true, resizable: true },
+    { id: "enrich", label: "Enrich", width: 100, visible: true, resizable: true },
+    { id: "replies", label: "Replies", width: 70, visible: false, resizable: true },
+    { id: "title", label: "Title", width: 150, visible: false, resizable: true },
+    { id: "location", label: "Location", width: 150, visible: false, resizable: true },
+    { id: "website", label: "Website", width: 160, visible: false, resizable: true },
+    { id: "messages", label: "Messages", width: 80, visible: false, resizable: true },
 ];
 
 function InteractiveStatusCell({ lead, onSave }: { lead: Lead; onSave: (newStage: string) => Promise<void> }) {
@@ -1161,6 +1162,9 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
     const [filterScore70, setFilterScore70] = useState(false);
     const [filterInSequence, setFilterInSequence] = useState(false);
     const [filterReplied, setFilterReplied] = useState(false);
+    const [editingLeadId, setEditingLeadId] = useState<string | null>(null);
+    const [editingLeadName, setEditingLeadName] = useState("");
+    const [savingLeadNameId, setSavingLeadNameId] = useState<string | null>(null);
 
     const [columns, setColumns] = useState<ColumnConfig[]>([]);
     const [showColumnMenu, setShowColumnMenu] = useState(false);
@@ -1168,7 +1172,7 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
     const columnsRef = useRef<ColumnConfig[]>([]);
 
     useEffect(() => {
-        const saved = localStorage.getItem("leads-columns-v2");
+        const saved = localStorage.getItem("leads-columns-v4");
         if (saved) {
             try {
                 const parsed = JSON.parse(saved);
@@ -1191,7 +1195,7 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
     const saveColumns = (cols: ColumnConfig[]) => {
         setColumns(cols);
         columnsRef.current = cols;
-        localStorage.setItem("leads-columns-v2", JSON.stringify(cols));
+        localStorage.setItem("leads-columns-v4", JSON.stringify(cols));
     };
 
     const resizingColId = useRef<string | null>(null);
@@ -1251,13 +1255,12 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                 body: JSON.stringify({}),
             });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? `Request failed (${res.status})`);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start lookalike search right now."));
             }
             setLookalikeMsg({ type: "ok", text: "Lookalike search queued" });
             setTimeout(() => setLookalikeMsg(null), 4000);
         } catch (err) {
-            setLookalikeMsg({ type: "err", text: err instanceof Error ? err.message : "Request failed" });
+            setLookalikeMsg({ type: "err", text: toUserMessage(err, "Couldn't start lookalike search right now. Please try again.") });
             setTimeout(() => setLookalikeMsg(null), 6000);
         } finally {
             setLookalikeBusy(false);
@@ -1282,7 +1285,12 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
     }
 
     useEffect(() => {
-        const t = setTimeout(() => { setDebouncedSearch(search); setPage(1); }, 350);
+        const t = setTimeout(() => {
+            setDebouncedSearch((prev) => {
+                if (prev !== search) setPage(1);
+                return search;
+            });
+        }, 350);
         return () => clearTimeout(t);
     }, [search]);
 
@@ -1295,19 +1303,27 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                 page: String(page),
                 limit: "20",
                 ...(debouncedSearch && { search: debouncedSearch }),
+                ...(filterHasEmail ? { hasEmail: "true" } : filterNoEmail ? { hasEmail: "false" } : {}),
+                ...(filterScore70 && { scoreGt: "70" }),
+                ...(filterInSequence && { inSequence: "true" }),
+                ...(filterReplied && { replied: "true" }),
             });
             const res = await fetch(`/api/leads?${params}`);
-            if (!res.ok) throw new Error(`Server error ${res.status}`);
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't load leads right now."));
             const json = await res.json();
+            if (json.meta?.totalPages > 0 && page > json.meta.totalPages) {
+                setPage(json.meta.totalPages);
+                return;
+            }
             setLeads(json.data);
             setMeta(json.meta);
             setSelected(new Set());
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Failed to load leads.");
+            setError(toUserMessage(err, "Couldn't load leads right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }
-    }, [campaignId, page, debouncedSearch]);
+    }, [campaignId, page, debouncedSearch, filterHasEmail, filterNoEmail, filterScore70, filterInSequence, filterReplied]);
 
     useEffect(() => { fetchLeads(); }, [fetchLeads]);
 
@@ -1354,13 +1370,12 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                 body: JSON.stringify(updates),
             });
             if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                throw new Error(data?.error ?? "Failed to update lead");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't save lead updates."));
             }
             const updated = await res.json();
             setLeads(prev => prev.map(l => l.id === leadId ? { ...l, ...updated } : l));
         } catch (err) {
-            addToast("error", err instanceof Error ? err.message : "Failed to update lead");
+            addToast("error", toUserMessage(err, "Couldn't save lead updates. Please try again."));
             throw err;
         }
     }
@@ -1373,14 +1388,13 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
         try {
             const res = await fetch(`/api/leads/${leadId}/enrich`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? "Failed to enrich lead");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start enrichment for this lead."));
             }
             setLookalikeMsg({ type: "ok", text: "Lead enrichment queued" });
             setTimeout(() => setLookalikeMsg(null), 4000);
             await fetchLeads();
         } catch (err) {
-            setLookalikeMsg({ type: "err", text: err instanceof Error ? err.message : "Failed to enrich lead" });
+            setLookalikeMsg({ type: "err", text: toUserMessage(err, "Couldn't start enrichment for this lead. Please try again.") });
             setTimeout(() => setLookalikeMsg(null), 6000);
         } finally {
             clearTimeout(safetyTimer);
@@ -1398,50 +1412,63 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                 body: JSON.stringify({ leadIds: selectedIds }),
             });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? "Bulk enrichment failed");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start bulk enrichment right now."));
             }
             setSelected(new Set());
             setLookalikeMsg({ type: "ok", text: `Enrichment queued for ${count} leads` });
             setTimeout(() => setLookalikeMsg(null), 4000);
             await fetchLeads();
         } catch (err) {
-            setLookalikeMsg({ type: "err", text: err instanceof Error ? err.message : "Bulk enrichment failed" });
+            setLookalikeMsg({ type: "err", text: toUserMessage(err, "Couldn't start bulk enrichment right now. Please try again.") });
             setTimeout(() => setLookalikeMsg(null), 6000);
         } finally {
             setShowEnrichDropdown(false);
         }
     }
 
-    const filteredLeads = leads.filter((lead) => {
-        if (filterHasEmail && (!lead.email || lead.email.trim() === "")) {
-            return false;
+    function startEditingLeadName(lead: Lead) {
+        setEditingLeadId(lead.id);
+        const hasPersonName = Boolean(lead.firstName?.trim() || lead.lastName?.trim());
+        setEditingLeadName(
+            hasPersonName
+                ? [lead.firstName?.trim(), lead.lastName?.trim()].filter(Boolean).join(" ")
+                : ""
+        );
+    }
+
+    async function commitLeadName(lead: Lead) {
+        const trimmed = editingLeadName.trim();
+        const currentFull = [lead.firstName?.trim(), lead.lastName?.trim()].filter(Boolean).join(" ");
+        if (trimmed === currentFull) {
+            setEditingLeadId(null);
+            return;
         }
-        if (filterNoEmail && (lead.email && lead.email.trim() !== "")) {
-            return false;
+        const parts = trimmed ? trimmed.split(/\s+/) : [];
+        const firstName = parts[0] ?? null;
+        const lastName = parts.length > 1 ? parts.slice(1).join(" ") : null;
+        setSavingLeadNameId(lead.id);
+        try {
+            await handleUpdateLead(lead.id, { firstName, lastName });
+            setEditingLeadId(null);
+        } catch {
+            // error toast handled inside handleUpdateLead
+        } finally {
+            setSavingLeadNameId(null);
         }
-        if (filterScore70) {
-            const displayScore = lead.qualificationScore != null
-                ? (lead.qualificationScore <= 1 ? lead.qualificationScore * 100 : lead.qualificationScore)
-                : 0;
-            if (displayScore <= 70) {
-                return false;
-            }
-        }
-        if (filterInSequence) {
-            const isEnrolled = (lead.stepStatuses && lead.stepStatuses.length > 0) || (lead.outreachMessages && lead.outreachMessages.length > 0);
-            if (!isEnrolled) {
-                return false;
-            }
-        }
-        if (filterReplied) {
-            const isReplied = lead.outreachMessages?.some(m => m.deliveryState === "REPLIED") || (lead._count?.replies ?? 0) > 0;
-            if (!isReplied) {
-                return false;
-            }
-        }
-        return true;
-    });
+    }
+
+    function clearAllFilters() {
+        setFilterHasEmail(false);
+        setFilterNoEmail(false);
+        setFilterScore70(false);
+        setFilterInSequence(false);
+        setFilterReplied(false);
+        setPage(1);
+    }
+
+    const hasActiveQuickFilters =
+        filterHasEmail || filterNoEmail || filterScore70 || filterInSequence || filterReplied;
+    const filteredLeads = leads;
 
     const allPageSelected = filteredLeads.length > 0 && filteredLeads.every((l) => selected.has(l.id));
 
@@ -1489,12 +1516,14 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                     leadIds: unscoredWithEmail.map((l) => l.id),
                 }),
             });
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't score and enrich leads right now."));
+            }
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data?.error ?? `Failed (${res.status})`);
             setBannerResult(`${data.qualified ?? 0} qualified · ${data.disqualified ?? 0} disqualified${data.enrichmentQueued ? ` · ${data.enrichmentQueued} enrichment jobs queued` : ""}`);
             setTimeout(() => { setBannerDismissed(true); fetchLeads(); }, 3500);
         } catch (err) {
-            setBannerResult(err instanceof Error ? err.message : "Request failed");
+            setBannerResult(toUserMessage(err, "Couldn't score and enrich leads right now. Please try again."));
             setTimeout(() => setBannerResult(null), 5000);
         } finally {
             setBannerBusy(false);
@@ -1516,27 +1545,14 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
         switch (c.id) {
             case "lead":
                 return <span>Lead</span>;
+            case "company":
+                return <span>Company</span>;
             case "title":
-                return (
-                    <div className="flex items-center gap-1">
-                        <ApolloLogo />
-                        <span>Title</span>
-                    </div>
-                );
+                return <span>Title</span>;
             case "email":
-                return (
-                    <div className="flex items-center gap-1">
-                        <ApolloLogo />
-                        <span>Email</span>
-                    </div>
-                );
+                return <span>Email</span>;
             case "location":
-                return (
-                    <div className="flex items-center gap-1">
-                        <GoogleMapsLogo />
-                        <span>Location</span>
-                    </div>
-                );
+                return <span>Location</span>;
             case "website":
                 return (
                     <div className="flex items-center gap-1">
@@ -1608,8 +1624,12 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
         }
     }
 
+    const visibleColumns = columns.filter((c) => c.visible);
+    const minTableWidth = 40 + visibleColumns.reduce((sum, c) => sum + c.width, 0) + 40;
+    const pageWindow = getPaginationWindow(page, meta.totalPages, 5);
+
     return (
-        <div className={`flex flex-col h-full transition-[margin-right] duration-200 ${detailLead ? "md:mr-[480px] lg:mr-[600px]" : ""}`}>
+        <div className={`flex flex-col flex-1 min-h-0 overflow-hidden transition-[margin-right] duration-200 ${detailLead ? "md:mr-[480px] lg:mr-[600px]" : ""}`}>
             <ToastRegion toasts={toasts} onDismiss={dismiss} />
             {selected.size > 0 && (
                 <BulkActionBar
@@ -1660,18 +1680,19 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
             )}
 
 
-            <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-[var(--border)] flex-shrink-0 bg-[var(--navy-mid)]">
+            <div className="flex items-center justify-between gap-3 px-6 py-3 border-b border-[var(--border)] flex-shrink-0 bg-[var(--navy-mid)]">
                 <div className="relative flex-1 max-w-sm">
                     <svg className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
                     </svg>
                     <input type="search" placeholder="Search leads…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search leads" className="w-full pl-9 pr-4 py-2 text-sm bg-[var(--surface)] border border-[var(--border)] rounded-lg text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--border-red)] focus:ring-1 focus:ring-[var(--red)] transition-colors duration-150" />
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
                     <div ref={columnMenuRef} className="relative">
                         <button
                             type="button"
                             onClick={() => setShowColumnMenu(!showColumnMenu)}
+                            aria-expanded={showColumnMenu}
                             className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)]/40 hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none"
                         >
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1680,11 +1701,11 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                             Columns
                         </button>
                         {showColumnMenu && (
-                            <div className="absolute right-0 mt-1 bg-[var(--surface)] border border-[var(--border)] rounded-lg shadow-xl py-2 z-20 w-48 text-left">
+                            <div className="absolute right-0 mt-1 bg-[var(--surface)] border border-[var(--border)] rounded-lg shadow-xl py-2 z-30 w-48 text-left">
                                 <div className="px-3 pb-1 border-b border-[var(--border)] mb-1">
                                     <span className="text-[10px] font-bold text-[var(--text-muted)] uppercase tracking-wider">Show/Hide Columns</span>
                                 </div>
-                                <div className="max-h-60 overflow-y-auto px-1">
+                                <div className="max-h-[420px] overflow-y-auto px-1">
                                     {columns.map(c => (
                                         <label key={c.id} className="flex items-center gap-2 px-2.5 py-1.5 rounded-md hover:bg-[var(--surface-2)] cursor-pointer text-xs text-[var(--text-secondary)] select-none">
                                             <input
@@ -1703,11 +1724,12 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                             </div>
                         )}
                     </div>
-                    <div className="flex items-center gap-0.5 bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-0.5 mr-1">
+                    <div className="flex items-center gap-0.5 bg-[var(--surface-2)] border border-[var(--border)] rounded-lg p-0.5">
                         <button
                             type="button"
                             onClick={() => changeDensity("comfortable")}
                             aria-label="Comfortable layout"
+                            aria-pressed={density === "comfortable"}
                             className={`p-1.5 rounded transition-all duration-150 ${density === "comfortable" ? "bg-[var(--red-glow)] text-[var(--red-text)] border border-[var(--border-red)]/20" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
                         >
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1718,6 +1740,7 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                             type="button"
                             onClick={() => changeDensity("compact")}
                             aria-label="Compact layout"
+                            aria-pressed={density === "compact"}
                             className={`p-1.5 rounded transition-all duration-150 ${density === "compact" ? "bg-[var(--red-glow)] text-[var(--red-text)] border border-[var(--border-red)]/20" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"}`}
                         >
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1725,9 +1748,6 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                             </svg>
                         </button>
                     </div>
-                    <span className="text-xs text-[var(--text-muted)]">
-                        {filteredLeads.length === leads.length ? `${meta.total} leads` : `${filteredLeads.length} of ${leads.length} filtered`}
-                    </span>
                     {lookalikeMsg && (
                         <span className={`text-xs font-medium px-2.5 py-1 rounded-full border ${lookalikeMsg.type === "ok" ? "bg-emerald-400/10 border-emerald-400/20 text-emerald-400" : "bg-red-400/10 border-red-400/20 text-red-400"}`}>
                             {lookalikeMsg.text}
@@ -1763,75 +1783,96 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
             </div>
 
             <div className="flex items-center gap-2 px-6 py-2 bg-[var(--navy-deep)] border-b border-[var(--border)] flex-wrap flex-shrink-0">
-                <span className="text-xs text-[var(--text-muted)] mr-2 font-medium">Filters:</span>
+                <span className="text-xs text-[var(--text-muted)] mr-1 font-medium">Filters:</span>
                 <button
+                    type="button"
+                    aria-pressed={filterHasEmail}
                     onClick={() => {
-                        setFilterHasEmail(!filterHasEmail);
+                        setFilterHasEmail((prev) => !prev);
                         setFilterNoEmail(false);
+                        setPage(1);
                     }}
                     className={`px-3 py-1 text-xs font-semibold rounded-full border transition-all duration-150 flex items-center gap-1 ${filterHasEmail
-                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/20"
+                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/30"
                             : "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border)] hover:border-[var(--text-muted)]"
                         }`}
                 >
                     Has Email
                 </button>
                 <button
+                    type="button"
+                    aria-pressed={filterNoEmail}
                     onClick={() => {
-                        setFilterNoEmail(!filterNoEmail);
+                        setFilterNoEmail((prev) => !prev);
                         setFilterHasEmail(false);
+                        setPage(1);
                     }}
                     className={`px-3 py-1 text-xs font-semibold rounded-full border transition-all duration-150 flex items-center gap-1 ${filterNoEmail
-                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/20"
+                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/30"
                             : "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border)] hover:border-[var(--text-muted)]"
                         }`}
                 >
                     No Email
                 </button>
                 <button
-                    onClick={() => setFilterScore70(!filterScore70)}
+                    type="button"
+                    aria-pressed={filterScore70}
+                    onClick={() => {
+                        setFilterScore70((prev) => !prev);
+                        setPage(1);
+                    }}
                     className={`px-3 py-1 text-xs font-semibold rounded-full border transition-all duration-150 flex items-center gap-1 ${filterScore70
-                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/20"
+                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/30"
                             : "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border)] hover:border-[var(--text-muted)]"
                         }`}
                 >
                     Score &gt; 70
                 </button>
                 <button
-                    onClick={() => setFilterInSequence(!filterInSequence)}
+                    type="button"
+                    aria-pressed={filterInSequence}
+                    onClick={() => {
+                        setFilterInSequence((prev) => !prev);
+                        setPage(1);
+                    }}
                     className={`px-3 py-1 text-xs font-semibold rounded-full border transition-all duration-150 flex items-center gap-1 ${filterInSequence
-                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/20"
+                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/30"
                             : "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border)] hover:border-[var(--text-muted)]"
                         }`}
                 >
                     In Sequence
                 </button>
                 <button
-                    onClick={() => setFilterReplied(!filterReplied)}
+                    type="button"
+                    aria-pressed={filterReplied}
+                    onClick={() => {
+                        setFilterReplied((prev) => !prev);
+                        setPage(1);
+                    }}
                     className={`px-3 py-1 text-xs font-semibold rounded-full border transition-all duration-150 flex items-center gap-1 ${filterReplied
-                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/20"
+                            ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)]/30"
                             : "bg-[var(--surface)] text-[var(--text-secondary)] border-[var(--border)] hover:border-[var(--text-muted)]"
                         }`}
                 >
                     Replied
                 </button>
-                {(filterHasEmail || filterNoEmail || filterScore70 || filterInSequence || filterReplied) && (
-                    <button
-                        onClick={() => {
-                            setFilterHasEmail(false);
-                            setFilterNoEmail(false);
-                            setFilterScore70(false);
-                            setFilterInSequence(false);
-                            setFilterReplied(false);
-                        }}
-                        className="text-xs text-[var(--text-muted)] hover:text-[var(--red-text)] ml-2 transition-colors"
-                    >
-                        Clear all
-                    </button>
+                {hasActiveQuickFilters && (
+                    <>
+                        <span className="text-xs text-[var(--text-muted)] ml-1 tabular-nums">
+                            {meta.total} matching
+                        </span>
+                        <button
+                            type="button"
+                            onClick={clearAllFilters}
+                            className="text-xs text-[var(--text-muted)] hover:text-[var(--red-text)] ml-1 transition-colors"
+                        >
+                            Clear all
+                        </button>
+                    </>
                 )}
             </div>
 
-            <div className="flex-1 overflow-auto bg-[var(--surface)]">
+            <div className="flex-1 min-h-0 overflow-auto bg-[var(--surface)]">
                 {loading ? (
                     <div className="flex items-center justify-center py-20">
                         <svg className="animate-spin text-[var(--red-text)]" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
@@ -1841,268 +1882,461 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
                         <p className="text-sm text-[var(--red-text)]">{error}</p>
                         <button onClick={fetchLeads} className="text-xs text-[var(--text-muted)] hover:text-[var(--text-secondary)] underline">Retry</button>
                     </div>
-                ) : !leads.length && !isIcpDone ? null : leads.length > 0 ? (
-                    <table className="w-full text-left border-collapse table-fixed min-w-[1550px]" aria-label="Campaign leads">
-                        <colgroup>
-                            <col className="w-10" />
-                            {columns.filter(c => c.visible).map(c => (
-                                <col key={c.id} style={{ width: `${c.width}px` }} />
-                            ))}
-                            <col className="w-10" />
-                        </colgroup>
-                        <thead className="sticky top-0 z-10 bg-[var(--navy-mid)] [box-shadow:0_1px_0_0_var(--red-glow)]">
-                            <tr>
-                                <th scope="col" className={`${density === "compact" ? "px-2 py-1" : "px-3 py-2"} border border-[var(--border)] text-xs font-semibold text-[var(--text-muted)] whitespace-nowrap w-10`}>
-                                    <input type="checkbox" checked={allPageSelected} onChange={toggleAll} aria-label="Select all leads on this page" className="w-3.5 h-3.5 rounded border-[var(--border)] bg-[var(--surface)] accent-[var(--red)] cursor-pointer" />
-                                </th>
-                                {columns.filter(c => c.visible).map((c) => (
-                                    <th
-                                        key={c.id}
-                                        scope="col"
-                                        className="relative border border-[var(--border)] text-xs font-semibold uppercase tracking-widest text-[var(--text-secondary)] whitespace-nowrap"
-                                    >
-                                        <div className={`${density === "compact" ? "px-2 py-1" : "px-3 py-2"} flex items-center justify-between min-w-0 h-full`}>
-                                            {renderHeaderContent(c)}
-                                        </div>
-                                        {c.resizable && (
-                                            <div
-                                                onMouseDown={(e) => handleResizeStart(e, c.id)}
-                                                className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[var(--red)]/40 active:bg-[var(--red)] z-10 transition-colors select-none"
-                                                style={{ touchAction: "none" }}
-                                            />
-                                        )}
-                                    </th>
-                                ))}
-                                <th scope="col" className="border border-[var(--border)] w-10"></th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {filteredLeads.map((lead) => {
-                                const cellPadding = density === "compact" ? "px-2 py-1" : "px-3 py-2";
-                                const avatarSize = density === "compact" ? "w-6 h-6 text-[10px]" : "w-8 h-8 text-xs";
-                                const textCls = density === "compact" ? "text-xs" : "text-sm";
+                ) : !leads.length && !isIcpDone && !hasActiveQuickFilters && !debouncedSearch ? null : leads.length > 0 ? (
+                    <table
+                        className="w-full text-left border-collapse table-fixed"
+                        style={{ minWidth: `${minTableWidth}px` }}
+                        aria-label="Campaign leads"
+                    >
+                                <colgroup>
+                                    <col className="w-10" />
+                                    {visibleColumns.map((c) => (
+                                        <col key={c.id} style={{ width: `${c.width}px` }} />
+                                    ))}
+                                    <col className="w-10" />
+                                </colgroup>
+                                <thead className="sticky top-0 z-20 bg-[var(--navy-mid)] border-b border-[var(--border)]">
+                                    <tr>
+                                        <th scope="col" className="sticky left-0 z-30 bg-[var(--navy-mid)] p-0 border-b border-[var(--border)] w-10">
+                                            <label className="flex items-center justify-center w-full h-9 cursor-pointer">
+                                                <input type="checkbox" checked={allPageSelected} onChange={toggleAll} aria-label="Select all leads on this page" className="w-3.5 h-3.5 rounded border-[var(--border)] bg-[var(--surface)] accent-[var(--red)] cursor-pointer" />
+                                            </label>
+                                        </th>
+                                        {visibleColumns.map((c) => (
+                                            <th
+                                                key={c.id}
+                                                scope="col"
+                                                className={`relative border-b border-[var(--border)] text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)] whitespace-nowrap ${
+                                                    c.id === "lead" ? "sticky left-10 z-30 bg-[var(--navy-mid)] border-r border-[var(--border)]/50" : ""
+                                                }`}
+                                            >
+                                                <div className={`${density === "compact" ? "px-2.5 py-1.5" : "px-3 py-2.5"} flex items-center justify-between min-w-0 h-full`}>
+                                                    {renderHeaderContent(c)}
+                                                </div>
+                                                {c.resizable && (
+                                                    <div
+                                                        onMouseDown={(e) => handleResizeStart(e, c.id)}
+                                                        className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-[var(--red)]/40 active:bg-[var(--red)] z-10 transition-colors select-none"
+                                                        style={{ touchAction: "none" }}
+                                                    />
+                                                )}
+                                            </th>
+                                        ))}
+                                        <th scope="col" className="border-b border-[var(--border)] w-10" aria-label="Open details" />
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {filteredLeads.map((lead) => {
+                                        const cellPadding = density === "compact" ? "px-2.5 py-1.5" : "px-3 py-2.5";
+                                        const avatarSize = density === "compact" ? "w-6 h-6 text-[10px]" : "w-8 h-8 text-[11px]";
+                                        const textCls = density === "compact" ? "text-xs" : "text-[13px]";
+                                        const isSelected = selected.has(lead.id);
+                                        const stickyBg = isSelected
+                                            ? "bg-[var(--navy-mid)]"
+                                            : "bg-[var(--surface)] group-hover:bg-[var(--surface-2)]";
+                                        const identity = resolveLeadIdentity(lead);
+                                        const avatarTone = getAvatarToneClass(lead.id);
+                                        const linkedinHref =
+                                            lead.linkedinUrl && /^https?:\/\//i.test(lead.linkedinUrl.trim())
+                                                ? lead.linkedinUrl.trim()
+                                                : null;
+                                        const isReplied =
+                                            lead.outreachMessages?.some((m) => m.deliveryState === "REPLIED") ||
+                                            (lead._count?.replies ?? 0) > 0;
+                                        const isSent = lead.outreachMessages?.some((m) =>
+                                            ["SENT", "DELIVERED", "OPENED", "REPLIED"].includes(m.deliveryState)
+                                        );
+                                        const isEnrolled =
+                                            (lead.stepStatuses && lead.stepStatuses.length > 0) ||
+                                            (lead.outreachMessages && lead.outreachMessages.length > 0);
+                                        const domainInfo = formatWebsiteDomain(lead.website || lead.domain);
+                                        const trust = getEmailTrustMeta(lead);
 
-                                return (
-                                    <Fragment key={lead.id}>
-                                        <tr
-                                            className={`group border-b border-[var(--border)] hover:bg-[var(--surface-2)] transition-colors duration-100 cursor-pointer ${selected.has(lead.id) ? "bg-[var(--red-glow)]" : ""}`}
-                                            onClick={(e) => { const target = e.target as HTMLElement; if (target.tagName === "INPUT" || target.closest("button")) return; setDetailLead(lead); }}
-                                        >
-                                            <td className={`${cellPadding} border border-[var(--border)]`} onClick={(e) => e.stopPropagation()}>
-                                                <input type="checkbox" checked={selected.has(lead.id)} onChange={() => toggleOne(lead.id)} aria-label={`Select ${lead.firstName ?? lead.companyName}`} className="w-3.5 h-3.5 rounded border-[var(--border)] bg-[var(--surface)] accent-[var(--red)] cursor-pointer" />
-                                            </td>
-                                            {columns.filter(c => c.visible).map(c => {
-                                                switch (c.id) {
-                                                    case "lead":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`} onClick={(e) => e.stopPropagation()}>
-                                                                <div className="flex items-center gap-2 min-w-0">
-                                                                    <div className={`${avatarSize} rounded-full bg-gradient-to-br from-[var(--navy-deep)] to-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center font-bold text-[var(--text-secondary)] flex-shrink-0`}>
-                                                                        {(lead.firstName?.[0] ?? lead.companyName[0]).toUpperCase()}
-                                                                    </div>
-                                                                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                        return (
+                                            <Fragment key={lead.id}>
+                                                <tr
+                                                    className={`group border-b border-[var(--border)]/70 hover:bg-[var(--surface-2)] transition-colors duration-100 cursor-pointer ${isSelected ? "bg-[var(--red-glow)]/50" : ""}`}
+                                                    onClick={(e) => { const target = e.target as HTMLElement; if (target.tagName === "INPUT" || target.closest("button") || target.closest("a")) return; setDetailLead(lead); }}
+                                                >
+                                                    <td className={`sticky left-0 z-10 p-0 border-b border-[var(--border)]/70 ${stickyBg}`} onClick={(e) => e.stopPropagation()}>
+                                                        <label className="flex items-center justify-center w-full h-full min-h-[40px] cursor-pointer">
+                                                            <input type="checkbox" checked={isSelected} onChange={() => toggleOne(lead.id)} aria-label={`Select ${identity.primaryName}`} className="w-3.5 h-3.5 rounded border-[var(--border)] bg-[var(--surface)] accent-[var(--red)] cursor-pointer" />
+                                                        </label>
+                                                    </td>
+                                                    {visibleColumns.map((c) => {
+                                                        switch (c.id) {
+                                                            case "lead":
+                                                                return (
+                                                                    <td key={c.id} className={`sticky left-10 z-10 ${cellPadding} border-b border-[var(--border)]/70 border-r border-[var(--border)]/50 ${stickyBg}`}>
+                                                                        <div className="group/lead flex items-center gap-2.5 min-w-0">
+                                                                            {identity.isCompanyOnly ? (
+                                                                                <div
+                                                                                    className={`${avatarSize} rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)] flex-shrink-0`}
+                                                                                    title="Company record — no contact name yet"
+                                                                                >
+                                                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                                                        <rect x="4" y="2" width="16" height="20" rx="2" ry="2" />
+                                                                                        <path d="M9 22v-4h6v4" />
+                                                                                        <line x1="8" y1="6" x2="8" y2="6.01" />
+                                                                                        <line x1="16" y1="6" x2="16" y2="6.01" />
+                                                                                        <line x1="12" y1="6" x2="12" y2="6.01" />
+                                                                                        <line x1="8" y1="10" x2="8" y2="10.01" />
+                                                                                        <line x1="16" y1="10" x2="16" y2="10.01" />
+                                                                                        <line x1="12" y1="10" x2="12" y2="10.01" />
+                                                                                        <line x1="8" y1="14" x2="8" y2="14.01" />
+                                                                                        <line x1="16" y1="14" x2="16" y2="14.01" />
+                                                                                        <line x1="12" y1="14" x2="12" y2="14.01" />
+                                                                                    </svg>
+                                                                                </div>
+                                                                            ) : (
+                                                                                <div className={`${avatarSize} rounded-full border flex items-center justify-center font-semibold flex-shrink-0 ${avatarTone}`}>
+                                                                                    {identity.initials}
+                                                                                </div>
+                                                                            )}
+                                                                            <div className="min-w-0 flex-1">
+                                                                                {editingLeadId === lead.id ? (
+                                                                                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                                                                        <input
+                                                                                            type="text"
+                                                                                            autoFocus
+                                                                                            value={editingLeadName}
+                                                                                            onChange={(e) => setEditingLeadName(e.target.value)}
+                                                                                            onBlur={() => commitLeadName(lead)}
+                                                                                            onKeyDown={(e) => {
+                                                                                                if (e.key === "Enter") {
+                                                                                                    e.currentTarget.blur();
+                                                                                                } else if (e.key === "Escape") {
+                                                                                                    setEditingLeadId(null);
+                                                                                                }
+                                                                                            }}
+                                                                                            disabled={savingLeadNameId === lead.id}
+                                                                                            placeholder={identity.isCompanyOnly ? "Add contact name…" : "Full name"}
+                                                                                            aria-label="Edit contact name"
+                                                                                            className="w-full bg-[var(--surface-2)] border border-[var(--border-red)] text-xs font-medium text-[var(--text-primary)] rounded px-1.5 py-0.5 focus:outline-none focus:ring-1 focus:ring-[var(--red)]"
+                                                                                        />
+                                                                                    </div>
+                                                                                ) : (
+                                                                                    <>
+                                                                                        <div className="flex items-center gap-1.5 min-w-0">
+                                                                                            <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate leading-tight">
+                                                                                                {identity.primaryName}
+                                                                                            </span>
+                                                                                            {linkedinHref && (
+                                                                                                <a
+                                                                                                    href={linkedinHref}
+                                                                                                    target="_blank"
+                                                                                                    rel="noopener noreferrer"
+                                                                                                    onClick={(e) => e.stopPropagation()}
+                                                                                                    title="Open LinkedIn profile"
+                                                                                                    aria-label={`Open LinkedIn profile for ${identity.primaryName}`}
+                                                                                                    className="inline-flex items-center justify-center w-4 h-4 rounded text-sky-400/80 hover:text-sky-300 hover:bg-sky-400/10 flex-shrink-0 transition-colors"
+                                                                                                >
+                                                                                                    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                                                                                        <path d="M19 3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14m-.5 15.5v-5.3a3.26 3.26 0 0 0-3.26-3.26c-.85 0-1.84.52-2.28 1.3v-1.11h-2.79v8.37h2.79v-4.93c0-.77.62-1.4 1.39-1.4a1.4 1.4 0 0 1 1.4 1.4v4.93h2.75M6.88 8.56a1.68 1.68 0 0 0 1.68-1.68c0-.93-.75-1.69-1.68-1.69a1.69 1.69 0 0 0-1.69 1.69c0 .93.76 1.68 1.69 1.68m1.39 9.94v-8.37H5.5v8.37h2.77z" />
+                                                                                                    </svg>
+                                                                                                </a>
+                                                                                            )}
+                                                                                            {isReplied ? (
+                                                                                                <span title="Replied" className="text-amber-500 flex-shrink-0">
+                                                                                                    <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                                                                                                        <path fillRule="evenodd" d="M18 10c0 3.866-3.582 7-8 7a8.841 8.841 0 01-4.083-.98L2 17l1.338-3.123C2.493 12.767 2 11.434 2 10c0-3.866 3.582-7 8-7s8 3.134 8 7zM7 9H5v2h2V9zm8 0h-2v2h2V9zM9 9h2v2H9V9z" clipRule="evenodd" />
+                                                                                                    </svg>
+                                                                                                </span>
+                                                                                            ) : isSent ? (
+                                                                                                <span title="Email Sent" className="flex items-center text-emerald-500 flex-shrink-0">
+                                                                                                    <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                                                                                        <path d="M2.003 5.884L10 9.882l7.997-3.998A2 2 0 0016 4H4a2 2 0 00-1.997 1.884z" />
+                                                                                                        <path d="M18 8.118l-8 4-8-4V14a2 2 0 002 2h12a2 2 0 002-2V8.118z" />
+                                                                                                    </svg>
+                                                                                                </span>
+                                                                                            ) : isEnrolled ? (
+                                                                                                <span title="Enrolled in Sequence" className="text-indigo-400 flex-shrink-0">
+                                                                                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                                                                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 10h16M4 14h16M4 18h16" />
+                                                                                                    </svg>
+                                                                                                </span>
+                                                                                            ) : null}
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                onClick={(e) => {
+                                                                                                    e.stopPropagation();
+                                                                                                    startEditingLeadName(lead);
+                                                                                                }}
+                                                                                                aria-label={`Edit contact name for ${identity.primaryName}`}
+                                                                                                title={identity.isCompanyOnly ? "Add contact name" : "Edit contact name"}
+                                                                                                className="ml-auto opacity-0 group-hover/lead:opacity-100 focus-visible:opacity-100 p-1 rounded hover:bg-[var(--surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-opacity flex-shrink-0"
+                                                                                            >
+                                                                                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                                                                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                                                                                                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                                                                                                </svg>
+                                                                                            </button>
+                                                                                        </div>
+                                                                                        {density === "comfortable" && (
+                                                                                            <p
+                                                                                                className={`text-[11px] truncate leading-tight mt-0.5 ${
+                                                                                                    identity.isCompanyOnly
+                                                                                                        ? "text-amber-400/80"
+                                                                                                        : "text-[var(--text-muted)]"
+                                                                                                }`}
+                                                                                            >
+                                                                                                {identity.secondaryLine || "—"}
+                                                                                            </p>
+                                                                                        )}
+                                                                                    </>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                    </td>
+                                                                );
+                                                            case "company":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        <div className="min-w-0">
+                                                                            <p className={`${textCls} font-medium text-[var(--text-secondary)] truncate leading-tight`}>
+                                                                                {lead.companyName || "—"}
+                                                                            </p>
+                                                                            {density === "comfortable" && domainInfo && (
+                                                                                <a
+                                                                                    href={domainInfo.href}
+                                                                                    target="_blank"
+                                                                                    rel="noopener noreferrer"
+                                                                                    onClick={(e) => e.stopPropagation()}
+                                                                                    className="inline-flex items-center gap-0.5 text-[11px] text-[var(--text-muted)] hover:text-sky-400 truncate max-w-full mt-0.5 transition-colors"
+                                                                                >
+                                                                                    <span className="truncate">{domainInfo.display}</span>
+                                                                                    <span aria-hidden="true" className="text-[10px]">↗</span>
+                                                                                </a>
+                                                                            )}
+                                                                        </div>
+                                                                    </td>
+                                                                );
+                                                            case "title":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
                                                                         <InteractiveCell
-                                                                            value={lead.firstName && lead.lastName ? `${lead.firstName} ${lead.lastName}` : (lead.firstName ?? lead.companyName)}
-                                                                            placeholder="Unknown"
+                                                                            value={lead.title}
+                                                                            placeholder="No Title"
+                                                                            cellRef={getOrCreateCellRef(lead.id, 0)}
+                                                                            onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 0, dir)}
                                                                             onSave={async (val) => {
-                                                                                const parts = val.trim().split(/\s+/);
-                                                                                const firstName = parts[0] ?? null;
-                                                                                const lastName = parts.length > 1 ? parts.slice(1).join(" ") : null;
-                                                                                await handleUpdateLead(lead.id, { firstName, lastName });
+                                                                                await handleUpdateLead(lead.id, { title: val || null });
                                                                             }}
                                                                         />
-                                                                        {(() => {
-                                                                            const isReplied = lead.outreachMessages?.some(m => m.deliveryState === "REPLIED") || (lead._count?.replies ?? 0) > 0;
-                                                                            const isSent = lead.outreachMessages?.some(m => ["SENT", "DELIVERED", "OPENED", "REPLIED"].includes(m.deliveryState));
-                                                                            const isEnrolled = (lead.stepStatuses && lead.stepStatuses.length > 0) || (lead.outreachMessages && lead.outreachMessages.length > 0);
-
-                                                                            if (isReplied) {
-                                                                                return (
-                                                                                    <span title="Replied" className="text-amber-500 flex-shrink-0">
-                                                                                        <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 20 20">
-                                                                                            <path fillRule="evenodd" d="M18 10c0 3.866-3.582 7-8 7a8.841 8.841 0 01-4.083-.98L2 17l1.338-3.123C2.493 12.767 2 11.434 2 10c0-3.866 3.582-7 8-7s8 3.134 8 7zM7 9H5v2h2V9zm8 0h-2v2h2V9zM9 9h2v2H9V9z" clipRule="evenodd" />
-                                                                                        </svg>
-                                                                                    </span>
-                                                                                );
-                                                                            }
-                                                                            if (isSent) {
-                                                                                return (
-                                                                                    <div className="flex items-center text-emerald-500 flex-shrink-0" title="Email Sent">
-                                                                                        <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-                                                                                            <path d="M2.003 5.884L10 9.882l7.997-3.998A2 2 0 0016 4H4a2 2 0 00-1.997 1.884z" />
-                                                                                            <path d="M18 8.118l-8 4-8-4V14a2 2 0 002 2h12a2 2 0 002-2V8.118z" />
-                                                                                        </svg>
-                                                                                        <svg className="w-2 h-2 -ml-1 mt-2.5 bg-[var(--surface)] rounded-full" viewBox="0 0 20 20" fill="currentColor">
-                                                                                            <path fillRule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clipRule="evenodd" />
-                                                                                        </svg>
-                                                                                    </div>
-                                                                                );
-                                                                            }
-                                                                            if (isEnrolled) {
-                                                                                return (
-                                                                                    <span title="Enrolled in Sequence" className="text-indigo-400 flex-shrink-0">
-                                                                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 10h16M4 14h16M4 18h16" />
-                                                                                        </svg>
-                                                                                    </span>
-                                                                                );
-                                                                            }
-                                                                            return null;
-                                                                        })()}
-                                                                    </div>
-                                                                </div>
-                                                            </td>
-                                                        );
-                                                    case "title":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                <InteractiveCell
-                                                                    value={lead.title}
-                                                                    placeholder="No Title"
-                                                                    cellRef={getOrCreateCellRef(lead.id, 0)}
-                                                                    onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 0, dir)}
-                                                                    onSave={async (val) => {
-                                                                        await handleUpdateLead(lead.id, { title: val || null });
-                                                                    }}
-                                                                />
-                                                            </td>
-                                                        );
-                                                    case "email":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                {enrichingIds.has(lead.id) ? (
-                                                                    <div className="flex items-center gap-1.5">
-                                                                        <svg className="animate-spin text-[var(--red-text)] flex-shrink-0" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
-                                                                        <div className="h-2.5 rounded bg-[var(--surface-2)] animate-pulse w-24" />
-                                                                    </div>
-                                                                ) : (
-                                                                    <InteractiveCell
-                                                                        value={lead.email}
-                                                                        placeholder="No Email"
-                                                                        cellRef={getOrCreateCellRef(lead.id, 1)}
-                                                                        onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 1, dir)}
-                                                                        onSave={async (val) => {
-                                                                            await handleUpdateLead(lead.id, { email: val || null });
-                                                                        }}
-                                                                    />
-                                                                )}
-                                                            </td>
-                                                        );
-                                                    case "location":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                <p className={`${textCls} text-[var(--text-secondary)] truncate`}>
-                                                                    {getCompanyLocation(lead)}
-                                                                </p>
-                                                            </td>
-                                                        );
-                                                    case "website":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                <InteractiveCell
-                                                                    value={lead.website}
-                                                                    placeholder="No Website"
-                                                                    cellRef={getOrCreateCellRef(lead.id, 2)}
-                                                                    onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 2, dir)}
-                                                                    onSave={async (val) => {
-                                                                        await handleUpdateLead(lead.id, { website: val || null });
-                                                                    }}
-                                                                />
-                                                            </td>
-                                                        );
-                                                    case "status":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`} onClick={(e) => e.stopPropagation()}>
-                                                                <InteractiveStatusCell
-                                                                    lead={lead}
-                                                                    onSave={async (newStage) => {
-                                                                        await handleUpdateLead(lead.id, { pipelineStage: newStage });
-                                                                    }}
-                                                                />
-                                                            </td>
-                                                        );
-                                                    case "score":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                {enrichingIds.has(lead.id) ? (
-                                                                    <div className="h-1.5 rounded-full bg-[var(--surface-2)] animate-pulse w-16" />
-                                                                ) : (
-                                                                    lead.qualificationScore != null ? <ScoreIndicator score={lead.qualificationScore} /> : <span className="text-xs text-[var(--text-muted)]">—</span>
-                                                                )}
-                                                            </td>
-                                                        );
-                                                    case "signals":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                {enrichingIds.has(lead.id) ? (
-                                                                    <div className="flex gap-1">
-                                                                        <div className="h-4 w-12 rounded-full bg-[var(--surface-2)] animate-pulse" />
-                                                                        <div className="h-4 w-14 rounded-full bg-[var(--surface-2)] animate-pulse" />
-                                                                    </div>
-                                                                ) : (
-                                                                    <div className="flex flex-wrap gap-1">
-                                                                        {lead.signals.slice(0, 2).map((sig) => <SignalBadge key={sig.id} type={sig.type} signalType={sig.signalType} value={sig.value} />)}
-                                                                        {lead.signals.length > 2 && <span className="text-xs text-[var(--text-muted)]">+{lead.signals.length - 2}</span>}
-                                                                    </div>
-                                                                )}
-                                                            </td>
-                                                        );
-                                                    case "messages":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)] ${textCls} text-[var(--text-secondary)] tabular-nums`}>
-                                                                {lead._count.outreachMessages}
-                                                            </td>
-                                                        );
-                                                    case "replies":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`}>
-                                                                <span className={`${textCls} tabular-nums font-medium ${lead._count.replies > 0 ? "text-emerald-400" : "text-[var(--text-muted)]"}`}>
-                                                                    {lead._count.replies}
-                                                                </span>
-                                                            </td>
-                                                        );
-                                                    case "enrich":
-                                                        return (
-                                                            <td key={c.id} className={`${cellPadding} border border-[var(--border)]`} onClick={(e) => e.stopPropagation()}>
-                                                                <div className="flex items-center gap-2">
-                                                                    <button
-                                                                        onClick={() => handleSingleEnrich(lead.id)}
-                                                                        disabled={enrichingIds.has(lead.id)}
-                                                                        className="inline-flex items-center justify-center p-1 rounded hover:bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-all disabled:opacity-50"
-                                                                        title="Run enrichment waterfall on this lead"
-                                                                    >
+                                                                    </td>
+                                                                );
+                                                            case "email":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
                                                                         {enrichingIds.has(lead.id) ? (
-                                                                            <svg className="animate-spin text-[var(--red-text)]" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3">
-                                                                                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-                                                                            </svg>
+                                                                            <div className="flex items-center gap-1.5">
+                                                                                <svg className="animate-spin text-[var(--red-text)] flex-shrink-0" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
+                                                                                <div className="h-2.5 rounded bg-[var(--surface-2)] animate-pulse w-24" />
+                                                                            </div>
+                                                                        ) : !lead.email?.trim() ? (
+                                                                            <div className="flex items-center justify-between gap-2 min-w-0">
+                                                                                <div className="min-w-0 flex-1">
+                                                                                    <InteractiveCell
+                                                                                        value={lead.email}
+                                                                                        placeholder="Missing"
+                                                                                        cellRef={getOrCreateCellRef(lead.id, 1)}
+                                                                                        onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 1, dir)}
+                                                                                        onSave={async (val) => {
+                                                                                            await handleUpdateLead(lead.id, { email: val || null });
+                                                                                        }}
+                                                                                    />
+                                                                                </div>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={(e) => {
+                                                                                        e.stopPropagation();
+                                                                                        handleSingleEnrich(lead.id);
+                                                                                    }}
+                                                                                    disabled={enrichingIds.has(lead.id)}
+                                                                                    className="text-[11px] font-medium px-2 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-muted)] flex-shrink-0 transition-colors"
+                                                                                    title="Find email for this lead"
+                                                                                >
+                                                                                    Find email
+                                                                                </button>
+                                                                            </div>
                                                                         ) : (
-                                                                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                                                                                <line x1="12" y1="5" x2="12" y2="19" />
-                                                                                <line x1="5" y1="12" x2="19" y2="12" />
-                                                                            </svg>
+                                                                            <div className="flex items-center gap-1.5 min-w-0">
+                                                                                {trust.kind === "verified" ? (
+                                                                                    <span title="Verified email" className="text-emerald-400 flex-shrink-0">
+                                                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                                                            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                                                                                            <polyline points="22 4 12 14.01 9 11.01" />
+                                                                                        </svg>
+                                                                                    </span>
+                                                                                ) : trust.kind === "bounced" || trust.kind === "invalid" || trust.kind === "suppressed" ? (
+                                                                                    <span title={trust.label} className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border flex-shrink-0 ${trust.pillClass}`}>
+                                                                                        {trust.label}
+                                                                                    </span>
+                                                                                ) : (
+                                                                                    <span title={trust.label} className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${trust.dotClass}`} />
+                                                                                )}
+                                                                                <div className="min-w-0 flex-1">
+                                                                                    <InteractiveCell
+                                                                                        value={lead.email}
+                                                                                        placeholder="Missing"
+                                                                                        cellRef={getOrCreateCellRef(lead.id, 1)}
+                                                                                        onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 1, dir)}
+                                                                                        onSave={async (val) => {
+                                                                                            await handleUpdateLead(lead.id, { email: val || null });
+                                                                                        }}
+                                                                                    />
+                                                                                </div>
+                                                                            </div>
                                                                         )}
-                                                                    </button>
-                                                                    <span className="text-[10px] text-[var(--text-muted)] whitespace-nowrap">
-                                                                        {lead.lastEnrichedAt ? new Date(lead.lastEnrichedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : "Never"}
-                                                                    </span>
-                                                                </div>
-                                                            </td>
-                                                        );
-                                                    default:
-                                                        return null;
-                                                }
-                                            })}
-                                            <td className={`${cellPadding} border border-[var(--border)] text-center`}>
-                                                <svg className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors inline-block" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                                    <polyline points="9 18 15 12 9 6" />
-                                                </svg>
-                                            </td>
-                                        </tr>
-                                    </Fragment>
-                                );
-                            })}
-                        </tbody>
-                    </table>
+                                                                    </td>
+                                                                );
+                                                            case "location":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        <p className={`${textCls} text-[var(--text-secondary)] truncate`}>
+                                                                            {getCompanyLocation(lead)}
+                                                                        </p>
+                                                                    </td>
+                                                                );
+                                                            case "website":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        <InteractiveCell
+                                                                            value={lead.website}
+                                                                            placeholder="No Website"
+                                                                            cellRef={getOrCreateCellRef(lead.id, 2)}
+                                                                            onNavigate={(dir) => handleNavigate(filteredLeads, lead.id, 2, dir)}
+                                                                            onSave={async (val) => {
+                                                                                await handleUpdateLead(lead.id, { website: val || null });
+                                                                            }}
+                                                                        />
+                                                                    </td>
+                                                                );
+                                                            case "status":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`} onClick={(e) => e.stopPropagation()}>
+                                                                        <InteractiveStatusCell
+                                                                            lead={lead}
+                                                                            onSave={async (newStage) => {
+                                                                                await handleUpdateLead(lead.id, { pipelineStage: newStage });
+                                                                            }}
+                                                                        />
+                                                                    </td>
+                                                                );
+                                                            case "score":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        {enrichingIds.has(lead.id) ? (
+                                                                            <div className="h-1.5 rounded-full bg-[var(--surface-2)] animate-pulse w-16" />
+                                                                        ) : (
+                                                                            lead.qualificationScore != null ? <ScoreIndicator score={lead.qualificationScore} /> : <span className="text-xs text-[var(--text-muted)]">—</span>
+                                                                        )}
+                                                                    </td>
+                                                                );
+                                                            case "signals":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        {enrichingIds.has(lead.id) ? (
+                                                                            <div className="flex gap-1">
+                                                                                <div className="h-4 w-12 rounded-full bg-[var(--surface-2)] animate-pulse" />
+                                                                                <div className="h-4 w-14 rounded-full bg-[var(--surface-2)] animate-pulse" />
+                                                                            </div>
+                                                                        ) : (
+                                                                            <div className="flex flex-wrap gap-1">
+                                                                                {lead.signals.slice(0, 2).map((sig) => <SignalBadge key={sig.id} type={sig.type} signalType={sig.signalType} value={sig.value} />)}
+                                                                                {lead.signals.length > 2 && <span className="text-xs text-[var(--text-muted)]">+{lead.signals.length - 2}</span>}
+                                                                            </div>
+                                                                        )}
+                                                                    </td>
+                                                                );
+                                                            case "messages":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70 ${textCls} text-[var(--text-secondary)] tabular-nums`}>
+                                                                        {lead._count.outreachMessages}
+                                                                    </td>
+                                                                );
+                                                            case "replies":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`}>
+                                                                        <span className={`${textCls} tabular-nums font-medium ${lead._count.replies > 0 ? "text-emerald-400" : "text-[var(--text-muted)]"}`}>
+                                                                            {lead._count.replies}
+                                                                        </span>
+                                                                    </td>
+                                                                );
+                                                            case "enrich":
+                                                                return (
+                                                                    <td key={c.id} className={`${cellPadding} border-b border-[var(--border)]/70`} onClick={(e) => e.stopPropagation()}>
+                                                                        <div className="flex items-center gap-2">
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleSingleEnrich(lead.id)}
+                                                                                disabled={enrichingIds.has(lead.id)}
+                                                                                className="inline-flex items-center justify-center p-1 rounded hover:bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-all disabled:opacity-50"
+                                                                                title="Run enrichment waterfall on this lead"
+                                                                            >
+                                                                                {enrichingIds.has(lead.id) ? (
+                                                                                    <svg className="animate-spin text-[var(--red-text)]" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3">
+                                                                                        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                                                                                    </svg>
+                                                                                ) : (
+                                                                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                                                                                        <line x1="12" y1="5" x2="12" y2="19" />
+                                                                                        <line x1="5" y1="12" x2="19" y2="12" />
+                                                                                    </svg>
+                                                                                )}
+                                                                            </button>
+                                                                            <span className="text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+                                                                                {lead.lastEnrichedAt ? new Date(lead.lastEnrichedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "Never"}
+                                                                            </span>
+                                                                        </div>
+                                                                    </td>
+                                                                );
+                                                            default:
+                                                                return null;
+                                                        }
+                                                    })}
+                                                    <td className={`${cellPadding} border-b border-[var(--border)]/70 text-center`}>
+                                                        <button
+                                                            type="button"
+                                                            onClick={(e) => {
+                                                                e.stopPropagation();
+                                                                setDetailLead(lead);
+                                                            }}
+                                                            aria-label={`Open details for ${identity.primaryName}`}
+                                                            className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors inline-flex items-center justify-center"
+                                                        >
+                                                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                                <polyline points="9 18 15 12 9 6" />
+                                                            </svg>
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            </Fragment>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                ) : hasActiveQuickFilters || debouncedSearch.trim() !== "" ? (
+                    <div className="flex flex-col items-center justify-center py-24 gap-3 text-center">
+                        <div className="w-12 h-12 rounded-full bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)]">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+                        </div>
+                        <div className="space-y-1">
+                            <p className="text-sm font-semibold text-[var(--text-primary)]">No matching leads</p>
+                            <p className="text-xs text-[var(--text-muted)]">No leads matched the active search or filter criteria.</p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                clearAllFilters();
+                                setSearch("");
+                                setDebouncedSearch("");
+                            }}
+                            className="inline-flex items-center gap-2 text-xs font-semibold px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-primary)] hover:bg-[var(--surface-3)] transition-all"
+                        >
+                            Clear filters
+                        </button>
+                    </div>
                 ) : (
                     <div className="flex flex-col items-center justify-center py-24 gap-4 text-center">
                         <div className="w-12 h-12 rounded-full bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center text-[var(--text-muted)]">
@@ -2124,14 +2358,85 @@ export function LeadsTab({ campaignId, campaign }: LeadsTabProps) {
             </div>
 
             <div className="flex items-center justify-between px-6 py-3 border-t border-[var(--border)] bg-[var(--navy-mid)] flex-shrink-0">
-                <span className="text-xs text-[var(--text-muted)]">Showing {leads.length} of {meta.total} leads</span>
-                <div className="flex items-center gap-1">
-                    <button disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-muted)] disabled:opacity-40 hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]">← Prev</button>
-                    {Array.from({ length: Math.min(meta.totalPages, 5) }, (_, i) => i + 1).map((p) => (
-                        <button key={p} onClick={() => setPage(p)} className={`px-3 py-1.5 text-xs rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)] ${p === page ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)] font-medium" : "border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)]"}`}>{p}</button>
-                    ))}
-                    <button disabled={page >= meta.totalPages} onClick={() => setPage((p) => p + 1)} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-secondary)] disabled:opacity-40 hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]">Next →</button>
-                </div>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                    {getPaginationRangeLabel(page, meta.limit || 20, leads.length, meta.total)}
+                </span>
+                        {meta.total > 0 && (
+                            <div className="flex items-center gap-1">
+                                <button
+                                    type="button"
+                                    disabled={page <= 1}
+                                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                                    className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-muted)] disabled:opacity-40 hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                                >
+                                    ← Prev
+                                </button>
+                                {pageWindow.length === 0 ? (
+                                    <button
+                                        type="button"
+                                        aria-current="page"
+                                        onClick={() => setPage(1)}
+                                        className="px-3 py-1.5 text-xs rounded-lg border bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                                    >
+                                        1
+                                    </button>
+                                ) : (
+                                    <>
+                                        {pageWindow[0] > 1 && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPage(1)}
+                                                    className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                                                >
+                                                    1
+                                                </button>
+                                                {pageWindow[0] > 2 && (
+                                                    <span className="px-1.5 text-xs text-[var(--text-muted)]" aria-hidden="true">…</span>
+                                                )}
+                                            </>
+                                        )}
+                                        {pageWindow.map((p) => (
+                                            <button
+                                                key={p}
+                                                type="button"
+                                                aria-current={p === page ? "page" : undefined}
+                                                onClick={() => setPage(p)}
+                                                className={`px-3 py-1.5 text-xs rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)] ${
+                                                    p === page
+                                                        ? "bg-[var(--red-glow)] text-[var(--red-text)] border-[var(--border-red)] font-semibold"
+                                                        : "border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)]"
+                                                }`}
+                                            >
+                                                {p}
+                                            </button>
+                                        ))}
+                                        {pageWindow[pageWindow.length - 1] < meta.totalPages && (
+                                            <>
+                                                {pageWindow[pageWindow.length - 1] < meta.totalPages - 1 && (
+                                                    <span className="px-1.5 text-xs text-[var(--text-muted)]" aria-hidden="true">…</span>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setPage(meta.totalPages)}
+                                                    className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                                                >
+                                                    {meta.totalPages}
+                                                </button>
+                                            </>
+                                        )}
+                                    </>
+                                )}
+                                <button
+                                    type="button"
+                                    disabled={page >= meta.totalPages}
+                                    onClick={() => setPage((p) => Math.min(meta.totalPages, p + 1))}
+                                    className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border)] text-[var(--text-secondary)] disabled:opacity-40 hover:bg-[var(--surface-2)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--red)]"
+                                >
+                                    Next →
+                                </button>
+                            </div>
+                        )}
             </div>
 
             {detailLead && (

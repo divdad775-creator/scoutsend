@@ -3,6 +3,7 @@
 import { useEffect, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
+import { toUserErrorFromResponse } from "@/lib/user-error";
 
 function UnsubscribeContent() {
   const searchParams = useSearchParams();
@@ -26,13 +27,16 @@ function UnsubscribeContent() {
           if (res.ok) {
             setStatus("success");
           } else {
-            const text = await res.text().catch(() => "Unsubscribe failed");
-            setErrorMsg(text);
+            const friendly = await toUserErrorFromResponse(
+              res,
+              "We couldn't verify this unsubscribe link. It may have expired — reply \"unsubscribe\" to the email and you'll be removed immediately."
+            );
+            setErrorMsg(friendly);
             setStatus("error");
           }
         })
         .catch(() => {
-          setErrorMsg("Network error. Please try again.");
+          setErrorMsg("Couldn't connect right now. Please check your internet connection and try again.");
           setStatus("error");
         });
     }

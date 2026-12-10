@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { ServerErrorBanner } from "../components/Servererrorbanner";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 type Status = "verifying" | "success" | "error" | "idle";
 
@@ -28,9 +29,8 @@ export function VerifyEmailForm() {
                     body: JSON.stringify({ token }),
                 });
 
-                const data = await res.json();
                 if (!res.ok) {
-                    setServerError(data.error ?? "Invalid or expired verification token.");
+                    setServerError(await toUserErrorFromResponse(res, "This verification link is invalid or has expired. Request a new one below."));
                     setStatus("error");
                     return;
                 }
@@ -39,8 +39,8 @@ export function VerifyEmailForm() {
                 setTimeout(() => {
                     router.push("/dashboard");
                 }, 1500);
-            } catch {
-                setServerError("Network error during verification.");
+            } catch (err) {
+                setServerError(toUserMessage(err, "Couldn't verify your email right now. Check your connection and try again."));
                 setStatus("error");
             }
         }
@@ -59,14 +59,14 @@ export function VerifyEmailForm() {
                 headers: { "Content-Type": "application/json" },
             });
 
-            const data = await res.json();
             if (!res.ok) {
-                setServerError(data.error ?? "Failed to resend verification email.");
+                setServerError(await toUserErrorFromResponse(res, "Couldn't resend the verification email right now. Please try again in a moment."));
             } else {
-                setResendMessage(data.message ?? "Verification email sent successfully! Please check your inbox.");
+                const data = await res.json().catch(() => ({}));
+                setResendMessage(data.message ?? "Verification email sent! Please check your inbox.");
             }
-        } catch {
-            setServerError("Network error. Please try again.");
+        } catch (err) {
+            setServerError(toUserMessage(err, "Couldn't connect right now. Check your internet connection and try again."));
         } finally {
             setIsResending(false);
         }

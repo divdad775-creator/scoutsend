@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 import type { Reply } from "@/app/api/src/lib/reply/replyTypes";
 import { INTENT_CONFIG } from "@/app/api/src/lib/reply/replyConfig";
@@ -75,63 +76,14 @@ function getErrorMessage(
     error: unknown,
     fallback: string,
 ): string {
-    if (error instanceof Error && error.message.trim()) {
-        return error.message;
-    }
-
-    if (
-        typeof error === "object" &&
-        error !== null &&
-        "message" in error &&
-        typeof error.message === "string" &&
-        error.message.trim()
-    ) {
-        return error.message;
-    }
-
-    return fallback;
+    return toUserMessage(error, fallback);
 }
 
 async function getResponseError(
     response: Response,
     fallback: string,
 ): Promise<string> {
-    try {
-        const contentType =
-            response.headers.get("content-type") ?? "";
-
-        if (contentType.includes("application/json")) {
-            const data = await response.json();
-
-            if (
-                data &&
-                typeof data === "object" &&
-                "message" in data &&
-                typeof data.message === "string"
-            ) {
-                return data.message;
-            }
-
-            if (
-                data &&
-                typeof data === "object" &&
-                "error" in data &&
-                typeof data.error === "string"
-            ) {
-                return data.error;
-            }
-        } else {
-            const text = await response.text();
-
-            if (text.trim()) {
-                return text.trim();
-            }
-        }
-    } catch {
-        // Fall back to the supplied message.
-    }
-
-    return fallback;
+    return toUserErrorFromResponse(response, fallback);
 }
 
 function AISignalsCard({
@@ -294,8 +246,8 @@ function OutreachThreadDrawer({
 
                         <span
                             className={`text - [9px] font - semibold px - 1.5 py - 0.5 rounded - full border leading - none ${message.isFollowUp
-                                    ? "bg-sky-400/10 border-sky-400/20 text-sky-400"
-                                    : "bg-[var(--red-glow)] border-[var(--border-red)] text-[var(--red-text)]"
+                                ? "bg-sky-400/10 border-sky-400/20 text-sky-400"
+                                : "bg-[var(--red-glow)] border-[var(--border-red)] text-[var(--red-text)]"
                                 } `}
                         >
                             {label}

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { formatDiscoveryRunIssue } from "@/lib/user-error";
 
 type DiscoveryRunStatus = "RUNNING" | "COMPLETED" | "FAILED" | "PARTIAL";
 type DiscoverySourceType =
@@ -231,11 +232,14 @@ export function DiscoveryRunsPanel({ campaignId }: DiscoveryRunsPanelProps) {
                                         {relativeTime(run.startedAt)}
                                         {run.query ? ` · ${run.query}` : ""}
                                     </p>
-                                    {run.errorMessage && run.status === "FAILED" && (
-                                        <p className="text-xs text-red-400 mt-1 truncate" title={run.errorMessage}>
-                                            {run.errorMessage}
-                                        </p>
-                                    )}
+                                    {run.errorMessage && run.status === "FAILED" && (() => {
+                                        const friendlyIssue = formatDiscoveryRunIssue(run.errorMessage);
+                                        return friendlyIssue ? (
+                                            <p className="text-xs text-red-400 mt-1 truncate" title={friendlyIssue}>
+                                                {friendlyIssue}
+                                            </p>
+                                        ) : null;
+                                    })()}
                                 </div>
 
                                 <div className="flex sm:items-center">

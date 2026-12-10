@@ -1,11 +1,14 @@
 "use client";
 
+import { sanitizeUserMessage } from "@/lib/user-error";
+
 interface ServerErrorBannerProps {
     message: string | null;
 }
 
 export function ServerErrorBanner({ message }: ServerErrorBannerProps) {
     if (!message) return null;
+    const readable = sanitizeUserMessage(message);
 
     return (
         <div
@@ -20,7 +23,7 @@ export function ServerErrorBanner({ message }: ServerErrorBannerProps) {
                 lineHeight: 1.5,
             }}
         >
-            {message}
+            {readable}
         </div>
     );
 }

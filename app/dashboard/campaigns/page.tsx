@@ -9,22 +9,23 @@ import type { CampaignStatus } from "../../components/dashboard/badges";
 import { CampaignWizard } from "../../components/campaigns/campaignWizard";
 import type { Campaign, SenderDomain } from "../../components/campaigns/campaignWizard";
 import { SenderRequiredModal } from "../../components/campaigns/SenderRequiredModal";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 
 
 type ActionState = "idle" | "loading" | "success" | "error";
 
 const FAILURE_CODE_LABELS: Record<string, string> = {
-    DNS_RECORD_MISSING: "DNS records missing",
-    CREDENTIALS_EXPIRED: "Mailbox credentials expired",
-    LINKEDIN_AUTH_FAILED: "LinkedIn session expired",
-    API_LIMIT_REACHED: "API rate limit hit",
-    NO_SENDER_CONFIGURED: "No sender configured",
-    COMPLIANCE_BLOCKED: "Compliance blocked",
-    PIPELINE_TIMEOUT: "Pipeline timed out",
-    NO_LEADS: "No leads in campaign",
-    NO_SEQUENCE: "No sequence steps",
-    UNKNOWN_ERROR: "Unexpected error",
+    DNS_RECORD_MISSING: "Domain DNS needs setup",
+    CREDENTIALS_EXPIRED: "Mailbox reconnect needed",
+    LINKEDIN_AUTH_FAILED: "LinkedIn reconnect needed",
+    API_LIMIT_REACHED: "High request volume — retry soon",
+    NO_SENDER_CONFIGURED: "Sender needed",
+    COMPLIANCE_BLOCKED: "Draft wording review needed",
+    PIPELINE_TIMEOUT: "Paused — ready to retry",
+    NO_LEADS: "Add leads to launch",
+    NO_SEQUENCE: "Add sequence steps",
+    UNKNOWN_ERROR: "Paused — ready to retry",
 };
 
 function failureLabelFromMessage(msg: string | null | undefined, explicitCode?: string | null): string | null {
@@ -108,14 +109,13 @@ function DeleteDialog({ campaign, onClose, onDeleted }: DeleteDialogProps) {
                 method: "DELETE",
             });
             if (!res.ok) {
-                const d = await res.json().catch(() => ({}));
-                throw new Error(d?.error ?? "Failed to delete");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't delete this campaign. Please try again."));
             }
             setStatus("success");
             onDeleted(campaign.id);
         } catch (err) {
             setStatus("error");
-            setError(err instanceof Error ? err.message : "Something went wrong");
+            setError(toUserMessage(err, "Couldn't delete this campaign. Please try again."));
         }
     }
 
@@ -214,13 +214,12 @@ function CampaignsPageInner() {
                 return;
             }
             if (!cRes.ok) {
-                const errData = await cRes.json().catch(() => ({}));
-                throw new Error(errData.error || `Failed to load campaigns (${cRes.status})`);
+                throw new Error(await toUserErrorFromResponse(cRes, "Couldn't load your campaigns right now."));
             }
             const cData = await cRes.json() as Campaign[];
             setCampaigns(cData);
-        } catch (err: any) {
-            setError(err.message || "Failed to load campaigns. Check your API connection.");
+        } catch (err: unknown) {
+            setError(toUserMessage(err, "Couldn't load your campaigns right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }
@@ -239,12 +238,10 @@ function CampaignsPageInner() {
                 return;
             }
             if (!cRes.ok) {
-                const errData = await cRes.json().catch(() => ({}));
-                throw new Error(errData.error || `Failed to load campaigns (${cRes.status})`);
+                throw new Error(await toUserErrorFromResponse(cRes, "Couldn't load your campaigns right now."));
             }
             if (!dRes.ok) {
-                const errData = await dRes.json().catch(() => ({}));
-                throw new Error(errData.error || `Failed to load sender domains (${dRes.status})`);
+                throw new Error(await toUserErrorFromResponse(dRes, "Couldn't load your sending domains right now."));
             }
             const [cData, dData] = await Promise.all([
                 cRes.json() as Promise<Campaign[]>,
@@ -252,8 +249,8 @@ function CampaignsPageInner() {
             ]);
             setCampaigns(cData);
             setDomains(dData.data ?? []);
-        } catch (err: any) {
-            setError(err.message || "Failed to load campaigns. Check your API connection.");
+        } catch (err: unknown) {
+            setError(toUserMessage(err, "Couldn't load your campaigns right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }
@@ -317,9 +314,11 @@ function CampaignsPageInner() {
                 method: "POST",
             });
             if (!res.ok) {
-                const d = await res.json().catch(() => ({}));
-                const errorMsg = d?.error ?? "Action failed";
-                setActionError((p) => ({ ...p, [campaignId]: errorMsg }));
+                const friendly = await toUserErrorFromResponse(
+                    res,
+                    `Couldn't ${action} this campaign right now. Please try again.`,
+                );
+                setActionError((p) => ({ ...p, [campaignId]: friendly }));
                 return;
             }
             await loadCampaigns();

@@ -439,7 +439,7 @@ export async function runCampaignHealthAgent(campaignId: string): Promise<void> 
 export async function runHealthCheckAllCampaigns(): Promise<void> {
     const campaigns = await prisma.campaign.findMany({
         where: {
-            status: { in: ["SENDING", "QUEUED", "COMPLETED"] as CampaignStatus[] },
+            status: { in: ["SENDING", "QUEUED", "COMPLETED", "PAUSED"] as CampaignStatus[] },
             deletedAt: null,
         },
         select: { id: true },

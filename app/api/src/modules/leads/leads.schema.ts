@@ -88,4 +88,17 @@ export const getLeadsQuerySchema = z.object({
   minScore: z.coerce.number().optional(),
   pipelineStage: z.string().optional(),
   emailStatus: z.string().optional(),
+  hasEmail: z
+    .string()
+    .optional()
+    .transform((v) => (v === "true" ? true : v === "false" ? false : undefined)),
+  scoreGt: z.coerce.number().optional(),
+  inSequence: z
+    .string()
+    .optional()
+    .transform((v) => (v === "true" ? true : v === "false" ? false : undefined)),
+  replied: z
+    .string()
+    .optional()
+    .transform((v) => (v === "true" ? true : v === "false" ? false : undefined)),
 });

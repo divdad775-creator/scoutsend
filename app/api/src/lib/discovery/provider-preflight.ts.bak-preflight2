@@ -1,0 +1,70 @@
+import { logger } from "../logger";
+import { resolveSerperApiKey } from "../prospect-discovery/shared";
+
+const PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * Returns a failure reason, or null when the provider is usable OR the probe
+ * was inconclusive (network error, 5xx). Inconclusive never blocks a launch.
+ */
+async function probeSerper(): Promise<string | null> {
+  const key = resolveSerperApiKey();
+  if (!key) return "Serper: no API key configured";
+  try {
+    const res = await fetch("https://google.serper.dev/search", {
+      method: "POST",
+      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ q: "test", num: 1 }),
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (res.ok) return null;
+    const body = await res.text().catch(() => "");
+    if (res.status === 400 && /credit/i.test(body)) return "Serper: not enough credits";
+    if (res.status === 401 || res.status === 402 || res.status === 403) {
+      return `Serper: key rejected (HTTP ${res.status})`;
+    }
+    logger.warn({ status: res.status }, "[preflight] Serper probe inconclusive");
+    return null;
+  } catch (err) {
+    logger.warn({ err }, "[preflight] Serper probe inconclusive");
+    return null;
+  }
+}
+
+async function probeGemini(): Promise<string | null> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return "Gemini: no API key configured";
+  try {
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+      { headers: { "x-goog-api-key": key }, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) },
+    );
+    if (res.ok) return null;
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      return `Gemini: key rejected (HTTP ${res.status})`;
+    }
+    logger.warn({ status: res.status }, "[preflight] Gemini probe inconclusive");
+    return null;
+  } catch (err) {
+    logger.warn({ err }, "[preflight] Gemini probe inconclusive");
+    return null;
+  }
+}
+
+/**
+ * Fails a launch before any paid pipeline step runs when a required provider is
+ * definitively unusable. Set PREFLIGHT_DISABLED=1 to bypass.
+ */
+export async function assertDiscoveryProvidersReady(campaignId: string): Promise<void> {
+  if (process.env.PREFLIGHT_DISABLED === "1") return;
+
+  const results = await Promise.all([probeSerper(), probeGemini()]);
+  const failures = results.filter((r): r is string => r !== null);
+  if (failures.length === 0) {
+    logger.info({ campaignId }, "[preflight] Providers ready");
+    return;
+  }
+
+  logger.error({ campaignId, failures }, "[preflight] Launch blocked before any pipeline spend");
+  throw new Error(`[preflight] ${failures.join("; ")}. Fix this before launching; no pipeline calls were spent.`);
+}

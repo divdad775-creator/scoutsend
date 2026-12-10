@@ -173,8 +173,19 @@ export async function applyCachedHarvestApiData(leadIds: string[]): Promise<void
     if (!lead.email && cached.email) {
       patch.email = cached.email;
       patch.emailSource = EMAIL_SOURCE.HARVESTAPI;
-      if (lead.emailStatus === EMAIL_STATUS.NOT_ATTEMPTED || lead.emailStatus === EMAIL_STATUS.NOT_FOUND) {
-        patch.emailStatus = EMAIL_STATUS.FOUND;
+      // Cached profile emails do not carry mailbox-verification proof; mark
+      // NOT_ATTEMPTED and explicitly unverified so enrichment verifies the mailbox.
+      if (
+        lead.emailStatus === EMAIL_STATUS.NOT_ATTEMPTED ||
+        lead.emailStatus === EMAIL_STATUS.NOT_FOUND
+      ) {
+        patch.emailStatus = EMAIL_STATUS.NOT_ATTEMPTED;
+        patch.emailVerified = false;
+        patch.emailValidationStatus = "UNKNOWN";
+        patch.emailVerifiedAddress = null;
+        patch.emailVerifiedAt = null;
+        patch.emailVerificationProvider = null;
+        patch.emailCatchAll = false;
       }
     }
     if (Object.keys(patch).length === 0) continue;

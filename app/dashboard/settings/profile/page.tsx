@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 interface UserProfile {
     id: string;
@@ -93,13 +94,13 @@ export default function ProfileSettingsPage() {
                     ...(lastName.trim() && { lastName: lastName.trim() }),
                 }),
             });
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't save your profile details."));
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data?.error ?? `Request failed (${res.status})`);
             setProfile((p) => p ? { ...p, firstName: data.firstName, lastName: data.lastName } : p);
             setProfileState("saved");
             setTimeout(() => setProfileState("idle"), 3000);
         } catch (err) {
-            setProfileError(err instanceof Error ? err.message : "Save failed");
+            setProfileError(toUserMessage(err, "Couldn't save your profile details. Please try again."));
             setProfileState("error");
             setTimeout(() => setProfileState("idle"), 4000);
         }
@@ -123,15 +124,14 @@ export default function ProfileSettingsPage() {
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({ currentPassword, newPassword }),
             });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data?.error ?? `Request failed (${res.status})`);
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't update your password. Check your current password and try again."));
             setCurrentPassword("");
             setNewPassword("");
             setConfirmPassword("");
             setPasswordState("saved");
             setTimeout(() => setPasswordState("idle"), 3000);
         } catch (err) {
-            setPasswordError(err instanceof Error ? err.message : "Save failed");
+            setPasswordError(toUserMessage(err, "Couldn't update your password. Please try again."));
             setPasswordState("error");
             setTimeout(() => setPasswordState("idle"), 4000);
         }

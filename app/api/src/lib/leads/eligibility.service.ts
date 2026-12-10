@@ -1,6 +1,10 @@
 import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { EmailStatus, LeadState } from "@prisma/client";
+import {
+  evaluateSendTimeEmailEligibility,
+  normalizeEmailCandidate,
+} from "../email-verification";
 
 export interface DeliveryDecision {
   allowed: boolean;
@@ -57,8 +61,9 @@ export async function evaluateDeliveryEligibility(params: {
   const checks: EligibilityCheck[] = [];
   const evaluatedAt = new Date();
 
-  if (!params.email || !EMAIL_REGEX.test(params.email)) {
-    checks.push({ name: "email_format", passed: false, detail: "Missing or invalid email" });
+  const normalizedInputEmail = normalizeEmailCandidate(params.email);
+  if (!normalizedInputEmail || !EMAIL_REGEX.test(normalizedInputEmail)) {
+    checks.push({ name: "email_format", passed: false, detail: "Missing, malformed, or masked email" });
     return {
       allowed: false,
       reason: "Missing or invalid recipient email",
@@ -75,6 +80,11 @@ export async function evaluateDeliveryEligibility(params: {
       leadState: true,
       emailStatus: true,
       emailCatchAll: true,
+      emailVerified: true,
+      emailVerifiedAddress: true,
+      emailVerifiedAt: true,
+      emailVerificationProvider: true,
+      emailValidationStatus: true,
       email: true,
       deletedAt: true,
       lastContactedAt: true,
@@ -174,19 +184,59 @@ export async function evaluateDeliveryEligibility(params: {
   }
   checks.push({ name: "campaign_status", passed: true });
 
-  if (campaign.catchAllPolicy === "SKIP" && lead.emailCatchAll) {
-    checks.push({ name: "catch_all_policy", passed: false });
+  const sendVerificationDecision = evaluateSendTimeEmailEligibility({
+    lead: {
+      email: lead.email ?? normalizedInputEmail,
+      emailVerified: lead.emailVerified,
+      emailVerifiedAddress: lead.emailVerifiedAddress,
+      emailVerifiedAt: lead.emailVerifiedAt,
+      emailVerificationProvider: lead.emailVerificationProvider,
+      emailValidationStatus: lead.emailValidationStatus,
+      emailCatchAll: lead.emailCatchAll,
+    },
+    catchAllPolicy: campaign.catchAllPolicy,
+    now: evaluatedAt,
+  });
+
+  if (!sendVerificationDecision.allowed) {
+    if (
+      sendVerificationDecision.reasonCode === "LEAD_EMAIL_CATCH_ALL_SKIPPED" ||
+      sendVerificationDecision.reasonCode === "LEAD_EMAIL_CATCH_ALL_HELD"
+    ) {
+      checks.push({
+        name: "catch_all_policy",
+        passed: false,
+        detail: sendVerificationDecision.reasonCode,
+      });
+      return {
+        allowed: false,
+        reason:
+          sendVerificationDecision.reasonCode === "LEAD_EMAIL_CATCH_ALL_HELD"
+            ? "Catch-all email held by campaign policy"
+            : "Catch-all email blocked by campaign policy",
+        policyVersion: ELIGIBILITY_POLICY_VERSION,
+        evaluatedAt,
+        checks,
+      };
+    }
+
+    checks.push({
+      name: "email_verification",
+      passed: false,
+      detail: sendVerificationDecision.reasonCode,
+    });
     return {
       allowed: false,
-      reason: "Catch-all email blocked by campaign policy",
+      reason: `Email verification failed closed: ${sendVerificationDecision.reasonCode}`,
       policyVersion: ELIGIBILITY_POLICY_VERSION,
       evaluatedAt,
       checks,
     };
   }
   checks.push({ name: "catch_all_policy", passed: true });
+  checks.push({ name: "email_verification", passed: true });
 
-  const canonicalEmail = canonicalRecipientEmail(params.email);
+  const canonicalEmail = canonicalRecipientEmail(normalizedInputEmail);
   const recipientDomain = canonicalEmail.split("@")[1] ?? "";
 
   const suppression = await prisma.suppression.findFirst({

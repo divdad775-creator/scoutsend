@@ -42,5 +42,8 @@ export function csrfMiddleware(req: Request, res: Response, next: NextFunction):
     return;
   }
 
-  res.status(403).json({ error: "CSRF check failed. Include X-CSRF-Protection: 1 header." });
+  res.status(403).json({
+    error: "Your page session is out of date. Please refresh the page and try again.",
+    code: "CSRF_INVALID",
+  });
 }

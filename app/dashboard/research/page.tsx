@@ -6,6 +6,7 @@ import { fetchResearchReport, openResearchStream, ResearchReport, triggerResearc
 import { apiFetch as authFetch, apiFetchJson, ApiError } from "@/lib/api-fetch";
 import { useToast } from "@/app/hooks/useToast";
 import { ToastRegion } from "@/app/components/dashboard/ToastRegion";
+import { humanizeSectionKey, toUserMessage } from "@/lib/user-error";
 
 
 
@@ -722,7 +723,7 @@ function DrawerResearchTab({ lead }: { lead: Lead }) {
                         break;
                     case "section_failed":
                         console.warn(`Research section "${event.data.section}" failed:`, event.data.message);
-                        addToast("error", `"${event.data.section}" section failed to load`);
+                        addToast("error", `Couldn't load ${humanizeSectionKey(event.data.section).toLowerCase()}.`);
                         break;
                     case "complete":
                         stopStreaming();
@@ -732,13 +733,20 @@ function DrawerResearchTab({ lead }: { lead: Lead }) {
                         break;
                     case "error":
                         stopStreaming();
-                        setError(event.data.message);
+                        setError(
+                            toUserMessage(
+                                event.data.message,
+                                "Couldn't complete research right now. Please try again in a moment.",
+                            ),
+                        );
                         break;
                 }
             });
         } catch (err) {
             stopStreaming();
-            setError(err instanceof Error ? err.message : "Failed to start research");
+            setError(
+                toUserMessage(err, "Couldn't start research right now. Please try again in a moment."),
+            );
         }
     }
 
@@ -1466,7 +1474,7 @@ export default function ResearchPage() {
             setLeads(data.data ?? []);
             setMeta(data.meta ?? { total: 0, page: 1, limit: 20, totalPages: 1 });
         } catch (err) {
-            setError(err instanceof ApiError ? err.message : "Failed to load leads");
+            setError(toUserMessage(err, "Couldn't load leads right now. Please try again."));
         } finally {
             setLoading(false);
         }

@@ -1,4 +1,5 @@
 import { RepliesResponse, RepliesTab, Reply, TabCounts } from "../src/lib/reply/replyTypes";
+import { toUserErrorFromResponse } from "@/lib/user-error";
 
 export type ApiErrorKind =
     | "RATE_LIMITED"
@@ -109,8 +110,7 @@ export async function patchReply(
         body: JSON.stringify(body),
     });
     if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody?.error ?? errBody?.message ?? "Failed to update reply.");
+        throw new Error(await toUserErrorFromResponse(res, "Couldn't update this reply right now. Please try again."));
     }
 }
 
@@ -119,8 +119,7 @@ export async function sendReplyDraft(
 ): Promise<{ success: true; externalId: string | undefined }> {
     const res = await fetch(`/api/replies/${id}/send-draft`, { method: "POST" });
     if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body?.error ?? body?.message ?? "Failed to send draft. Please try again.");
+        throw new Error(await toUserErrorFromResponse(res, "Couldn't send this reply right now. Please try again."));
     }
     return res.json();
 }

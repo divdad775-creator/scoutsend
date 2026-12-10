@@ -44,7 +44,7 @@ const GEMINI_RETRY_BASE_DELAY_MS = 500;
 const LEAD_TRANSACTION_CONCURRENCY = 5;
 const LEAD_TRANSACTION_TIMEOUT_MS = 15_000;
 
-interface SerperResult {
+export interface SerperResult {
     title: string;
     link: string;
     snippet: string;
@@ -183,7 +183,14 @@ function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function truncate(text: string, maxLength: number): string {
+export function truncate(
+    text: string | null | undefined,
+    maxLength: number,
+): string {
+    if (typeof text !== "string") {
+        return "";
+    }
+
     return text.length > maxLength
         ? `${text.slice(0, maxLength)}…`
         : text;
@@ -514,6 +521,38 @@ function resolveLeadDomain(
     return null;
 }
 
+export function normalizeOrganicResults(data: unknown): SerperResult[] {
+    if (typeof data !== "object" || data === null) {
+        return [];
+    }
+
+    const organic = (data as { organic?: unknown }).organic;
+    if (!Array.isArray(organic)) {
+        return [];
+    }
+
+    const normalized: SerperResult[] = [];
+    for (const item of organic) {
+        if (typeof item !== "object" || item === null) {
+            continue;
+        }
+
+        const record = item as Record<string, unknown>;
+        if (typeof record.link !== "string" || record.link.trim().length === 0) {
+            continue;
+        }
+
+        normalized.push({
+            ...record,
+            link: record.link,
+            title: typeof record.title === "string" ? record.title : "",
+            snippet: typeof record.snippet === "string" ? record.snippet : "",
+        });
+    }
+
+    return normalized;
+}
+
 async function serperSearch(
     query: string,
 ): Promise<{
@@ -560,14 +599,10 @@ async function serperSearch(
             );
 
             if (res.ok) {
-                const data = (await res.json()) as {
-                    organic?: SerperResult[];
-                };
+                const data: unknown = await res.json();
 
                 return {
-                    results: Array.isArray(data.organic)
-                        ? data.organic
-                        : [],
+                    results: normalizeOrganicResults(data),
                     failed: false,
                 };
             }
@@ -1979,6 +2014,10 @@ export async function runCommunityIntentAgent(
             err instanceof Error
                 ? err.message
                 : String(err);
+        const stack =
+            err instanceof Error
+                ? err.stack?.split("\n").slice(0, 6).join("\n")
+                : undefined;
 
         logger.error(
             {
@@ -2000,6 +2039,7 @@ export async function runCommunityIntentAgent(
                     {
                         skipReasons,
                         failedLeadWrites,
+                        stack,
                     } as unknown as Prisma.InputJsonValue,
             },
         });

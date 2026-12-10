@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -20,6 +21,9 @@ interface DeliverabilityStats {
   bounceRate: number;
   complaintCount: number;
   delivered: number;
+  confirmedDelivered?: number;
+  estimatedDelivered?: number;
+  deliveredLabel?: string;
   opens: number;
   clicked: number;
   bounces: number;
@@ -104,10 +108,18 @@ function DeliverabilityStatsPanel({ stats }: { stats: DeliverabilityStats }) {
     <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
       {[
         {
-          label: "Delivery Rate",
+          label:
+            (stats.estimatedDelivered ?? 0) > 0
+              ? stats.deliveredLabel ?? "Delivered (estimated)"
+              : "Delivery Rate",
           value: stats.emailsSent > 0 ? `${stats.deliveryRate.toFixed(1)}%` : "—",
           color: "text-emerald-400",
-          sub: stats.emailsSent > 0 ? `${stats.delivered} delivered` : "No emails sent yet",
+          sub:
+            stats.emailsSent > 0
+              ? (stats.estimatedDelivered ?? 0) > 0
+                ? `${stats.delivered} ${stats.deliveredLabel?.toLowerCase() ?? "delivered (estimated)"}`
+                : `${stats.delivered} delivered`
+              : "No emails sent yet",
         },
         {
           label: "Open Rate",
@@ -169,15 +181,15 @@ export function DeliverabilityTab({ campaignId }: DeliverabilityTabProps) {
           fetch(`/api/deliverability-events?campaignId=${campaignId}&limit=50`),
           fetch(`/api/deliverability-stats?campaignId=${campaignId}`),
         ]);
-        if (!eventsRes.ok) throw new Error(`Events fetch failed (${eventsRes.status})`);
-        if (!statsRes.ok) throw new Error(`Stats fetch failed (${statsRes.status})`);
+        if (!eventsRes.ok) throw new Error(await toUserErrorFromResponse(eventsRes, "Couldn't load deliverability activity right now."));
+        if (!statsRes.ok) throw new Error(await toUserErrorFromResponse(statsRes, "Couldn't load deliverability metrics right now."));
         const [eventsData, statsData] = await Promise.all([eventsRes.json(), statsRes.json()]);
         if (!cancelled) {
           setEvents(eventsData.data ?? []);
           setStats(statsData);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load deliverability data.");
+        if (!cancelled) setError(toUserMessage(err, "Couldn't load deliverability data right now. Please try again."));
       } finally {
         if (!cancelled) setLoading(false);
       }

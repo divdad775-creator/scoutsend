@@ -213,6 +213,11 @@ export async function extractLeadsFromSerperResults(params: {
                 weightedScore: computeWeightedScore(rawConfidence, source),
                 explanation: e.explanation,
                 source,
+                sourceUrl: sourceUrl || undefined,
+                evidenceSnippet:
+                    sourceIdx >= 0 && sourceIdx < results.length
+                        ? (results[sourceIdx]?.snippet ?? "").slice(0, 300) || undefined
+                        : undefined,
             };
         });
 }

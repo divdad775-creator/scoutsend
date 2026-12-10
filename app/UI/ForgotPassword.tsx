@@ -4,6 +4,7 @@ import { useState, useId } from "react";
 import Link from "next/link";
 import { InputField } from "../components/input";
 import { ServerErrorBanner } from "../components/Servererrorbanner";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 type Status = "idle" | "loading" | "sent";
 
@@ -37,15 +38,14 @@ export function ForgotPasswordForm() {
             // Always show the success state — never reveal whether an email
             // exists in the system (prevents user enumeration).
             if (!res.ok && res.status !== 404) {
-                const data = await res.json().catch(() => ({}));
-                setServerError(data.error ?? "Something went wrong. Please try again.");
+                setServerError(await toUserErrorFromResponse(res, "Couldn't send the reset email right now. Please try again in a moment."));
                 setStatus("idle");
                 return;
             }
 
             setStatus("sent");
-        } catch {
-            setServerError("Network error. Please check your connection.");
+        } catch (err) {
+            setServerError(toUserMessage(err, "Couldn't connect right now. Check your internet connection and try again."));
             setStatus("idle");
         }
     }

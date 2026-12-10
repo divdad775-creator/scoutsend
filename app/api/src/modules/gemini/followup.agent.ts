@@ -15,6 +15,10 @@ import {
 } from "../../lib/leads/lead-journey.service";
 import { CROSS_SYSTEM_SEND_COORDINATION_GUARD_HOURS } from "../../lib/constants";
 import { sanitizePlaceholderTokens } from "./generate.agent";
+import {
+    evaluateEmailGenerationEligibility,
+    unknownSendWhereClauses,
+} from "../../lib/email-verification";
 
 type FollowUpStrategy =
     | "subject_rework"
@@ -77,6 +81,74 @@ const BLOCKED_EMAIL_STATUSES = [
     EmailStatus.BOUNCED,
     EmailStatus.SUPPRESSED,
 ];
+
+export function buildFollowUpCandidateLeadWhere(params: {
+    campaignId: string;
+    catchAllPolicy: string | null | undefined;
+    crossSystemGuardCutoff: Date;
+}): Prisma.LeadWhereInput {
+    const { campaignId, catchAllPolicy, crossSystemGuardCutoff } = params;
+    return {
+        campaignId,
+        deletedAt: null,
+        OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
+        emailStatus: "FOUND",
+        AND: [
+            {
+                OR:
+                    catchAllPolicy === "SEND"
+                        ? [
+                              { emailVerified: true, emailValidationStatus: "VALID" },
+                              { emailValidationStatus: "CATCH_ALL" },
+                              { emailCatchAll: true },
+                              ...unknownSendWhereClauses(),
+                          ]
+                        : [
+                              {
+                                  emailVerified: true,
+                                  emailValidationStatus: "VALID",
+                                  emailCatchAll: false,
+                              },
+                              ...unknownSendWhereClauses(),
+                          ],
+            },
+        ],
+        leadState: {
+            notIn: [...FOLLOWUP_TERMINAL_LEAD_STATES],
+        },
+        replies: {
+            none: {
+                intent: { not: "OUT_OF_OFFICE" },
+            },
+        },
+        outreachMessages: {
+            none: {
+                isFollowUp: true,
+                deliveryState: {
+                    in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"],
+                },
+            },
+        },
+        stepStatuses: {
+            none: {
+                step: { channel: "EMAIL" },
+                OR: [
+                    {
+                        status: {
+                            in: ["SCHEDULED", "EXECUTING"],
+                        },
+                    },
+                    {
+                        status: "DONE",
+                        executedAt: {
+                            gte: crossSystemGuardCutoff,
+                        },
+                    },
+                ],
+            },
+        },
+    };
+}
 
 function computeStep1DelayDays(
     sentAt: Date,
@@ -590,47 +662,11 @@ export async function runFollowUpAgent(
             select: { email: true, domain: true },
         }),
         prisma.lead.findMany({
-            where: {
+            where: buildFollowUpCandidateLeadWhere({
                 campaignId,
-                deletedAt: null,
-                OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
-                emailStatus: { notIn: BLOCKED_EMAIL_STATUSES },
-                ...(campaign.catchAllPolicy === "SKIP" && { emailCatchAll: false }),
-                leadState: {
-                    notIn: [...FOLLOWUP_TERMINAL_LEAD_STATES],
-                },
-                replies: {
-                    none: {
-                        intent: { not: "OUT_OF_OFFICE" },
-                    },
-                },
-                outreachMessages: {
-                    none: {
-                        isFollowUp: true,
-                        deliveryState: {
-                            in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"],
-                        },
-                    },
-                },
-                stepStatuses: {
-                    none: {
-                        step: { channel: "EMAIL" },
-                        OR: [
-                            {
-                                status: {
-                                    in: ["SCHEDULED", "EXECUTING"],
-                                },
-                            },
-                            {
-                                status: "DONE",
-                                executedAt: {
-                                    gte: crossSystemGuardCutoff,
-                                },
-                            },
-                        ],
-                    },
-                },
-            },
+                catchAllPolicy: campaign.catchAllPolicy,
+                crossSystemGuardCutoff,
+            }),
             include: {
                 outreachMessages: {
                     where: {
@@ -679,11 +715,20 @@ export async function runFollowUpAgent(
     const leads = candidateLeads.filter((lead) => {
         const email = lead.email?.toLowerCase() ?? "";
         const domain = email.includes("@") ? email.split("@")[1] : "";
-        return (
-            email.includes("@") &&
-            !suppressedEmails.has(email) &&
-            !(domain && suppressedDomains.has(domain))
-        );
+        if (
+            !email.includes("@") ||
+            suppressedEmails.has(email) ||
+            (domain && suppressedDomains.has(domain))
+        ) {
+            return false;
+        }
+
+        return evaluateEmailGenerationEligibility({
+            lead,
+            isLinkedInCampaign: false,
+            catchAllPolicy: campaign.catchAllPolicy,
+            now,
+        }).allowed;
     });
 
     if (leads.length === 0) {

@@ -8,6 +8,7 @@ import { fetchMailboxes, updateMailbox, resetMailboxDailyCount } from "@/app/api
 import { MailboxCard } from "@/app/components/mailboxes/MailboxCard";
 import { AddMailboxSheet } from "@/app/components/mailboxes/AddMailboxSheet";
 import { MailboxDetailPanel } from "@/app/components/mailboxes/MailboxDetailPanel";
+import { toUserMessage } from "@/lib/user-error";
 
 type HealthFilter = "ALL" | DomainHealth;
 type ProviderFilter = "ALL" | "GMAIL" | "OUTLOOK" | "SMTP";
@@ -72,8 +73,8 @@ export default function MailboxesPage() {
             const provider = providerFilter === "ALL" ? undefined : providerFilter;
             const res = await fetchMailboxes(1, 100, { health, providerType: provider });
             setMailboxes(res.data);
-        } catch {
-            setError("Failed to load sender mailboxes. Check your API connection.");
+        } catch (e) {
+            setError(toUserMessage(e, "Couldn't load your sending mailboxes right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }

@@ -3,6 +3,7 @@
 import { SenderDomain } from "@/app/api/src/lib/domains/domain.type";
 import { createDomain } from "@/app/api/src/lib/domains/domainApi";
 import { useState, useEffect, useRef } from "react";
+import { toUserMessage } from "@/lib/user-error";
 
 
 interface AddDomainSheetProps {
@@ -93,7 +94,7 @@ export function AddDomainSheet({ open, onClose, onCreated }: AddDomainSheetProps
             });
             onCreated(domain as SenderDomain);
         } catch (err) {
-            setServerError(err instanceof Error ? err.message : "Something went wrong");
+            setServerError(toUserMessage(err, "Couldn't add this domain right now. Please check the domain name and try again."));
         } finally {
             setSubmitting(false);
         }

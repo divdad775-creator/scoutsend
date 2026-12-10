@@ -1,4 +1,5 @@
 import { CreateDomainPayload, DnsVerifyResult, DomainsResponse, SenderDomainDetail, UpdateDomainPayload } from "./domain.type";
+import { toUserErrorFromResponse } from "@/lib/user-error";
 
 export async function fetchDomains(
     page = 1,
@@ -9,8 +10,7 @@ export async function fetchDomains(
     if (health) params.set("health", health);
     const res = await fetch(`/api/sender-domains?${params}`);
     if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw Object.assign(new Error(err?.error ?? `Server error ${res.status}`), { status: res.status });
+        throw Object.assign(new Error(await toUserErrorFromResponse(res, "Couldn't load sending domains right now.")), { status: res.status });
     }
     return res.json();
 }
@@ -18,8 +18,7 @@ export async function fetchDomains(
 export async function fetchDomainById(id: string): Promise<SenderDomainDetail> {
     const res = await fetch(`/api/sender-domains/${id}`);
     if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw Object.assign(new Error(err?.error ?? `Server error ${res.status}`), { status: res.status });
+        throw Object.assign(new Error(await toUserErrorFromResponse(res, "Couldn't load domain details right now.")), { status: res.status });
     }
     return res.json();
 }
@@ -30,9 +29,8 @@ export async function createDomain(payload: CreateDomainPayload): Promise<Sender
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data?.error ?? "Failed to create domain");
-    return data;
+    if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't add this domain right now."));
+    return res.json();
 }
 
 export async function updateDomain(
@@ -44,16 +42,14 @@ export async function updateDomain(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data?.error ?? "Failed to update domain");
-    return data;
+    if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't save domain settings right now."));
+    return res.json();
 }
 
 export async function deleteDomain(id: string): Promise<void> {
     const res = await fetch(`/api/sender-domains/${id}`, { method: "DELETE" });
     if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data?.error ?? "Failed to delete domain");
+        throw new Error(await toUserErrorFromResponse(res, "Couldn't remove this domain right now."));
     }
 }
 
@@ -62,9 +58,8 @@ export async function resetDailyCount(id: string): Promise<SenderDomainDetail> {
         method: "POST",
         headers: { "Content-Type": "application/json" },
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data?.error ?? "Failed to reset count");
-    return data;
+    if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't reset today's send count right now."));
+    return res.json();
 }
 
 export async function verifyDomainDns(id: string): Promise<DnsVerifyResult> {
@@ -72,7 +67,6 @@ export async function verifyDomainDns(id: string): Promise<DnsVerifyResult> {
         method: "POST",
         headers: { "Content-Type": "application/json" },
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data?.error ?? "DNS verification failed");
-    return data;
+    if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't check DNS records right now."));
+    return res.json();
 }

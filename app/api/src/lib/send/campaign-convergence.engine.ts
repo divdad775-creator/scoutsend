@@ -17,6 +17,7 @@
 
 import { prisma } from "../prisma";
 import { logger } from "../logger";
+import { isRoleAddress, isUnknownSendEnabled } from "../email-verification";
 
 export interface ChildStateCounts {
   accepted: number;
@@ -158,6 +159,7 @@ async function runSingleConvergenceEvaluation(
           id: true,
           email: true,
           emailStatus: true,
+          emailValidationStatus: true,
           emailCatchAll: true,
           leadState: true,
           recommendedAction: true,
@@ -220,7 +222,10 @@ async function runSingleConvergenceEvaluation(
         lead.recommendedAction === "DISQUALIFY" ||
         (lead.leadState ? terminalNonSendableLeadStates.has(lead.leadState) : false) ||
         (lead.emailStatus ? nonSendableEmailStatuses.has(lead.emailStatus) : false) ||
-        (campaign.catchAllPolicy === "SKIP" && lead.emailCatchAll);
+        (campaign.catchAllPolicy === "SKIP" && lead.emailCatchAll) ||
+        (isUnknownSendEnabled() &&
+          lead.emailValidationStatus === "UNKNOWN" &&
+          isRoleAddress(lead.email));
       if (hasValidEmail && !isNonSendable) {
         scheduledLeadIds.add(lead.id);
       }

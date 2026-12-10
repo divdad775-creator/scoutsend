@@ -36,6 +36,7 @@ const campaignBase = z.object({
   qualificationThreshold: z.number().min(0).max(1).optional(),
   senderDomainId: z.string().optional().nullable(),
   senderMailboxId: z.string().optional().nullable(),
+  senderMailboxIds: z.array(z.string().min(1)).max(10).optional(),
   linkedInAccountId: z.string().optional().nullable(),
   enrichmentData: z.any().optional().nullable(),
   followUpDelayDays: z.number().int().min(1).max(30).optional(),

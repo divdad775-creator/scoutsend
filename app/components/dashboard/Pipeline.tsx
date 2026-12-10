@@ -133,6 +133,8 @@ interface PipelineStats {
     emailsQueued: number;
     emailsSent: number;
     emailsDelivered: number;
+    emailsEstimatedDelivered?: number;
+    emailsDeliveredLabel?: string;
     emailsOpened: number;
     emailsReplied: number;
     emailsBounced: number;
@@ -153,7 +155,14 @@ function buildFunnel(stats: PipelineStats) {
         { label: "Pending", value: stats.messagesPending, total: null, color: "bg-amber-400" },
         { label: "Queued", value: stats.emailsQueued, total: stats.messagesApproved, color: "bg-[var(--red)]" },
         { label: "Sent", value: stats.emailsSent, total: stats.leadsTotal, color: "bg-[var(--red)]" },
-        { label: "Delivered", value: stats.emailsDelivered, total: stats.emailsSent, color: "bg-emerald-400" },
+        {
+            label:
+                stats.emailsDeliveredLabel ??
+                ((stats.emailsEstimatedDelivered ?? 0) > 0 ? "Delivered (estimated)" : "Delivered"),
+            value: stats.emailsDelivered,
+            total: stats.emailsSent,
+            color: "bg-emerald-400",
+        },
         { label: "Opened", value: stats.emailsOpened, total: stats.emailsDelivered, color: "bg-sky-400" },
         { label: "Replied", value: stats.emailsReplied, total: stats.emailsOpened, color: "bg-violet-400" },
         { label: "Bounced", value: stats.emailsBounced, total: stats.emailsSent, color: "bg-red-500" },

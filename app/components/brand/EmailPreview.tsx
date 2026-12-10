@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { brandApi } from "@/app/api/brand/brand.api";
+import { toUserMessage } from "@/lib/user-error";
 
 interface EmailPreviewProps {
     previewKey: number;
@@ -22,7 +23,7 @@ export function EmailPreview({ previewKey, configured }: EmailPreviewProps) {
         brandApi
             .getPreviewHtml()
             .then((h) => setHtml(h))
-            .catch((e) => setError(e.message))
+            .catch((e) => setError(toUserMessage(e, "Couldn't load the email preview right now.")))
             .finally(() => setLoading(false));
     }, [previewKey, configured]);
 
@@ -33,7 +34,7 @@ export function EmailPreview({ previewKey, configured }: EmailPreviewProps) {
         brandApi
             .getPreviewHtml()
             .then((h) => setHtml(h))
-            .catch((e) => setError(e.message))
+            .catch((e) => setError(toUserMessage(e, "Couldn't refresh the email preview right now.")))
             .finally(() => setLoading(false));
     };
 

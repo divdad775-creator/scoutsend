@@ -3,7 +3,9 @@ import { after, describe, it } from "node:test";
 import {
   buildClickTrackingUrl,
   buildOpenTrackingPixelUrl,
+  generateUnsubscribeToken,
   isPublicEmailUrl,
+  verifyUnsubscribeToken,
 } from "./emailTracking";
 import {
   DEFAULT_BRAND,
@@ -190,6 +192,39 @@ describe("email deliverability guards & DSN parsing", () => {
       ),
     );
     assert.ok(postfixEvidence.recipientEmails.includes("matt.doong@electric.ai"));
+  });
+
+  it("verifyUnsubscribeToken validates HMAC roundtrip and wrapLinks skips /webhooks/unsubscribe URLs", () => {
+    process.env.APP_URL = "https://mailer.example.com";
+    process.env.WEBHOOK_SECRET = "test-secret";
+
+    const tok = generateUnsubscribeToken("msg_unsub_1");
+    assert.strictEqual(verifyUnsubscribeToken("msg_unsub_1", tok), true);
+    assert.strictEqual(verifyUnsubscribeToken("msg_unsub_2", tok), false);
+    assert.strictEqual(verifyUnsubscribeToken("msg_unsub_1", tok.slice(0, -1) + "0"), false);
+    assert.strictEqual(verifyUnsubscribeToken("", tok), false);
+
+    const rendered = renderEmailTemplate(
+      DEFAULT_BRAND,
+      {
+        subject: "Hi",
+        greeting: "",
+        opening: "",
+        body: "Body text.",
+        ctaText: "Visit",
+        ctaUrl: "https://loom.com/demo",
+        closing: "",
+        messageId: "msg_unsub_1",
+      },
+      { style: "BRANDED", enableClickTracking: true },
+    );
+
+    assert.ok(rendered.html.includes(`/webhooks/unsubscribe/${tok}?mid=msg_unsub_1`));
+    assert.strictEqual(
+      /\/webhook\/track\/click\/[^"']*unsubscribe/i.test(rendered.html),
+      false,
+    );
+    assert.ok(rendered.html.includes("/webhook/track/click/"));
   });
 });
 

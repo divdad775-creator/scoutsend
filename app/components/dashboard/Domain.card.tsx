@@ -123,7 +123,7 @@ export function DomainCard({
                         className="text-[var(--text-secondary)]"
                         aria-label={`Bounce rate ${bounceRate.toFixed(1)} percent`}
                     >
-                        {bounceRate.toFixed(1)}%
+                        {(bounceRate * 100).toFixed(1)}%
                     </span>
                 </p>
             </div>

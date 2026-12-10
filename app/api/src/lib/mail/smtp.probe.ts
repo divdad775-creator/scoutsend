@@ -163,6 +163,15 @@ function isRetryableEhloFailure(code: number): boolean {
   return code === 500 || code === 502;
 }
 
+/**
+ * Before RCPT TO is evaluated, the server has never inspected the recipient
+ * address, so a 5xx response means policy/sender/HELO rejection ("unknown"),
+ * never a nonexistent mailbox ("invalid").
+ */
+function classifyPreRcptFailure(code: number): SmtpResultStatus {
+  return code >= 400 && code < 500 ? "retry" : "unknown";
+}
+
 function validateResponseBlock(lines: string[]): { code: number; error?: string } {
   if (lines.length === 0) return { code: 0, error: "empty SMTP response block" };
 
@@ -185,6 +194,15 @@ function validateResponseBlock(lines: string[]): { code: number; error?: string 
   }
 
   return { code };
+}
+
+function formatResponseMessage(lines: string[], code: number): string {
+  if (lines.length === 1) return lines[0];
+  const body = lines
+    .map((line) => line.slice(4).trim())
+    .filter(Boolean)
+    .join(" ");
+  return body ? `${code} ${body}` : `${code}`;
 }
 
 export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
@@ -334,7 +352,16 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
     }
 
     const onTimeout = () => finish(null, `timeout at ${stage}`, stage, "retry");
-    const onError = (err: Error) => finish(null, err.message, stage, "retry");
+    const onError = (err: Error) =>
+      finish(
+        null,
+        err.message ||
+          (err as NodeJS.ErrnoException).code ||
+          (err as { errors?: Error[] }).errors?.[0]?.message ||
+          "socket error",
+        stage,
+        "retry",
+      );
 
     const send = (line: string) => {
       if (settled || activeSocket.destroyed) return;
@@ -416,12 +443,12 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
       }
 
       const code = validation.code;
-      const last = lines[lines.length - 1];
+      const message = formatResponseMessage(lines, code);
 
       switch (stage) {
         case "connect": {
-          banner = last;
-          providerHint = detectProvider(last);
+          banner = message;
+          providerHint = detectProvider(message);
           timings.bannerMs = elapsedSinceCheckpoint();
 
           if (code === 220) {
@@ -429,7 +456,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
             resetCheckpoint();
             send(`EHLO ${opts.ehloDomain}`);
           } else {
-            finish(code, last, "banner", classifySmtpResponse(code).status);
+            finish(code, message, "banner", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -453,7 +480,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
             resetCheckpoint();
             send(`HELO ${opts.ehloDomain}`);
           } else {
-            finish(code, last, "ehlo", classifySmtpResponse(code).status);
+            finish(code, message, "ehlo", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -463,7 +490,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
             timings.ehloMs = elapsedSinceCheckpoint();
             sendMailFrom();
           } else {
-            finish(code, last, "helo", classifySmtpResponse(code).status);
+            finish(code, message, "helo", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -475,8 +502,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
           } else if (allowPlaintextFallback) {
             sendMailFrom();
           } else {
-            const verdict = classifySmtpResponse(code);
-            finish(code, last, "starttls", verdict.status);
+            finish(code, message, "starttls", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -486,7 +512,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
             capabilities = parseCapabilities(lines);
             sendMailFrom();
           } else {
-            finish(code, last, "ehlo_secure", classifySmtpResponse(code).status);
+            finish(code, message, "ehlo_secure", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -498,7 +524,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
             resetCheckpoint();
             send(`RCPT TO:<${opts.rcptTo}>`);
           } else {
-            finish(code, last, "mail_from", classifySmtpResponse(code).status);
+            finish(code, message, "mail_from", classifyPreRcptFailure(code));
           }
           return;
         }
@@ -508,7 +534,7 @@ export function probeRcpt(opts: SmtpProbeOptions): Promise<SmtpProbeResult> {
           const verdict = classifySmtpResponse(code);
 
           stage = "quit";
-          finishAndCloseGracefully(code, last, verdict.status);
+          finishAndCloseGracefully(code, message, verdict.status);
           return;
         }
 

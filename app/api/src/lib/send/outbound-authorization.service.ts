@@ -9,7 +9,10 @@
  */
 
 import { prisma } from "../prisma";
-import { hasFreshEmailVerificationProof, normalizeEmailCandidate } from "../email-verification";
+import {
+  evaluateSendTimeEmailEligibility,
+  normalizeEmailCandidate,
+} from "../email-verification";
 import { logger } from "../logger";
 import { transitionState } from "../state/transition-state";
 import type { TransitionAuthority } from "../state/transition-state";
@@ -322,6 +325,8 @@ export async function authorizeAndCreateSendIntent(
 
       let targetDeliveryState: string;
       let targetVersion: number;
+      let existingMessageEnrichmentData: Record<string, unknown> = {};
+      let authorizedUnderUnknownPolicy = false;
 
       if (targetType === "OUTREACH_MESSAGE") {
         await tx.$queryRaw`
@@ -339,6 +344,7 @@ export async function authorizeAndCreateSendIntent(
             isFollowUp: true,
             followUpStep: true,
             payloadHash: true,
+            enrichmentData: true,
             version: true,
             lead: {
               select: {
@@ -438,6 +444,12 @@ export async function authorizeAndCreateSendIntent(
 
         targetDeliveryState = msg.deliveryState;
         targetVersion = msg.version;
+        existingMessageEnrichmentData =
+          typeof msg.enrichmentData === "object" &&
+          msg.enrichmentData !== null &&
+          !Array.isArray(msg.enrichmentData)
+            ? { ...(msg.enrichmentData as Record<string, unknown>) }
+            : {};
       } else {
         await tx.$queryRaw`
           SELECT "id" FROM "Reply" WHERE "id" = ${replyId} FOR UPDATE
@@ -584,31 +596,26 @@ export async function authorizeAndCreateSendIntent(
           throw new Error("LEAD_EMAIL_INVALID");
         }
 
-        const isCatchAll =
-          leadRecord.emailCatchAll || leadRecord.emailValidationStatus === "CATCH_ALL";
-
-        if (isCatchAll) {
-          if (campaignRecord.catchAllPolicy !== "SEND") {
-            throw new Error(
-              campaignRecord.catchAllPolicy === "HOLD"
-                ? "LEAD_EMAIL_CATCH_ALL_HELD"
-                : "LEAD_EMAIL_CATCH_ALL_SKIPPED",
-            );
-          }
-        } else {
-          const hasFreshProof = hasFreshEmailVerificationProof({
+        const sendEligibility = evaluateSendTimeEmailEligibility({
+          lead: {
             email: normalizedOutboundEmail,
             emailVerified: leadRecord.emailVerified === true,
             emailVerifiedAddress: leadRecord.emailVerifiedAddress ?? null,
             emailVerifiedAt: leadRecord.emailVerifiedAt ?? null,
-            emailVerificationProvider: leadRecord.emailVerificationProvider ?? null,
-            emailValidationStatus: leadRecord.emailValidationStatus ?? "UNKNOWN",
-          });
+            emailVerificationProvider:
+              leadRecord.emailVerificationProvider ?? null,
+            emailValidationStatus:
+              leadRecord.emailValidationStatus ?? "UNKNOWN",
+            emailCatchAll: leadRecord.emailCatchAll,
+          },
+          catchAllPolicy: campaignRecord.catchAllPolicy,
+        });
 
-          if (!hasFreshProof) {
-            throw new Error("LEAD_EMAIL_VERIFICATION_REQUIRED");
-          }
+        if (!sendEligibility.allowed) {
+          throw new Error(sendEligibility.reasonCode);
         }
+        authorizedUnderUnknownPolicy =
+          sendEligibility.reasonCode === "ALLOWED_UNVERIFIED_UNKNOWN";
       } else if (REPLY_BLOCKED_LEAD_STATES.has(leadRecord.leadState)) {
         throw new Error(`LEAD_INELIGIBLE: Lead is in state ${leadRecord.leadState}`);
       }
@@ -793,6 +800,19 @@ export async function authorizeAndCreateSendIntent(
 
       if (!targetTransition.success) {
         throw new Error(`${targetModel.toUpperCase()}_TRANSITION_FAILED: ${targetTransition.reason}`);
+      }
+
+      if (targetType === "OUTREACH_MESSAGE" && authorizedUnderUnknownPolicy) {
+        await tx.outreachMessage.update({
+          where: { id: outreachMessageId! },
+          data: {
+            enrichmentData: {
+              ...existingMessageEnrichmentData,
+              sentUnderUnknownPolicy: true,
+            } as Prisma.InputJsonValue,
+          },
+          select: { id: true },
+        });
       }
 
       if (

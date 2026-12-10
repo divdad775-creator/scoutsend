@@ -24,6 +24,7 @@ import { populateTechSignals } from "../discoveryLib/builtWith";
 import { extractDomain } from "../../../lib/company/company.upsert";
 import { mostRecentLocalMidnightUtc } from "../../../lib/daily-quota";
 import { sendQueue, realtimeQueue, linkedinQueue, maintenanceQueue, leadResearchQueue, emailGenerationQueue } from "../campaign.queue";
+import { runVerifyExistingLeads } from "./verify-existing-leads";
 import { syncLeadToCrm } from "../../crm/crm-sync.service";
 
 import { triggerAutoIcpRefinement } from "../icp.refinementAgent";
@@ -42,6 +43,7 @@ import {
 } from "../../../lib/send/send-outcome.handler";
 import { sweepFailedProposalPersistences } from "../../outreach/generate-message.execution";
 import { enqueueEnrichmentBatches } from "../email-enrichment.queue";
+import { requeueStaleVerifications } from "../email-enrichment.agent";
 
 const policy = QUEUE_POLICY.maintenance;
 
@@ -388,6 +390,12 @@ async function processJob(job: import("bullmq").Job) {
         }
       }
       return { checked: activeCampaigns.length, topUpQueued };
+    }
+
+    case "verify-existing-leads": {
+      const result = await runVerifyExistingLeads();
+      log.info(result, "[maintenance.worker] verify-existing-leads complete");
+      return result;
     }
 
     case "top-up-leads": {
@@ -1260,6 +1268,56 @@ async function processJob(job: import("bullmq").Job) {
         "[maintenance.worker] retry-not-found-enrichment complete",
       );
       return { checked: campaignIds.length, requeued: totalRequeued };
+    }
+
+    case "reset-stale-pending-enrichment": {
+      const staleCutoff = new Date(Date.now() - 30 * 60 * 1000);
+
+      const staleLeads = await prisma.lead.findMany({
+        where: {
+          deletedAt: null,
+          emailStatus: "PENDING",
+          updatedAt: { lt: staleCutoff },
+        },
+        select: { id: true, campaignId: true },
+        take: 500,
+      });
+
+      if (staleLeads.length === 0) return { reset: 0 };
+
+      const idsByCampaign = new Map<string, string[]>();
+      for (const lead of staleLeads) {
+        const ids = idsByCampaign.get(lead.campaignId) ?? [];
+        ids.push(lead.id);
+        idsByCampaign.set(lead.campaignId, ids);
+      }
+
+      let totalReset = 0;
+      for (const [campaignId, leadIds] of idsByCampaign) {
+        const result = await prisma.lead.updateMany({
+          where: {
+            id: { in: leadIds },
+            emailStatus: "PENDING",
+            updatedAt: { lt: staleCutoff },
+          },
+          data: { emailStatus: "NOT_ATTEMPTED" },
+        });
+        if (result.count === 0) continue;
+        await enqueueEnrichmentBatches(leadIds, campaignId);
+        totalReset += result.count;
+        log.warn(
+          { campaignId, count: result.count },
+          "[maintenance.worker] reset-stale-pending-enrichment: released orphaned PENDING leads",
+        );
+      }
+
+      return { reset: totalReset };
+    }
+
+    case "requeue-stale-verification": {
+      const queued = await requeueStaleVerifications();
+      log.info({ queued }, "[maintenance.worker] requeue-stale-verification complete");
+      return { queued };
     }
 
     default:

@@ -3,6 +3,10 @@ import { Prisma, DeliveryState } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { transitionState } from "../../lib/state/transition-state";
 import {
+  countCampaignEstimatedDelivered,
+  formatDeliveredLabel,
+} from "../../lib/message/estimated-delivery";
+import {
   DELIVERABILITY_EVENT_TYPES,
   DOMAIN_HEALTH_THRESHOLDS,
   DeliverabilityEventType,
@@ -448,7 +452,8 @@ export async function getCampaignDeliverabilityStats(campaignId: string, userId:
   });
   if (!campaign) return null;
 
-  const [stateGroups, complaintCount, clickedCount] = await Promise.all([
+  const now = new Date();
+  const [stateGroups, complaintCount, clickedCount, estimatedDelivered] = await Promise.all([
     prisma.outreachMessage.groupBy({
       by: ["deliveryState"],
       where: {
@@ -470,18 +475,23 @@ export async function getCampaignDeliverabilityStats(campaignId: string, userId:
         clicks: { gt: 0 },
       },
     }),
+    countCampaignEstimatedDelivered(prisma, campaignId, now),
   ]);
 
   const d = new Map(stateGroups.map((r) => [r.deliveryState as string, r._count.id]));
 
   const bounces = d.get("BOUNCED") ?? 0;
-  const delivered = (d.get("DELIVERED") ?? 0) + (d.get("OPENED") ?? 0) + (d.get("REPLIED") ?? 0);
+  const confirmedDelivered = (d.get("DELIVERED") ?? 0) + (d.get("OPENED") ?? 0) + (d.get("REPLIED") ?? 0);
+  const delivered = confirmedDelivered + estimatedDelivered;
   const opens = (d.get("OPENED") ?? 0) + (d.get("REPLIED") ?? 0);
-  const emailsSent = (d.get("SENT") ?? 0) + (d.get("SENDING") ?? 0) + delivered + bounces + (d.get("SPAM") ?? 0);
+  const emailsSent = (d.get("SENT") ?? 0) + (d.get("SENDING") ?? 0) + confirmedDelivered + bounces + (d.get("SPAM") ?? 0);
 
   return {
     emailsSent,
     delivered,
+    confirmedDelivered,
+    estimatedDelivered,
+    deliveredLabel: formatDeliveredLabel(estimatedDelivered),
     opens,
     clicked: clickedCount,
     bounces,

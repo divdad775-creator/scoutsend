@@ -629,7 +629,7 @@ model Campaign {
   autoSendRepliesEnabled Boolean              @default(false)
   outreachApprovalMode   OutreachApprovalMode @default(REVIEW_BORDERLINE)
   inboundEnabled         Boolean              @default(false)
-  requireVerifiedEmailForGeneration Boolean   @default(false)
+  requireVerifiedEmailForGeneration Boolean   @default(true)
 
   catchAllPolicy CatchAllPolicy @default(SKIP)
   templateStyle  TemplateStyle  @default(BRANDED)

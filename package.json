@@ -14,12 +14,18 @@
     "start": "next start",
     "start:api": "node dist/index.js",
     "start:prod-worker": "node dist/worker.js",
+    "start:probe": "tsx app/api/src/lib/mail/probe-fleet.ts",
+    "probe:check": "tsx app/api/src/lib/mail/probe-fleet.ts --check",
+    "probe:backfill": "tsx app/api/src/lib/mail/probe-backfill.ts",
     "lint": "eslint && pnpm lint:agent-boundary",
     "lint:agent-boundary": "tsx scripts/lint-agent-boundary.ts",
     "lint:agent-boundary:update": "tsx scripts/lint-agent-boundary.ts --update",
     "test": "node --import tsx --test 'app/api/src/**/*.test.ts'",
     "test:unit": "node --import tsx --test --test-name-pattern='unit' 'app/api/src/**/*.test.ts'",
-    "test:integration": "node --import tsx --test --test-name-pattern='integration' 'app/api/src/**/*.test.ts'"
+    "test:integration": "node --import tsx --test --test-name-pattern='integration' 'app/api/src/**/*.test.ts'",
+    "dev:all": "concurrently -n web,api,worker -c blue,green,yellow \"pnpm dev\" \"pnpm dev:api\" \"pnpm dev:worker\"",
+    "dev:worker:stable": "tsx app/api/src/worker.ts",
+    "workers:check": "node --env-file=.env scripts/check-workers.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",
@@ -80,6 +86,7 @@
     "@types/nodemailer": "^8.0.0",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "concurrently": "^10.1.0",
     "esbuild": "^0.25.0",
     "eslint": "^9",
     "eslint-config-next": "16.2.6",

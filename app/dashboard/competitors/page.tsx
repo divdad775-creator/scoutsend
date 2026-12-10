@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import { toUserMessage } from "@/lib/user-error";
 
 interface Campaign {
     id: string;
@@ -456,7 +457,7 @@ export default function CompetitorsPage() {
                     })),
                 );
             } catch (e) {
-                setError(e instanceof Error ? e.message : "Unknown error");
+                setError(toUserMessage(e, "Couldn't load competitor insights right now. Please try again."));
             } finally {
                 setInsightsLoading(false);
             }

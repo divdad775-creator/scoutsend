@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 interface LinkedInAccount {
     id: string;
@@ -143,11 +144,13 @@ export default function LinkedInAccountsPage() {
         setConnectError(null);
         try {
             const res = await fetch("/api/linkedin-accounts/connect-url", { method: "POST" });
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start the LinkedIn connection right now."));
+            }
             const data = await res.json();
-            if (!res.ok) throw new Error(data?.error ?? "Failed to get connect URL");
             window.location.href = data.url;
         } catch (err) {
-            setConnectError(err instanceof Error ? err.message : "Failed to initiate connection");
+            setConnectError(toUserMessage(err, "Couldn't start the LinkedIn connection right now. Please try again."));
             setConnecting(false);
         }
     }
@@ -157,12 +160,14 @@ export default function LinkedInAccountsPage() {
         setSyncMessage(null);
         try {
             const res = await fetch("/api/linkedin-accounts/sync", { method: "POST" });
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't refresh LinkedIn accounts right now."));
+            }
             const data = await res.json();
-            if (!res.ok) throw new Error(data?.error ?? "Sync failed");
             setSyncMessage(`Synced ${data.synced ?? 0} account${data.synced !== 1 ? "s" : ""}`);
             await load();
         } catch (err) {
-            setSyncMessage(err instanceof Error ? err.message : "Sync failed");
+            setSyncMessage(toUserMessage(err, "Couldn't refresh LinkedIn accounts right now. Please try again."));
         } finally {
             setSyncing(false);
             setTimeout(() => setSyncMessage(null), 4000);
@@ -174,12 +179,11 @@ export default function LinkedInAccountsPage() {
         try {
             const res = await fetch(`/api/linkedin-accounts/${id}`, { method: "DELETE" });
             if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                throw new Error(data?.error ?? "Failed to remove account");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't disconnect this LinkedIn account right now."));
             }
             setAccounts(prev => prev.filter(a => a.id !== id));
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Failed to remove account");
+            setError(toUserMessage(err, "Couldn't disconnect this LinkedIn account right now. Please try again."));
         } finally {
             setDeletingIds(prev => { const s = new Set(prev); s.delete(id); return s; });
         }

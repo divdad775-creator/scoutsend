@@ -7,6 +7,7 @@ import { fetchDomains, resetDailyCount, updateDomain } from "@/app/api/src/lib/d
 import { DomainCard } from "@/app/components/domains/DomainCard";
 import { AddDomainSheet } from "@/app/components/domains/Adddomainsheet";
 import { DomainDetailPanel } from "@/app/components/domains/DomaindetailPanel";
+import { toUserMessage } from "@/lib/user-error";
 
 type HealthFilter = "ALL" | DomainHealth;
 
@@ -56,7 +57,7 @@ export default function DomainsPage() {
             const res = await fetchDomains(1, 100, health);
             setDomains(res.data);
         } catch (e) {
-            setError("Failed to load sender domains. Check your API connection.");
+            setError(toUserMessage(e, "Couldn't load your sending domains right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }

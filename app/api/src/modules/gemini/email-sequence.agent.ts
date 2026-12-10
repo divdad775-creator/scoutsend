@@ -10,6 +10,10 @@ import { logAudit } from "../audit/audit.service";
 import { AUDIT_EVENTS, CROSS_SYSTEM_SEND_COORDINATION_GUARD_HOURS } from "../../lib/constants";
 import { logLeadJourneyEvent } from "../../lib/leads/lead-journey.service";
 import { sanitizePlaceholderTokens } from "./generate.agent";
+import {
+    evaluateEmailGenerationEligibility,
+    unknownSendWhereClauses,
+} from "../../lib/email-verification";
 
 const MAX_BATCH = 30;
 const PERSONALIZATION_CONCURRENCY = 5;
@@ -25,6 +29,75 @@ const PLACEHOLDER_RE =
 
 function isNonEmptyString(value: unknown): value is string {
     return typeof value === "string" && value.trim().length > 0;
+}
+
+export function buildEmailSequencePendingStatusWhere(params: {
+    campaignId: string;
+    catchAllPolicy: string | null | undefined;
+    now: Date;
+    guardCutoff: Date;
+}): Prisma.LeadStepStatusWhereInput {
+    const { campaignId, catchAllPolicy, now, guardCutoff } = params;
+    return {
+        status: "SCHEDULED",
+        scheduledAt: { lte: now },
+        step: {
+            campaignId,
+            channel: "EMAIL",
+        },
+        lead: {
+            deletedAt: null,
+            OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
+            emailStatus: "FOUND",
+            AND: [
+                {
+                    OR:
+                        catchAllPolicy === "SEND"
+                            ? [
+                                { emailVerified: true, emailValidationStatus: "VALID" },
+                                { emailValidationStatus: "CATCH_ALL" },
+                                { emailCatchAll: true },
+                                ...unknownSendWhereClauses(),
+                            ]
+                            : [
+                                {
+                                    emailVerified: true,
+                                    emailValidationStatus: "VALID",
+                                    emailCatchAll: false,
+                                },
+                                ...unknownSendWhereClauses(),
+                            ],
+                },
+            ],
+            replies: {
+                none: {
+                    intent: { not: "OUT_OF_OFFICE" },
+                },
+            },
+            leadState: {
+                notIn: [
+                    "DISQUALIFIED",
+                    "SUPPRESSED",
+                    "UNSUBSCRIBED",
+                    "BOUNCED",
+                    "COMPLAINT",
+                    "SEQUENCE_STOPPED",
+                    "MEETING_BOOKED",
+                    "CONVERTED",
+                    "FAILED_TERMINAL",
+                ],
+            },
+            outreachMessages: {
+                none: {
+                    isFollowUp: true,
+                    OR: [
+                        { createdAt: { gte: guardCutoff } },
+                        { deliveryState: { in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"] } },
+                    ],
+                },
+            },
+        },
+    };
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -400,8 +473,8 @@ Recipient:
 
 Top signals (classified by tier):
 ${signalBlock}${competitorBlock}${previousMessages && previousMessages.length > 0
-    ? `\n\nPREVIOUSLY SENT EMAILS (do NOT repeat these hooks, angles, opening observations, or value proposition framings — approach from a completely different angle):\n${previousMessages.map((m, i) => `Step ${i + 1}:\n  Subject: ${m.subject}\n  Opening: ${m.body.split(/\n/)[0].slice(0, 200)}`).join("\n")}`
-    : ""}
+                ? `\n\nPREVIOUSLY SENT EMAILS (do NOT repeat these hooks, angles, opening observations, or value proposition framings — approach from a completely different angle):\n${previousMessages.map((m, i) => `Step ${i + 1}:\n  Subject: ${m.subject}\n  Opening: ${m.body.split(/\n/)[0].slice(0, 200)}`).join("\n")}`
+                : ""}
 
 Template subject: ${baseSubject}
 
@@ -592,47 +665,12 @@ export async function runEmailSequenceAgent(
     );
 
     const pendingStatuses = await prisma.leadStepStatus.findMany({
-        where: {
-            status: "SCHEDULED",
-            scheduledAt: { lte: now },
-            step: {
-                campaignId,
-                channel: "EMAIL",
-            },
-            lead: {
-                deletedAt: null,
-                OR: [{ recommendedAction: null }, { recommendedAction: { not: "DISQUALIFY" } }],
-                emailStatus: "FOUND",
-                ...(campaign.catchAllPolicy === "SKIP" && { emailCatchAll: false }),
-                replies: {
-                    none: {
-                        intent: { not: "OUT_OF_OFFICE" },
-                    },
-                },
-                leadState: {
-                    notIn: [
-                        "DISQUALIFIED",
-                        "SUPPRESSED",
-                        "UNSUBSCRIBED",
-                        "BOUNCED",
-                        "COMPLAINT",
-                        "SEQUENCE_STOPPED",
-                        "MEETING_BOOKED",
-                        "CONVERTED",
-                        "FAILED_TERMINAL",
-                    ],
-                },
-                outreachMessages: {
-                    none: {
-                        isFollowUp: true,
-                        OR: [
-                            { createdAt: { gte: guardCutoff } },
-                            { deliveryState: { in: ["DRAFT", "QUEUED", "AUTHORIZED", "DISPATCHING", "SENDING"] } },
-                        ],
-                    },
-                },
-            },
-        },
+        where: buildEmailSequencePendingStatusWhere({
+            campaignId,
+            catchAllPolicy: campaign.catchAllPolicy,
+            now,
+            guardCutoff,
+        }),
         include: {
             step: {
                 select: {
@@ -654,6 +692,13 @@ export async function runEmailSequenceAgent(
                     title: true,
                     companyName: true,
                     email: true,
+                    emailStatus: true,
+                    emailVerified: true,
+                    emailVerifiedAddress: true,
+                    emailVerifiedAt: true,
+                    emailVerificationProvider: true,
+                    emailValidationStatus: true,
+                    emailCatchAll: true,
                     website: true,
                     enrichmentData: true,
                     competitorSignal: true,
@@ -813,6 +858,25 @@ export async function runEmailSequenceAgent(
                             status: "SKIPPED",
                             executedAt: now,
                             errorMsg: "Lead has no email address",
+                        },
+                    });
+                    skipped++;
+                    return;
+                }
+
+                const generationEligibility = evaluateEmailGenerationEligibility({
+                    lead,
+                    isLinkedInCampaign: false,
+                    catchAllPolicy: campaign.catchAllPolicy,
+                    now,
+                });
+                if (!generationEligibility.allowed) {
+                    await prisma.leadStepStatus.update({
+                        where: { id: status.id },
+                        data: {
+                            status: "SKIPPED",
+                            executedAt: now,
+                            errorMsg: generationEligibility.message,
                         },
                     });
                     skipped++;
@@ -1077,8 +1141,8 @@ export async function runEmailSequenceAgent(
                 heldForReview++;
                 const ed =
                     msgState?.enrichmentData &&
-                    typeof msgState.enrichmentData === "object" &&
-                    !Array.isArray(msgState.enrichmentData)
+                        typeof msgState.enrichmentData === "object" &&
+                        !Array.isArray(msgState.enrichmentData)
                         ? (msgState.enrichmentData as Record<string, unknown>)
                         : null;
                 const violations = Array.isArray(ed?.complianceViolations)

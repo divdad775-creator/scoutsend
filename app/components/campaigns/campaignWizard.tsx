@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { Spinner } from "@/app/components/ui/Spinner";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 const CACHE_TTL = 5 * 60 * 1000;
 type CacheEntry<T> = { data: T; ts: number };
@@ -406,7 +407,11 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
 
     // ── step 5: launch ──
     const [senderDomainId, setSenderDomainId] = useState("");
-    const [senderMailboxId, setSenderMailboxId] = useState("");
+    const [senderMailboxIds, setSenderMailboxIds] = useState<string[]>([]);
+    const toggleMailbox = (mailboxId: string) =>
+        setSenderMailboxIds(prev =>
+            prev.includes(mailboxId) ? prev.filter(x => x !== mailboxId) : [...prev, mailboxId]
+        );
     const [linkedInAccountId, setLinkedInAccountId] = useState("");
     const [dailyLimit, setDailyLimit] = useState("25");
     const [followUpDelayDays, setFollowUpDelayDays] = useState("3");
@@ -445,7 +450,7 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
             setSelectedIds(new Set());
             setApolloFailed(false);
             setSenderDomainId("");
-            setSenderMailboxId("");
+            setSenderMailboxIds([]);
             setLinkedInAccountId("");
             setDailyLimit("25");
             setFollowUpDelayDays("3");
@@ -493,17 +498,29 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ icpDescription: icpText }),
             });
+            if (!res.ok) {
+                throw new Error(
+                    await toUserErrorFromResponse(
+                        res,
+                        "Couldn't refine your ideal customer profile right now. Please try again.",
+                    ),
+                );
+            }
             const data = await res.json();
-            if (!res.ok) throw new Error(data?.error ?? "Failed to refine ICP");
             setRefinement(data.refinement);
         } catch (err) {
-            setRefineError(err instanceof Error ? err.message : "Something went wrong");
+            setRefineError(
+                toUserMessage(
+                    err,
+                    "Couldn't refine your ideal customer profile right now. Please try again.",
+                ),
+            );
         } finally {
             setRefining(false);
         }
     }
 
-    // ── step 2 → 3: Apollo search ──
+    // ── step 2 → 3: company preview search ──
     async function handleRefineNext() {
         if (!refinement || searching) return;
         setStep("results");
@@ -518,11 +535,23 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ refinement }),
             });
+            if (!res.ok) {
+                throw new Error(
+                    await toUserErrorFromResponse(
+                        res,
+                        "Couldn't load matching companies right now. You can retry or continue creating your campaign.",
+                    ),
+                );
+            }
             const data = await res.json();
-            if (!res.ok) throw new Error(data?.error ?? "Apollo search failed");
             setOrgs(data.organizations ?? []);
         } catch (err) {
-            setSearchError(err instanceof Error ? err.message : "Apollo search failed");
+            setSearchError(
+                toUserMessage(
+                    err,
+                    "Couldn't load matching companies right now. You can retry or continue creating your campaign.",
+                ),
+            );
             setApolloFailed(true);
         } finally {
             setSearching(false);
@@ -550,7 +579,7 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
                 provenStats: provenStats.filter(s => s.metric.trim() && s.value.trim() && s.context.trim()),
             };
             if (senderDomainId) campaignBody.senderDomainId = senderDomainId;
-            if (senderMailboxId) campaignBody.senderMailboxId = senderMailboxId;
+            if (senderMailboxIds.length > 0) campaignBody.senderMailboxIds = senderMailboxIds;
             if (linkedInAccountId) campaignBody.linkedInAccountId = linkedInAccountId;
             const ws = Number(sendWindowStart);
             const we = Number(sendWindowEnd);
@@ -565,8 +594,15 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(campaignBody),
             });
+            if (!campRes.ok) {
+                throw new Error(
+                    await toUserErrorFromResponse(
+                        campRes,
+                        "Couldn't create your campaign. Please review your settings and try again.",
+                    ),
+                );
+            }
             const campData = await campRes.json();
-            if (!campRes.ok) throw new Error(campData?.error ?? "Failed to create campaign");
 
             const selected = orgs.filter(o => selectedIds.has(o.id));
             for (const org of selected) {
@@ -585,7 +621,12 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
 
             onCreated(campData as Campaign);
         } catch (err) {
-            setLaunchError(err instanceof Error ? err.message : "Launch failed");
+            setLaunchError(
+                toUserMessage(
+                    err,
+                    "Couldn't create your campaign right now. Please try again in a moment.",
+                ),
+            );
         } finally {
             setLaunching(false);
         }
@@ -1175,20 +1216,20 @@ export function CampaignWizard({ open, domains, onClose, onCreated }: CampaignWi
                                 </div>
 
                                 <div>
-                                    <label className={labelCls} htmlFor="wiz-mailbox">Sender mailbox</label>
-                                    <select
-                                        id="wiz-mailbox"
-                                        className={`${inputCls} cursor-pointer`}
-                                        value={senderMailboxId}
-                                        onChange={e => setSenderMailboxId(e.target.value)}
-                                    >
-                                        <option value="">None</option>
+                                    <span className={labelCls}>Sender mailboxes</span>
+                                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
                                         {mailboxes.map(m => (
-                                            <option key={m.id} value={m.id} disabled={m.health === "BLOCKED"}>
-                                                {m.label} — {m.emailAddress}{m.health === "BLOCKED" ? " (blocked)" : ""}
-                                            </option>
+                                            <label key={m.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={senderMailboxIds.includes(m.id)}
+                                                    disabled={m.health === "BLOCKED" && !senderMailboxIds.includes(m.id)}
+                                                    onChange={() => toggleMailbox(m.id)}
+                                                />
+                                                <span>{m.label} — {m.emailAddress}{m.health === "BLOCKED" ? " (blocked)" : ""}</span>
+                                            </label>
                                         ))}
-                                    </select>
+                                    </div>
                                     {mailboxes.length === 0 && (
                                         <p className="mt-1 text-xs text-[var(--text-muted)]">
                                             No mailboxes.{" "}

@@ -66,6 +66,7 @@ import brandSettingsRoutes from "./modules/brandSettings/brandsetting.routes";
 import senderMailboxRoutes from "./modules/senderMailbox/senderMailbox.routes";
 import linkedInAccountRoutes from "./modules/linkedInAccount/linkedInAccount.routes";
 import { providerWebhookRouter, userWebhookRouter } from "./modules/webhook/webhooks.routes";
+import { emailAwesomeWebhookRouter } from "./modules/webhook/emailawesome.controller";
 import calendarRoutes from "./modules/calendar/calendar.routes";
 import authVerifyRoute from "./modules/auth/auth.verify.route";
 import usersRoutes from "./modules/users/users.routes";
@@ -131,9 +132,10 @@ app.use("/billing/webhook", express.raw({ type: "application/json" }));
 // Inbound email webhooks may carry large HTML payloads
 app.use("/webhooks", express.json({ limit: "5mb" }));
 app.use("/webhook", (req, res) => {
-  res.redirect(301, req.url.replace("/webhook", "/webhooks"));
+  res.redirect(301, req.originalUrl.replace(/^\/webhook\b/, "/webhooks"));
 });
 app.use(express.json({ limit: "1mb" }));
+app.use("/webhooks/email-validation", emailAwesomeWebhookRouter);
 app.use(cookieParser());
 
 // ─── Request Timeout ──────────────────────────────────────────────────────────
@@ -276,6 +278,15 @@ v1Router.use("/", leadAgentRoutes);
 
 const SUNSET_DATE = "Sat, 01 Jan 2028 00:00:00 GMT";
 
+// ─── Unversioned routes (webhooks, unsubscribe) ───────────────────────────────
+// Mounted before v1Router so csrfMiddleware inside v1Router never blocks
+// third-party provider webhooks or RFC 8058 one-click unsubscribe POSTs.
+// These are called by third-party providers and mail clients — URLs are
+// registered externally and cannot be changed without provider reconfiguration.
+app.use("/webhooks", providerWebhookRouter);
+app.use("/webhooks", userWebhookLimiter, userWebhookRouter);
+app.use("/unsubscribe", unsubscribeRouter);
+
 app.use("/v1", v1Router);
 
 app.use("/", (req, res, next) => {
@@ -284,13 +295,6 @@ app.use("/", (req, res, next) => {
   res.setHeader("Link", `</v1${req.path}>; rel="successor-version"`);
   next();
 }, v1Router);
-
-// ─── Unversioned routes (webhooks, unsubscribe) ───────────────────────────────
-// These are called by third-party providers and mail clients — URLs are
-// registered externally and cannot be changed without provider reconfiguration.
-app.use("/webhooks", providerWebhookRouter);
-app.use("/webhooks", userWebhookLimiter, userWebhookRouter);
-app.use("/unsubscribe", unsubscribeRouter);
 
 
 app.use(errorHandler);

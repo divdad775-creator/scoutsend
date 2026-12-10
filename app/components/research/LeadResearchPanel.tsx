@@ -17,6 +17,7 @@ import {
 import { ResearchTriggerPrompt } from "./ResearchTriggerPrompt";
 import { ResearchRunning } from "./ResearchRunning";
 import { ResearchComplete } from "./ResearchComplete";
+import { toUserMessage } from "@/lib/user-error";
 
 interface StreamState {
   status: ResearchReport["status"] | "IDLE";
@@ -74,11 +75,14 @@ export function LeadResearchPanel({ leadId, leadName, companyName }: LeadResearc
         }));
         startStream(true);
       } else if (report && report.status === "FAILED") {
-        // Failed run — display error
+        // Failed run — display sanitized human error
         setStreamState(prev => ({
           ...prev,
           status: "FAILED",
-          error: report.errorMessage || "Research failed",
+          error: toUserMessage(
+            report.errorMessage,
+            "Couldn't finish researching this company right now. Click Try again to retry.",
+          ),
         }));
       }
       setBootstrapping(false);
@@ -118,13 +122,29 @@ export function LeadResearchPanel({ leadId, leadName, companyName }: LeadResearc
           return { ...prev, newSignals: [...prev.newSignals, `${event.data.signalType}: ${event.data.value}`] };
 
         case "error":
-          return { ...prev, status: "FAILED", error: event.data.message };
+          return {
+            ...prev,
+            status: "FAILED",
+            error: toUserMessage(
+              event.data.message,
+              "Couldn't finish researching this company right now. Click Try again to retry.",
+            ),
+          };
 
         case "complete":
           return { ...prev, status: "COMPLETE" };
 
         case "section_failed":
-          return { ...prev, sectionErrors: { ...prev.sectionErrors, [event.data.section]: event.data.message } };
+          return {
+            ...prev,
+            sectionErrors: {
+              ...prev.sectionErrors,
+              [event.data.section]: toUserMessage(
+                event.data.message,
+                "Couldn't load this section right now.",
+              ),
+            },
+          };
 
         default:
           return prev;
@@ -148,8 +168,11 @@ export function LeadResearchPanel({ leadId, leadName, companyName }: LeadResearc
     try {
       await triggerResearch(leadId);
       startStream();
-    } catch {
-      setStreamState(prev => ({ ...prev, error: "Failed to start research" }));
+    } catch (err) {
+      setStreamState(prev => ({
+        ...prev,
+        error: toUserMessage(err, "Couldn't start research right now. Please try again in a moment."),
+      }));
     } finally {
       setTriggering(false);
     }

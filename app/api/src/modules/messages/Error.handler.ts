@@ -57,6 +57,59 @@ function genericMessageForStatus(status: number): string {
   }
 }
 
+// ─── Zod issue → human-readable summary ──────────────────────────────────────
+const ZOD_FIELD_LABELS: Record<string, string> = {
+  name: "Name",
+  email: "Email address",
+  emailAddress: "Email address",
+  password: "Password",
+  firstName: "First name",
+  lastName: "Last name",
+  icpDescription: "Ideal customer profile",
+  targetIndustry: "Target industry",
+  targetRegion: "Target region",
+  dailySendLimit: "Daily send limit",
+  dailyLimit: "Daily limit",
+  sendWindowStart: "Send window start",
+  sendWindowEnd: "Send window end",
+  sendWindowDays: "Sending days",
+  followUpDelayDays: "Follow-up delay",
+  followUpMaxSteps: "Maximum follow-ups",
+  timezone: "Time zone",
+  domain: "Domain",
+  clientUrls: "Website URLs",
+  subject: "Subject line",
+  body: "Message body",
+};
+
+function formatZodErrorSummary(err: ZodError): string {
+  const first = err.issues[0];
+  if (!first) return "Please review your inputs and try again.";
+
+  if (/sendWindowEnd must be greater than sendWindowStart/i.test(first.message)) {
+    return "End time must be later than start time.";
+  }
+
+  const key = first.path.find((seg): seg is string => typeof seg === "string" && seg.length > 0);
+  const label = key
+    ? ZOD_FIELD_LABELS[key] ??
+      key
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .replace(/[_-]+/g, " ")
+        .replace(/^./, (c) => c.toUpperCase())
+    : null;
+
+  const isRequiredMsg =
+    /at least 1 character|expected string to have >=1|^Required$/i.test(first.message);
+  if (label && isRequiredMsg) {
+    return `${label} is required.`;
+  }
+  if (label) {
+    return `${label}: ${first.message.replace(/\.$/, "")}.`;
+  }
+  return first.message.endsWith(".") ? first.message : `${first.message}.`;
+}
+
 // ─── Main error handler ───────────────────────────────────────────────────────
 export function errorHandler(
   err: unknown,
@@ -65,9 +118,9 @@ export function errorHandler(
   _next: NextFunction
 ): void {
 
-  // ── Zod validation errors (always 400, always safe to show) ──
+  // ── Zod validation errors (always 400, formatted into plain English) ──
   if (err instanceof ZodError) {
-    res.status(400).json({ error: "Validation error", details: err.issues });
+    res.status(400).json({ error: formatZodErrorSummary(err), details: err.issues });
     return;
   }
 

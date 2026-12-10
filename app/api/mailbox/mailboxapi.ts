@@ -1,16 +1,14 @@
 import { CreateMailboxPayload, MailboxesResponse, SenderMailboxDetail, UpdateMailboxPayload } from "./Mailbox.Types";
+import { toUserErrorFromResponse } from "@/lib/user-error";
 
 
 async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
     const res = await fetch(url, options);
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-        throw Object.assign(
-            new Error((data as { error?: string }).error ?? `Server error ${res.status}`),
-            { status: res.status }
-        );
+        const friendly = await toUserErrorFromResponse(res);
+        throw Object.assign(new Error(friendly), { status: res.status });
     }
-    return data as T;
+    return (await res.json()) as T;
 }
 
 export async function fetchMailboxes(
@@ -60,8 +58,7 @@ export async function deleteMailbox(id: string): Promise<void> {
         headers: { "X-CSRF-Protection": "1" },
     });
     if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error((data as { error?: string }).error ?? "Failed to delete mailbox");
+        throw new Error(await toUserErrorFromResponse(res, "Couldn't remove this mailbox right now."));
     }
 }
 

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
+import { isTechnicalLeak, sanitizeUserMessage } from "@/lib/user-error";
 
 export interface SenderRequiredModalProps {
     open: boolean;
@@ -82,7 +83,9 @@ function parseErrorCode(errorMessage?: string | null): PreflightCondition {
 
 function getDetailMessage(errorMessage?: string | null): string {
     if (!errorMessage) return "";
-    return errorMessage.replace(/^\[[A-Z_]+\]\s*/, "");
+    const stripped = errorMessage.replace(/^\[[A-Z_]+\]\s*/, "").trim();
+    if (!stripped || isTechnicalLeak(stripped)) return "";
+    return sanitizeUserMessage(stripped, "");
 }
 
 function ConditionIcon({ icon }: { icon: "mail" | "leads" | "sequence" | "dns" | "warning" }) {

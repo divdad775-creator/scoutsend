@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef, Fragment } from "react";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 type Channel =
     | "EMAIL"
@@ -750,11 +751,7 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
 
             setExpandedId(step.id);
         } catch (err) {
-            setError(
-                err instanceof Error
-                    ? err.message
-                    : "Failed to add step."
-            );
+            setError(toUserMessage(err, "Couldn't add a new sequence step right now. Please try again."));
         } finally {
             setAdding(false);
         }
@@ -801,15 +798,11 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
 
                     if (!res.ok) {
                         throw new Error(
-                            `Failed to save step (${res.status})`
+                            await toUserErrorFromResponse(res, "Couldn't save your step changes right now.")
                         );
                     }
                 } catch (err) {
-                    setError(
-                        err instanceof Error
-                            ? err.message
-                            : "Failed to save sequence step."
-                    );
+                    setError(toUserMessage(err, "Couldn't save your step changes right now. Please try again."));
                     await fetchSteps();
                 } finally {
                     setSavingId((current) =>
@@ -847,9 +840,8 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
                 );
 
                 if (!res.ok && res.status !== 204) {
-                    const body = await res.json().catch(() => null);
                     throw new Error(
-                        body?.error ?? `Request failed (${res.status})`
+                        await toUserErrorFromResponse(res, "Couldn't remove this sequence step right now.")
                     );
                 }
 
@@ -872,11 +864,7 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
 
                 await fetchSteps();
             } catch (err) {
-                setError(
-                    err instanceof Error
-                        ? err.message
-                        : "Failed to delete step."
-                );
+                setError(toUserMessage(err, "Couldn't remove this sequence step right now. Please try again."));
                 await fetchSteps();
             } finally {
                 setDeletingId(null);
@@ -958,16 +946,12 @@ export function SequenceTab({ campaignId }: SequenceTabProps) {
 
             if (!res.ok) {
                 throw new Error(
-                    `Failed to reorder sequence (${res.status})`
+                    await toUserErrorFromResponse(res, "Couldn't save the new step order right now.")
                 );
             }
         } catch (err) {
             setSteps(previous);
-            setError(
-                err instanceof Error
-                    ? err.message
-                    : "Failed to reorder sequence."
-            );
+            setError(toUserMessage(err, "Couldn't save the new step order right now. Please try again."));
         } finally {
             dragId.current = null;
             overId.current = null;

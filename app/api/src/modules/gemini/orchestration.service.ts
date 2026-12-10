@@ -275,7 +275,10 @@ function classifyCampaignError(err: unknown): { code: string; message: string } 
         };
     }
 
-    if (normalized.includes("dns") || normalized.includes("spf") || normalized.includes("dkim") || normalized.includes("dmarc")) {
+    if (normalized.startsWith("[preflight]")) {
+        code = "PROVIDER_PREFLIGHT_FAILED";
+        message = rawMessage.replace(/^\[preflight\]\s*/i, "");
+    } else if (normalized.includes("dns") || normalized.includes("spf") || normalized.includes("dkim") || normalized.includes("dmarc")) {
         code = "DNS_RECORD_MISSING";
         message = `DNS Verification Failed: Your sending domain is missing valid SPF, DKIM, or DMARC records. Please update your domain DNS settings.`;
     } else if (normalized.includes("mailbox connection") || normalized.includes("mailbox authentication") || normalized.includes("invalid_grant") || normalized.includes("sender mailbox")) {
@@ -547,6 +550,11 @@ export async function runCampaign(
     try {
         await preflightCheck(campaignId);
 
+        {
+            const { assertDiscoveryProvidersReady } = await import("../../lib/discovery/provider-preflight");
+            await assertDiscoveryProvidersReady(campaignId);
+        }
+
         await prisma.campaignStateStore.deleteMany({ where: { campaignId } });
 
         if (campaign.senderDomainId) {
@@ -727,6 +735,12 @@ export async function resumeCampaign(
     campaignId: string,
     triggeredBy: string,
 ): Promise<void> {
+    {
+        // Must run BEFORE lockResume: a failure here leaves the campaign PAUSED.
+        const { assertDiscoveryProvidersReady } = await import("../../lib/discovery/provider-preflight");
+        await assertDiscoveryProvidersReady(campaignId);
+    }
+
     const resumeFrom = await lockResume(campaignId, triggeredBy);
 
     const job = await prisma.queueJob.create({

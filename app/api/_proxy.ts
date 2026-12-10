@@ -138,9 +138,20 @@ export async function proxyRequest(
                 return NextResponse.json(data, { status: res.status, headers: rlHeaders });
             }
 
-            const text = await res.text();
+            // Never leak raw upstream HTML/text error bodies or internal "Upstream" jargon to clients.
+            await res.text().catch(() => "");
+            const fallbackError =
+                res.status === 401
+                    ? "Your session has expired. Please sign in again."
+                    : res.status === 403
+                      ? "You don't have permission to perform this action."
+                      : res.status === 404
+                        ? "We couldn't find the requested item."
+                        : res.status === 429
+                          ? "Too many requests right now. Please wait a moment and try again."
+                          : "ScoutSend is temporarily unavailable. Please try again in a moment.";
             return NextResponse.json(
-                { error: text || `Upstream returned ${res.status}` },
+                { error: fallbackError, code: res.status >= 500 ? "UPSTREAM_UNAVAILABLE" : undefined },
                 { status: res.status, headers: rlHeaders }
             );
         } catch (error) {
@@ -148,7 +159,12 @@ export async function proxyRequest(
             const isAbort = error instanceof Error && error.name === "AbortError";
             if (isAbort || !isRetryable(error)) {
                 return NextResponse.json(
-                    { error: isAbort ? "Upstream request timed out" : "Failed to reach API server" },
+                    {
+                        error: isAbort
+                            ? "That took longer than expected. Please try again in a moment."
+                            : "ScoutSend is temporarily unavailable. Please try again in a moment.",
+                        code: isAbort ? "UPSTREAM_TIMEOUT" : "UPSTREAM_UNAVAILABLE",
+                    },
                     { status: isAbort ? 504 : 502 }
                 );
             }
@@ -157,7 +173,10 @@ export async function proxyRequest(
 
     void lastError;
     return NextResponse.json(
-        { error: "Failed to reach API server after retry" },
+        {
+            error: "ScoutSend is temporarily unavailable. Please try again in a moment.",
+            code: "UPSTREAM_UNAVAILABLE",
+        },
         { status: 502 }
     );
 }

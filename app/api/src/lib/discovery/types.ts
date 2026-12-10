@@ -59,17 +59,29 @@ export interface DiscoveryQuery {
   oversampleMultiplier?: number;
 
   /**
-   * Optional minimum expected qualified, contactable leads required before
-   * Stage 2 early-stops. Prevents early-stopping on 100 raw profiles that
-   * lack company domains, full names, or emails.
+   * Optional deliberate aggregate candidate limit across all providers.
+   * When omitted, defaults to `ceil(limit * oversampleMultiplier)` plus any
+   * net-new paid Stage 2 gap-fill prospects added to meet `targetContactableYield`.
    */
-  targetQualifiedContactable?: number;
+  maxCandidates?: number;
 
   /**
-   * Optional custom contactability & qualification yield estimator (0–1) per prospect.
+   * Optional soft cap of candidates per company/domain before a progressive
+   * concentration penalty diversifies ranking across companies (default: 2).
+   */
+  maxPerCompanySoftCap?: number;
+
+  /**
+   * Optional minimum estimated contactability yield required before Stage 2
+   * early-stops. This measures identity/email reachability, not ICP qualification.
+   */
+  targetContactableYield?: number;
+
+  /**
+   * Optional custom contactability-yield estimator (0–1) per prospect.
    * Defaults to `estimateProspectContactableYield`.
    */
-  assessCandidateYield?: (prospect: DiscoveryProspect) => number;
+  assessContactabilityYield?: (prospect: DiscoveryProspect) => number;
 
   /** Optional campaign context for telemetry, budget & Unipile LinkedIn. */
   campaignId?: string;
@@ -91,6 +103,82 @@ export interface DiscoverySignalItem {
   confidence: number;
   explanation: string;
   source?: string;
+}
+
+export interface DiscoverySecondaryProviderId {
+  source: string;
+  sourceId: string;
+  qualifiedId: string;
+  canonicalId?: string;
+}
+
+export interface DiscoveryEmailCandidate {
+  email: string;
+  source: string;
+  sourceId?: string;
+  isPrimary?: boolean;
+  conflicted?: boolean;
+}
+
+export interface DiscoveryIdentityConflict {
+  reason:
+    | "CONFLICTING_LINKEDIN_SLUGS"
+    | "CONFLICTING_PERSON_NAMES_ON_SHARED_EMAIL"
+    | "CONFLICTING_SAME_PROVIDER_IDS"
+    | "MULTIPLE_EMAILS_FOR_PROSPECT";
+  matchedOn: "qualified_id" | "linkedin_url" | "email";
+  existingValue?: string;
+  incomingValue?: string;
+  incomingSource: string;
+  incomingSourceId: string;
+  incomingCanonicalId?: string;
+}
+
+export interface DiscoveryReviewSignal {
+  type:
+    | "SAME_NAME_AT_COMPANY"
+    | "SAME_NAME_AT_DOMAIN"
+    | "CONFLICTING_IDENTITY";
+  detail: string;
+  relatedProspectId?: string;
+  relatedSource?: string;
+  relatedSourceId?: string;
+}
+
+export interface DiscoveryProvenance {
+  primarySource: string;
+  primarySourceId: string;
+  primaryQualifiedId?: string;
+  mergedSources: string[];
+  secondaryProviderIds: DiscoverySecondaryProviderId[];
+  emailCandidates: DiscoveryEmailCandidate[];
+  identityConflicts: DiscoveryIdentityConflict[];
+  reviewSignals: DiscoveryReviewSignal[];
+}
+
+export interface ProspectRankBreakdown {
+  /** Final composite score in [0, 1] after company-concentration adjustment. */
+  totalScore: number;
+  /** Composite score in [0, 1] before company-concentration adjustment. */
+  baseScore: number;
+  /** Reachability/contactability yield score in [0, 1]. */
+  contactabilityScore: number;
+  /** Pre-discovered buying signal strength in [0, 1]. */
+  signalScore: number;
+  /** Cross-provider merge & email corroboration score in [0, 1]. */
+  corroborationScore: number;
+  /** Identity and organization field completeness in [0, 1]. */
+  completenessScore: number;
+  /** Provider confidence & paid gap-fill weight in [0, 1]. */
+  sourceConfidenceScore: number;
+  /** Penalty >= 0 applied beyond `maxPerCompanySoftCap` contacts at one company. */
+  companyConcentrationPenalty: number;
+  /** Penalty >= 0 applied when unresolved hard identity conflicts exist. */
+  identityConflictPenalty: number;
+  /** True when discovered or corroborated by a paid Stage 2 source. */
+  isPaidProspect: boolean;
+  /** 1-based ordinal of this candidate within its company/domain group. */
+  companyRankOrdinal: number;
 }
 
 /**
@@ -127,6 +215,15 @@ export interface DiscoveryProspect {
 
   /** Optional signals discovered alongside the prospect. */
   _signals?: DiscoverySignalItem[];
+
+  /** Optional cross-provider merge, candidate-email, conflict, and review provenance. */
+  _provenance?: DiscoveryProvenance;
+
+  /** Optional deterministic pre-scoring rank score in [0, 1]. */
+  _rankScore?: number;
+
+  /** Optional breakdown of pre-scoring rank components. */
+  _rankBreakdown?: ProspectRankBreakdown;
 }
 
 // ─── Result ─────────────────────────────────────────────────────────
@@ -137,6 +234,7 @@ export interface DiscoveryProviderResult {
   tier?: CostTier;
   prospects: DiscoveryProspect[];
   uniqueAdded?: number;
+  mergedExisting?: number;
   totalAvailable?: number;
   creditsUsed?: number;
   estimatedCostCents?: number;
@@ -154,6 +252,8 @@ export interface DiscoveryResult {
   totalEstimatedCostCents: number;
   totalCreditsUsed: number;
   estimatedContactableYield?: number;
+  totalUniqueDiscovered?: number;
+  droppedByCandidateLimit?: number;
 }
 
 // ─── Provider interface ─────────────────────────────────────────────

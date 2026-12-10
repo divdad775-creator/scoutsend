@@ -174,7 +174,7 @@ export default function DashboardLayout({
         <UserContext.Provider value={user}>
             <CampaignEventsProvider enabled={!!user}>
                 <GlobalToastNotificationListener addToast={addToast} />
-                <div className="flex h-screen overflow-hidden bg-[var(--background)]">
+                <div className="flex h-dvh min-h-0 overflow-hidden bg-[var(--background)]">
                     <a
                         href="#main-content"
                         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[9999] focus:px-4 focus:py-2 focus:rounded-lg focus:bg-[var(--red)] focus:text-white focus:text-sm focus:font-semibold focus:shadow-lg focus:outline-none"
@@ -205,7 +205,7 @@ export default function DashboardLayout({
                             onClick={() => setMobileOpen(false)}
                             aria-hidden="true"
                         />
-                        <div className="relative flex-shrink-0 z-10">
+                        <div className="relative flex-shrink-0 z-10 h-full flex flex-col min-h-0">
                             <Sidebar
                                 collapsed={false}
                                 onToggle={() => setMobileOpen(false)}
@@ -214,7 +214,7 @@ export default function DashboardLayout({
                         </div>
                     </dialog>
 
-                    <div className="relative flex-shrink-0 hidden lg:block">
+                    <div className="relative flex-shrink-0 hidden lg:flex lg:flex-col h-full min-h-0">
                         <Sidebar
                             collapsed={collapsed}
                             onToggle={() => setCollapsed((c) => !c)}
@@ -223,7 +223,7 @@ export default function DashboardLayout({
 
                     <main
                         id="main-content"
-                        className="flex-1 flex flex-col overflow-hidden min-w-0"
+                        className="flex-1 min-h-0 flex flex-col overflow-hidden min-w-0"
                         tabIndex={-1}
                     >
                         {children}

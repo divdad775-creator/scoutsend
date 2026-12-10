@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 interface CampaignData {
     id: string;
@@ -15,6 +16,7 @@ interface CampaignData {
     dailySendLimit: number;
     senderDomainId: string | null;
     senderMailboxId: string | null;
+    senderMailboxes?: { id: string; emailAddress: string; label: string | null }[];
     linkedInAccountId: string | null;
     followUpDelayDays: number;
     followUpMaxSteps: number;
@@ -601,6 +603,16 @@ function SequenceBuilder({
     );
 }
 
+function resolveInitialMailboxIds(c: {
+    senderMailboxId?: string | null;
+    senderMailboxes?: { id: string }[];
+}): string[] {
+    return Array.from(new Set([
+        ...(c.senderMailboxId ? [c.senderMailboxId] : []),
+        ...(c.senderMailboxes ?? []).map(m => m.id),
+    ]));
+}
+
 export default function CampaignEditPage() {
     const params = useParams();
     const router = useRouter();
@@ -619,7 +631,11 @@ export default function CampaignEditPage() {
     const [targetRegion, setTargetRegion] = useState("");
     const [dailySendLimit, setDailySendLimit] = useState("25");
     const [senderDomainId, setSenderDomainId] = useState("");
-    const [senderMailboxId, setSenderMailboxId] = useState("");
+    const [senderMailboxIds, setSenderMailboxIds] = useState<string[]>([]);
+    const toggleMailbox = (mailboxId: string) =>
+        setSenderMailboxIds(prev =>
+            prev.includes(mailboxId) ? prev.filter(x => x !== mailboxId) : [...prev, mailboxId]
+        );
     const [linkedInAccountId, setLinkedInAccountId] = useState("");
     const [sendWindowStart, setSendWindowStart] = useState("8");
     const [sendWindowEnd, setSendWindowEnd] = useState("18");
@@ -696,7 +712,7 @@ export default function CampaignEditPage() {
                 setTargetRegion(cData.targetRegion || "");
                 setDailySendLimit(String(cData.dailySendLimit ?? 25));
                 setSenderDomainId(cData.senderDomainId || "");
-                setSenderMailboxId(cData.senderMailboxId || "");
+                setSenderMailboxIds(resolveInitialMailboxIds(cData));
                 setLinkedInAccountId(cData.linkedInAccountId || "");
                 setSendWindowStart(String(cData.sendWindowStart ?? 8));
                 setSendWindowEnd(String(cData.sendWindowEnd ?? 18));
@@ -725,7 +741,7 @@ export default function CampaignEditPage() {
                 setOriginalSequence(initialSteps);
 
             } catch (err) {
-                setError(err instanceof Error ? err.message : "Something went wrong");
+                setError(toUserMessage(err, "Couldn't load campaign settings right now. Please try again."));
             } finally {
                 setLoading(false);
             }
@@ -742,7 +758,7 @@ export default function CampaignEditPage() {
         targetRegion !== (originalData.targetRegion || "") ||
         dailySendLimit !== String(originalData.dailySendLimit ?? 25) ||
         senderDomainId !== (originalData.senderDomainId || "") ||
-        senderMailboxId !== (originalData.senderMailboxId || "") ||
+        JSON.stringify([...senderMailboxIds].sort()) !== JSON.stringify(resolveInitialMailboxIds(originalData).sort()) ||
         linkedInAccountId !== (originalData.linkedInAccountId || "") ||
         sendWindowStart !== String(originalData.sendWindowStart ?? 8) ||
         sendWindowEnd !== String(originalData.sendWindowEnd ?? 18) ||
@@ -792,7 +808,7 @@ export default function CampaignEditPage() {
                 targetRegion: targetRegion.trim() || null,
                 dailySendLimit: Math.max(1, Number(dailySendLimit) || 25),
                 senderDomainId: senderDomainId || null,
-                senderMailboxId: senderMailboxId || null,
+                senderMailboxIds,
                 linkedInAccountId: linkedInAccountId || null,
                 followUpDelayDays,
                 followUpMaxSteps,
@@ -814,13 +830,12 @@ export default function CampaignEditPage() {
             });
 
             if (!res.ok) {
-                const data = await res.json().catch(() => null);
-                throw new Error(data?.error ?? "Failed to save campaign");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't save your campaign settings. Please review the form and try again."));
             }
 
             router.push(`/dashboard/campaigns/${id}`);
         } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Failed to save campaign");
+            setSaveError(toUserMessage(err, "Couldn't save your campaign settings. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -1054,14 +1069,8 @@ export default function CampaignEditPage() {
                                         </select>
                                     </div>
                                     <div>
-                                        <label className={labelCls} htmlFor="edit-mailbox">Sender Mailbox</label>
-                                        <select
-                                            id="edit-mailbox"
-                                            className={`${inputCls} cursor-pointer`}
-                                            value={senderMailboxId}
-                                            onChange={e => setSenderMailboxId(e.target.value)}
-                                        >
-                                            <option value="">None</option>
+                                        <span className={labelCls}>Sender Mailboxes</span>
+                                        <div className="space-y-1.5 max-h-48 overflow-y-auto">
                                             {mailboxes.map(m => {
                                                 let statusPrefix = "🟢";
                                                 let statusText = "Warmed";
@@ -1073,12 +1082,18 @@ export default function CampaignEditPage() {
                                                     statusText = "Warming";
                                                 }
                                                 return (
-                                                    <option key={m.id} value={m.id} disabled={m.health === "BLOCKED"}>
-                                                        {statusPrefix} {statusText} — {m.emailAddress}
-                                                    </option>
+                                                    <label key={m.id} className="flex items-center gap-2 text-sm cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={senderMailboxIds.includes(m.id)}
+                                                            disabled={m.health === "BLOCKED" && !senderMailboxIds.includes(m.id)}
+                                                            onChange={() => toggleMailbox(m.id)}
+                                                        />
+                                                        <span>{statusPrefix} {statusText} — {m.emailAddress}</span>
+                                                    </label>
                                                 );
                                             })}
-                                        </select>
+                                        </div>
                                     </div>
                                 </div>
 

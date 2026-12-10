@@ -8,6 +8,7 @@ import { ScoreGauge } from "./ScoreGuage";
 import { DiffView } from "./Diffview";
 import { useToast } from "@/app/hooks/useToast";
 import { ToastRegion } from "@/app/components/dashboard/ToastRegion";
+import { toUserErrorFromResponse } from "@/lib/user-error";
 
 interface DetailPanelProps {
     message: OutreachMessage;
@@ -103,29 +104,9 @@ export function DetailPanel({
                 );
 
                 if (!res.ok) {
-                    let errorMessage = "Failed to save changes";
-
-                    try {
-                        const data = await res.json();
-
-                        if (
-                            data &&
-                            typeof data.message === "string" &&
-                            data.message.trim()
-                        ) {
-                            errorMessage = data.message;
-                        } else if (
-                            data &&
-                            typeof data.error === "string" &&
-                            data.error.trim()
-                        ) {
-                            errorMessage = data.error;
-                        }
-                    } catch {
-                        errorMessage = "Failed to save changes";
-                    }
-
-                    throw new Error(errorMessage);
+                    throw new Error(
+                        await toUserErrorFromResponse(res, "Couldn't save your changes to this draft. Please try again."),
+                    );
                 }
             }
 

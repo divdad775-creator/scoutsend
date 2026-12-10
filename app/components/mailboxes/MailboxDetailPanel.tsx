@@ -12,6 +12,7 @@ interface WarmupMailbox extends SenderMailbox {
 }
 import { fetchMailboxById, updateMailbox, deleteMailbox, verifyMailbox, resetMailboxDailyCount } from "@/app/api/mailbox/mailboxapi";
 import { HEALTH_CONFIG } from "@/app/api/src/lib/domains/domainConfig";
+import { toUserMessage } from "@/lib/user-error";
 
 interface MailboxDetailPanelProps {
     mailbox: SenderMailbox;
@@ -56,16 +57,16 @@ const PROVIDER_LABEL: Record<string, string> = {
 };
 
 const WARMUP_ACTION_CFG: Record<string, { label: string; color: string }> = {
-    ACCELERATE: { label: "Accelerating",    color: "text-emerald-400 bg-emerald-400/10 border-emerald-400/20" },
-    STEADY:     { label: "Steady pace",     color: "text-sky-400 bg-sky-400/10 border-sky-400/20" },
-    COOL_DOWN:  { label: "Cooling down",    color: "text-amber-400 bg-amber-400/10 border-amber-400/20" },
+    ACCELERATE: { label: "Accelerating", color: "text-emerald-400 bg-emerald-400/10 border-emerald-400/20" },
+    STEADY: { label: "Steady pace", color: "text-sky-400 bg-sky-400/10 border-sky-400/20" },
+    COOL_DOWN: { label: "Cooling down", color: "text-amber-400 bg-amber-400/10 border-amber-400/20" },
 };
 
 function WarmupProgress({ mailbox }: { mailbox: WarmupMailbox }) {
     if (!mailbox.warmupEnabled) return null;
-    const day   = mailbox.warmupDay ?? 0;
+    const day = mailbox.warmupDay ?? 0;
     const total = mailbox.warmupTotalDays ?? 28;
-    const pct   = total > 0 ? Math.min(Math.round((day / total) * 100), 100) : 0;
+    const pct = total > 0 ? Math.min(Math.round((day / total) * 100), 100) : 0;
     const actionCfg = mailbox.warmupAction ? (WARMUP_ACTION_CFG[mailbox.warmupAction] ?? null) : null;
 
     return (
@@ -149,7 +150,7 @@ export function MailboxDetailPanel({ mailbox, onClose, onUpdated, onDeleted }: M
             });
             onUpdated(updated as unknown as SenderMailbox);
         } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Save failed");
+            setSaveError(toUserMessage(err, "Couldn't save mailbox settings. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -162,7 +163,7 @@ export function MailboxDetailPanel({ mailbox, onClose, onUpdated, onDeleted }: M
             const updated = await updateMailbox(mailbox.id, { warmupEnabled: !mailbox.warmupEnabled });
             onUpdated(updated as unknown as SenderMailbox);
         } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Update failed");
+            setSaveError(toUserMessage(err, "Couldn't update warmup settings. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -187,7 +188,7 @@ export function MailboxDetailPanel({ mailbox, onClose, onUpdated, onDeleted }: M
             const updated = await resetMailboxDailyCount(mailbox.id);
             onUpdated(updated as unknown as SenderMailbox);
         } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Reset failed");
+            setSaveError(toUserMessage(err, "Couldn't reset today's send count. Please try again."));
         } finally {
             setResetting(false);
         }
@@ -211,7 +212,7 @@ export function MailboxDetailPanel({ mailbox, onClose, onUpdated, onDeleted }: M
         : 0;
     const repColor =
         mailbox.reputationScore >= 80 ? "text-emerald-400" :
-        mailbox.reputationScore >= 50 ? "text-amber-400" : "text-red-400";
+            mailbox.reputationScore >= 50 ? "text-amber-400" : "text-red-400";
     const bounceWarning = mailbox.bounceRate > 0.05;
     const complaintWarning = mailbox.complaintRate > 0.001;
 
@@ -360,8 +361,8 @@ export function MailboxDetailPanel({ mailbox, onClose, onUpdated, onDeleted }: M
                                     <span className={[
                                         "text-[10px] font-semibold px-1.5 py-0.5 rounded-full",
                                         c.status === "ACTIVE" ? "bg-emerald-400/10 text-emerald-400" :
-                                        c.status === "PAUSED" ? "bg-amber-400/10 text-amber-400" :
-                                        "bg-[var(--surface)] text-[var(--text-muted)]",
+                                            c.status === "PAUSED" ? "bg-amber-400/10 text-amber-400" :
+                                                "bg-[var(--surface)] text-[var(--text-muted)]",
                                     ].join(" ")}>
                                         {c.status}
                                     </span>

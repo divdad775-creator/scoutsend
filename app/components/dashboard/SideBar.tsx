@@ -328,7 +328,7 @@ export function Sidebar({ collapsed = false, onToggle, mobileClose }: SidebarPro
     return (
         <aside
             className={[
-                "flex flex-col h-full sidebar-glass border-r border-[var(--glass-border)]",
+                "flex flex-col flex-1 min-h-0 h-full sidebar-glass border-r border-[var(--glass-border)]",
                 "transition-[width] duration-300 ease-in-out",
                 collapsed ? "w-[60px]" : "w-[220px]",
             ].join(" ")}
@@ -412,7 +412,7 @@ export function Sidebar({ collapsed = false, onToggle, mobileClose }: SidebarPro
 
             <nav
                 id="sidebar-nav"
-                className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-3 space-y-3"
+                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 py-3 space-y-3"
                 aria-label="Main navigation"
             >
                 <div className="space-y-0.5 mb-3">
@@ -501,7 +501,7 @@ export function Sidebar({ collapsed = false, onToggle, mobileClose }: SidebarPro
 
 
             <div className={[
-                "flex items-center gap-3 px-3 py-4 border-t border-[var(--border)]",
+                "flex items-center gap-3 px-3 py-4 border-t border-[var(--border)] flex-shrink-0",
                 collapsed ? "flex-col" : "",
             ].join(" ")}>
                 <Link

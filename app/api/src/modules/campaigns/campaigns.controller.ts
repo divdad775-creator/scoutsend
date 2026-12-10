@@ -29,7 +29,7 @@ export async function createCampaign(
     }
     const parsed = createCampaignSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Validation error", details: parsed.error.issues });
+      next(parsed.error);
       return;
     }
     await assertWithinCampaignLimit(orgId);
@@ -99,10 +99,10 @@ export async function updateCampaign(
     assertValidUUID(id);
     const parsed = updateCampaignSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Validation error", details: parsed.error.issues });
+      next(parsed.error);
       return;
     }
-    const campaign = await CampaignService.updateCampaign(id, req.user!.orgId!, parsed.data);
+    const campaign = await CampaignService.updateCampaign(id, req.user!.orgId!, req.user!.userId, parsed.data);
     await Promise.all([
       CacheService.invalidateVersioned(`version:campaigns:${req.user!.orgId}`),
       CacheService.invalidateVersioned(`version:campaign:${id}`)

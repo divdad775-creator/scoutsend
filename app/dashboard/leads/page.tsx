@@ -9,6 +9,7 @@ import { SignalBadge, ActionBadge, PipelinePill, EmailStatusBadge, CompetitorBad
 import { useToast } from "@/app/hooks/useToast";
 import { ToastRegion } from "@/app/components/dashboard/ToastRegion";
 import { NotificationPopover } from "@/app/components/dashboard/NotificationPopover";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 /* ─── Types ─── */
 interface Signal {
@@ -512,14 +513,13 @@ function ExpandedRow({ lead, onReenriched }: { lead: Lead; onReenriched?: () => 
                 body: JSON.stringify(body),
             });
             if (!res.ok) {
-                const errText = await res.text().catch(() => `HTTP ${res.status}`);
-                throw new Error(errText);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't save lead details right now."));
             }
             setSaveSuccess(true);
             setEditMode(false);
             onReenriched?.();
         } catch (err) {
-            setSaveError(err instanceof Error ? err.message : "Save failed");
+            setSaveError(toUserMessage(err, "Couldn't save lead details right now. Please try again."));
         } finally {
             setSaveLoading(false);
         }
@@ -534,12 +534,12 @@ function ExpandedRow({ lead, onReenriched }: { lead: Lead; onReenriched?: () => 
                 method: "POST",
                 headers: authHeaders(),
             });
-            if (!res.ok) throw new Error(await res.text());
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't refresh lead enrichment right now."));
             const json = await res.json();
             setResult(json);
             onReenriched?.();
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Enrichment failed");
+            setError(toUserMessage(err, "Couldn't refresh lead enrichment right now. Please try again."));
         } finally {
             setLoading(false);
         }
@@ -1347,10 +1347,12 @@ function AddLeadSheet({
             if (form.website) body.website = form.website;
             if (form.linkedinUrl) body.linkedinUrl = form.linkedinUrl;
             const res = await fetch(`/api/leads`, { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
-            if (!res.ok) { const json = await res.json(); throw new Error(json.error ?? "Failed to create lead"); }
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't add this lead. Please check the details and try again."));
+            }
             onSaved();
         } catch (err) {
-            setServerError(err instanceof Error ? err.message : "Something went wrong");
+            setServerError(toUserMessage(err, "Couldn't add this lead right now. Please try again."));
         } finally {
             setSaving(false);
         }
@@ -1719,7 +1721,7 @@ export default function LeadsPage() {
             setLeads(result.data);
             setMeta(result.meta);
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Failed to load leads");
+            setError(toUserMessage(err, "Couldn't load leads right now. Please try again in a moment."));
         } finally {
             setLoading(false);
         }

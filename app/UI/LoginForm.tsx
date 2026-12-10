@@ -12,6 +12,7 @@ import { ServerErrorBanner } from "../components/Servererrorbanner";
 import { validateLogin } from "../api/src/lib/helper";
 import type { LoginFieldError, FormStatus, AuthResponse } from "../api/src/lib/types";
 import { apiFetch } from "@/lib/api-fetch";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 export function LoginForm() {
     const router = useRouter();
@@ -52,19 +53,18 @@ export function LoginForm() {
                 body: JSON.stringify({ email, password }),
             });
 
-            const data: AuthResponse & { error?: string; message?: string } = await res.json();
-
             if (!res.ok) {
-                setServerError(data.error ?? data.message ?? "Invalid email or password.");
+                setServerError(await toUserErrorFromResponse(res, "Invalid email or password."));
                 setStatus("idle");
                 return;
             }
 
+            await res.json().catch(() => ({} as AuthResponse));
             setStatus("success");
             router.replace("/dashboard");
 
-        } catch {
-            setServerError("Network error. Please check your connection.");
+        } catch (err) {
+            setServerError(toUserMessage(err, "Couldn't connect right now. Check your internet connection and try again."));
             setStatus("idle");
         }
     }

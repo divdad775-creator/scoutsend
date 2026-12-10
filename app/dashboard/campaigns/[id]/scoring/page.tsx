@@ -3,14 +3,15 @@
 import { useState, useEffect, useCallback } from "react";
 import { useParams } from "next/navigation";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 const WEIGHT_KEYS = [
-    { key: "icpMatch",       label: "ICP Match",       description: "How closely the company matches your defined customer profile" },
-    { key: "intentStrength", label: "Intent Strength",  description: "Strength of buying intent signals (job posts, tech searches)" },
-    { key: "fundingSignals", label: "Funding Signals",  description: "Recent funding rounds or investment activity" },
-    { key: "hiringVelocity", label: "Hiring Velocity",  description: "Rate of team growth as a proxy for budget and scale" },
-    { key: "techFit",        label: "Tech Fit",         description: "Alignment of the company tech stack with your product" },
-    { key: "recency",        label: "Recency",          description: "How recently the qualifying signals were observed" },
+    { key: "icpMatch", label: "ICP Match", description: "How closely the company matches your defined customer profile" },
+    { key: "intentStrength", label: "Intent Strength", description: "Strength of buying intent signals (job posts, tech searches)" },
+    { key: "fundingSignals", label: "Funding Signals", description: "Recent funding rounds or investment activity" },
+    { key: "hiringVelocity", label: "Hiring Velocity", description: "Rate of team growth as a proxy for budget and scale" },
+    { key: "techFit", label: "Tech Fit", description: "Alignment of the company tech stack with your product" },
+    { key: "recency", label: "Recency", description: "How recently the qualifying signals were observed" },
 ] as const;
 
 type WeightKey = typeof WEIGHT_KEYS[number]["key"];
@@ -49,9 +50,9 @@ function WeightRing({ weights }: { weights: Weights }) {
     const balanced = Math.abs(total - 1) < 0.001;
 
     const segments = WEIGHT_KEYS.map(({ key }, i) => {
-        const pct  = weights[key];
+        const pct = weights[key];
         const dash = circumference * pct;
-        const gap  = circumference - dash;
+        const gap = circumference - dash;
         const el = (
             <circle
                 key={key}
@@ -156,11 +157,11 @@ export default function ScoringWeightsPage({ params }: { params?: { id?: string 
     const urlParams = useParams();
     const id = typeof urlParams.id === "string" ? urlParams.id : (params?.id ?? "");
 
-    const [weights,     setWeights]     = useState<Weights>(DEFAULTS);
-    const [saved,       setSaved]       = useState<Weights>(DEFAULTS);
-    const [loading,     setLoading]     = useState(true);
-    const [saving,      setSaving]      = useState(false);
-    const [error,       setError]       = useState<string | null>(null);
+    const [weights, setWeights] = useState<Weights>(DEFAULTS);
+    const [saved, setSaved] = useState<Weights>(DEFAULTS);
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState<string | null>(null);
     const [saveSuccess, setSaveSuccess] = useState(false);
     const [campaignName, setCampaignName] = useState("");
 
@@ -169,7 +170,7 @@ export default function ScoringWeightsPage({ params }: { params?: { id?: string 
         fetch(`/api/campaigns/${id}`)
             .then(r => r.ok ? r.json() : null)
             .then(data => { if (data?.name) setCampaignName(data.name); })
-            .catch(() => {});
+            .catch(() => { });
     }, [id]);
 
     useEffect(() => {
@@ -186,7 +187,7 @@ export default function ScoringWeightsPage({ params }: { params?: { id?: string 
         setSaveSuccess(false);
     }, []);
 
-    const handleReset  = useCallback(() => { setWeights(DEFAULTS); setSaveSuccess(false); }, []);
+    const handleReset = useCallback(() => { setWeights(DEFAULTS); setSaveSuccess(false); }, []);
     const handleRevert = useCallback(() => { setWeights(saved); setSaveSuccess(false); setError(null); }, [saved]);
 
     const handleSave = useCallback(async () => {
@@ -203,22 +204,21 @@ export default function ScoringWeightsPage({ params }: { params?: { id?: string 
                 body: JSON.stringify(weights),
             });
             if (!res.ok) {
-                const data = await res.json() as { error?: string };
-                throw new Error(data.error ?? "Save failed");
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't save scoring weights right now."));
             }
             setSaved(weights);
             setSaveSuccess(true);
             setTimeout(() => setSaveSuccess(false), 3000);
         } catch (err) {
-            setError(err instanceof Error ? err.message : "Save failed");
+            setError(toUserMessage(err, "Couldn't save scoring weights right now. Please try again."));
         } finally {
             setSaving(false);
         }
     }, [weights, id]);
 
-    const total    = sumWeights(weights);
+    const total = sumWeights(weights);
     const balanced = Math.abs(total - 1) < 0.001;
-    const dirty    = JSON.stringify(weights) !== JSON.stringify(saved);
+    const dirty = JSON.stringify(weights) !== JSON.stringify(saved);
 
     if (loading) {
         return (

@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { TopBar } from "@/app/components/dashboard/TopBar";
 import { Check, Zap, CreditCard, Sparkles, ExternalLink, AlertCircle } from "lucide-react";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 interface Subscription {
   id: string;
@@ -32,11 +33,11 @@ function BillingContent() {
     setError(null);
     try {
       const res = await fetch("/api/billing/subscription", { credentials: "include" });
-      if (!res.ok) throw new Error("Failed to load subscription details.");
+      if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't load your subscription details right now."));
       const data = await res.json();
       setSub(data.subscription);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load subscription.");
+      setError(toUserMessage(err, "Couldn't load your subscription details right now. Please try again."));
     } finally {
       setLoading(false);
     }
@@ -56,13 +57,15 @@ function BillingContent() {
         credentials: "include",
         body: JSON.stringify({ tier }),
       });
+      if (!res.ok) {
+        throw new Error(await toUserErrorFromResponse(res, "Billing checkout is temporarily unavailable. Please try again shortly."));
+      }
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Failed to initiate checkout");
       if (data.url) {
         window.location.href = data.url;
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upgrade failed");
+      setError(toUserMessage(err, "Billing checkout is temporarily unavailable. Please try again shortly."));
       setActionLoading(null);
     }
   }
@@ -76,13 +79,15 @@ function BillingContent() {
         headers: { "Content-Type": "application/json" },
         credentials: "include",
       });
+      if (!res.ok) {
+        throw new Error(await toUserErrorFromResponse(res, "Couldn't open your billing portal right now. Please try again shortly."));
+      }
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Failed to open portal");
       if (data.url) {
         window.location.href = data.url;
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Portal redirect failed");
+      setError(toUserMessage(err, "Couldn't open your billing portal right now. Please try again shortly."));
       setActionLoading(null);
     }
   }

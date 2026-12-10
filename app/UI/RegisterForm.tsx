@@ -11,6 +11,7 @@ import { AuthToggle } from "../components/AuthToggle";
 import { ServerErrorBanner } from "../components/Servererrorbanner";
 import { validateRegister } from "../api/src/lib/helper";
 import type { RegisterFieldError, FormStatus, AuthResponse } from "../api/src/lib/types";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 export function RegisterForm() {
     const router = useRouter();
@@ -60,18 +61,17 @@ export function RegisterForm() {
                 body: JSON.stringify({ firstName, lastName, email, password }),
             });
 
-            const data: AuthResponse & { error?: string; message?: string } = await res.json();
-
             if (!res.ok) {
-                setServerError(data.error ?? data.message ?? "Registration failed. Please try again.");
+                setServerError(await toUserErrorFromResponse(res, "Couldn't create your account right now. Please try again."));
                 setStatus("idle");
                 return;
             }
 
+            await res.json().catch(() => ({} as AuthResponse));
             setStatus("success");
             router.push("/dashboard");
-        } catch {
-            setServerError("Network error. Please check your connection.");
+        } catch (err) {
+            setServerError(toUserMessage(err, "Couldn't connect right now. Check your internet connection and try again."));
             setStatus("idle");
         }
     }

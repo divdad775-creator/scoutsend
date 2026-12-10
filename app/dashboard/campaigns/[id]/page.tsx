@@ -8,6 +8,7 @@ import { CampaignBadge } from "@/app/components/dashboard/badges";
 import { TopBar } from "@/app/components/dashboard/TopBar";
 import { SenderRequiredModal } from "@/app/components/campaigns/SenderRequiredModal";
 import { useCampaignEventsContext, CampaignSSEEvent } from "@/app/context/CampaignEventsContext";
+import { isTechnicalLeak, sanitizeUserMessage, toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 const LIVE_EVENT_CAP = 30;
 
@@ -152,18 +153,18 @@ const PAUSE_REASON_LABELS: Record<string, string> = {
     HEALTH_CHECK_FAILED: "Domain health check failed",
 };
 
-const FAILURE_RECOVERY_STEPS: Record<string, { label: string; action: string; href: string | null }> = {
-    DNS_RECORD_MISSING: { label: "DNS records missing or invalid", action: "Fix SPF, DKIM, and DMARC records in your domain settings, then re-verify before relaunching.", href: "/dashboard/domains" },
-    CREDENTIALS_EXPIRED: { label: "Mailbox credentials expired", action: "Re-authenticate your sending mailbox in Mailboxes, then relaunch.", href: "/dashboard/mailboxes" },
-    LINKEDIN_AUTH_FAILED: { label: "LinkedIn session expired", action: "Re-connect your LinkedIn account in Channels → LinkedIn Accounts, then relaunch.", href: "/dashboard/linkedin-accounts" },
-    API_LIMIT_REACHED: { label: "API rate limit hit", action: "The AI agent hit a rate limit. Wait a few minutes, then relaunch — it will retry automatically.", href: null },
-    NO_SENDER_CONFIGURED: { label: "No sender configured", action: "Assign a Sender Domain and Sender Mailbox in campaign settings before relaunching.", href: null },
-    SENDER_UNHEALTHY: { label: "Sender connection needs attention", action: "Check your sending mailbox connection in Mailboxes — it may need re-authentication.", href: "/dashboard/mailboxes" },
-    COMPLIANCE_BLOCKED: { label: "Email copy blocked by compliance", action: "Review your ICP description and messaging guidelines in campaign settings, then relaunch to regenerate copy.", href: null },
-    PIPELINE_TIMEOUT: { label: "Pipeline timed out", action: "The AI agent timed out after 30 minutes. Relaunch — it will resume from where it stopped.", href: null },
-    NO_LEADS: { label: "No leads in campaign", action: "Add at least one lead to the campaign before launching.", href: null },
-    NO_SEQUENCE: { label: "No email sequence steps", action: "Add at least one email sequence step in the Sequence tab before launching.", href: null },
-    UNKNOWN_ERROR: { label: "Unexpected pipeline error", action: "Check AI Traces in Settings for details. If the issue persists, contact support.", href: "/dashboard/settings/ai-traces" },
+const FAILURE_RECOVERY_STEPS: Record<string, { badge: string; label: string; action: string; href: string | null }> = {
+    DNS_RECORD_MISSING: { badge: "Domain DNS", label: "Domain authentication needs attention", action: "Verify your SPF, DKIM, and DMARC records in Domain Settings before relaunching.", href: "/dashboard/domains" },
+    CREDENTIALS_EXPIRED: { badge: "Mailbox Setup", label: "Mailbox connection expired", action: "Reconnect your sending mailbox in Mailboxes, then relaunch.", href: "/dashboard/mailboxes" },
+    LINKEDIN_AUTH_FAILED: { badge: "LinkedIn Setup", label: "LinkedIn connection expired", action: "Reconnect your LinkedIn account in LinkedIn Accounts, then relaunch.", href: "/dashboard/linkedin-accounts" },
+    API_LIMIT_REACHED: { badge: "High Traffic", label: "Processing paused briefly", action: "We hit a temporary capacity limit. Wait a few minutes, then click Retry Pipeline — it will continue automatically.", href: null },
+    NO_SENDER_CONFIGURED: { badge: "Sender Needed", label: "Connect a sending account", action: "Assign a sending domain, mailbox, or LinkedIn account before launching.", href: null },
+    SENDER_UNHEALTHY: { badge: "Mailbox Setup", label: "Sending mailbox needs attention", action: "Check your sending mailbox connection in Mailboxes — it may need re-authentication.", href: "/dashboard/mailboxes" },
+    COMPLIANCE_BLOCKED: { badge: "Content Review", label: "Draft wording needs review", action: "Review your ICP description and messaging guidelines in campaign settings, then relaunch.", href: null },
+    PIPELINE_TIMEOUT: { badge: "Paused Safely", label: "Processing took longer than expected", action: "Your leads and drafts are safe. Click Retry Pipeline to continue where it left off.", href: null },
+    NO_LEADS: { badge: "Leads Needed", label: "Add leads to this campaign", action: "Discover or import at least one lead before launching.", href: null },
+    NO_SEQUENCE: { badge: "Sequence Needed", label: "Add email sequence steps", action: "Add at least one sequence step in the Sequence tab before launching.", href: null },
+    UNKNOWN_ERROR: { badge: "Paused Safely", label: "Campaign paused due to a temporary issue", action: "Your leads and drafts are safe. Click Retry Pipeline above to continue where it left off, or contact support if this keeps happening.", href: null },
 };
 
 function formatRelativeTime(iso: string): string {
@@ -201,7 +202,8 @@ function FailedCampaignBanner({
 
     const codeMatch = message?.match(/^\[([A-Z_]+)\]\s*(.*)$/);
     const code = passedErrorCode ?? codeMatch?.[1] ?? "UNKNOWN_ERROR";
-    const detailText = codeMatch?.[2]?.trim() || message?.replace(/^\[[A-Z_]+\]\s*/, "")?.trim() || null;
+    const rawDetail = codeMatch?.[2]?.trim() || message?.replace(/^\[[A-Z_]+\]\s*/, "")?.trim() || null;
+    const detailText = rawDetail && !isTechnicalLeak(rawDetail) ? sanitizeUserMessage(rawDetail, "") : null;
     const recovery = FAILURE_RECOVERY_STEPS[code] ?? FAILURE_RECOVERY_STEPS["UNKNOWN_ERROR"];
     const ctaHref = recovery.href;
 
@@ -263,7 +265,7 @@ function FailedCampaignBanner({
                 </div>
                 <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-[9px] font-bold tracking-widest uppercase px-1.5 py-0.5 rounded bg-[var(--red)]/15 text-[var(--red-text)] border border-[var(--red)]/20 font-mono">{code}</span>
+                        <span className="text-[9px] font-bold tracking-widest uppercase px-1.5 py-0.5 rounded bg-[var(--red)]/15 text-[var(--red-text)] border border-[var(--red)]/20">{recovery.badge}</span>
                         <p className="text-xs font-semibold text-[var(--red-text)]">{recovery.label}</p>
                     </div>
                     <p className="text-[11px] text-[var(--text-secondary)] mt-1 leading-relaxed">
@@ -303,7 +305,7 @@ function PauseHealthBanner({
     if (dismissed) return null;
 
     const label = reason
-        ? (PAUSE_REASON_LABELS[reason] ?? reason.replace(/_/g, " ").toLowerCase())
+        ? (PAUSE_REASON_LABELS[reason] ?? "deliverability protection active")
         : null;
 
     return (
@@ -462,7 +464,9 @@ function CampaignDetailPageInner() {
                 if (mounted.current) setError("Campaign not found.");
                 return false;
             }
-            if (!res.ok) throw new Error(`Server error ${res.status}`);
+            if (!res.ok) {
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't load this campaign right now."));
+            }
 
             const raw = await res.json() as Campaign & { queueJobs?: { errorMessage: string | null }[] };
             const data: Campaign = {
@@ -490,12 +494,10 @@ function CampaignDetailPageInner() {
         } catch (err) {
             if (err instanceof DOMException && err.name === "AbortError") return false;
 
-            const message = err instanceof Error ? err.message : "Failed to load campaign.";
+            const message = toUserMessage(err, "Couldn't load this campaign right now. Please try again.");
 
-            if (!initialLoadCompleteRef.current) {
+            if (!initialLoadCompleteRef.current && mounted.current) {
                 setError(message);
-            } else if (mounted.current) {
-                setActionError(`Refresh failed: ${message}`);
             }
             return false;
         } finally {
@@ -589,13 +591,12 @@ function CampaignDetailPageInner() {
         try {
             const res = await apiRequest(`/api/campaigns/${campaign.id}/pause`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? `Request failed (${res.status})`);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't pause this campaign right now."));
             }
             await fetchCampaign();
         } catch (err) {
             if (mounted.current) {
-                setActionError(err instanceof Error ? err.message : "Failed to pause campaign.");
+                setActionError(toUserMessage(err, "Couldn't pause this campaign right now. Please try again."));
             }
         } finally {
             if (mounted.current) setIsPausing(false);
@@ -614,24 +615,24 @@ function CampaignDetailPageInner() {
                     const issues: string[] = [];
                     let errorCode = "UNKNOWN_ERROR";
                     if (!preflight.checks?.sender?.configured) {
-                        issues.push("No sender configured");
+                        issues.push("Connect a sending account");
                         errorCode = "NO_SENDER_CONFIGURED";
                     } else if (!preflight.checks?.sender?.valid) {
-                        issues.push("Sender is not healthy");
+                        issues.push("Sending mailbox needs attention");
                         if (errorCode === "UNKNOWN_ERROR") errorCode = "SENDER_UNHEALTHY";
                     }
                     if (!preflight.checks?.sequence?.valid) {
-                        const seqErr = preflight.checks?.sequence?.error || "No sequence steps configured";
-                        issues.push(seqErr);
+                        const seqErr = preflight.checks?.sequence?.error || "Add at least one sequence step";
+                        issues.push(sanitizeUserMessage(seqErr, "Add at least one sequence step"));
                         if (errorCode === "UNKNOWN_ERROR") errorCode = "NO_SEQUENCE";
                     }
                     if (!preflight.checks?.leads?.valid) {
-                        issues.push(`No leads (${preflight.checks?.leads?.count ?? 0} found)`);
+                        issues.push("Add at least one lead");
                         if (errorCode === "UNKNOWN_ERROR") errorCode = "NO_LEADS";
                     }
                     if (preflight.checks?.sender?.configured && !preflight.checks?.dns?.valid) {
                         const missing = [!preflight.checks.dns.spf && "SPF", !preflight.checks.dns.dkim && "DKIM", !preflight.checks.dns.dmarc && "DMARC"].filter(Boolean).join(", ");
-                        issues.push(`DNS records missing or invalid (${missing})`);
+                        issues.push(`Verify domain DNS (${missing})`);
                         if (errorCode === "UNKNOWN_ERROR") errorCode = "DNS_RECORD_MISSING";
                     }
                     const errorMsg = issues.join(" · ");
@@ -651,15 +652,12 @@ function CampaignDetailPageInner() {
             }
             const res = await apiRequest(`/api/campaigns/${campaign.id}/run`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                const errorMsg = body?.error ?? `Request failed (${res.status})`;
-                throw new Error(errorMsg);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start this campaign right now."));
             }
             await fetchCampaign();
         } catch (err) {
             if (mounted.current) {
-                const errorMsg = err instanceof Error ? err.message : "Failed to start campaign.";
-                setActionError(errorMsg);
+                setActionError(toUserMessage(err, "Couldn't start this campaign right now. Please try again."));
             }
         } finally {
             if (mounted.current) setIsActioning(false);
@@ -673,13 +671,12 @@ function CampaignDetailPageInner() {
         try {
             const res = await apiRequest(`/api/campaigns/${campaign.id}/resume`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? `Request failed (${res.status})`);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't resume this campaign right now."));
             }
             await fetchCampaign();
         } catch (err) {
             if (mounted.current) {
-                setActionError(err instanceof Error ? err.message : "Failed to resume campaign.");
+                setActionError(toUserMessage(err, "Couldn't resume this campaign right now. Please try again."));
             }
         } finally {
             if (mounted.current) setIsActioning(false);
@@ -693,13 +690,12 @@ function CampaignDetailPageInner() {
         try {
             const res = await apiRequest(`/api/campaigns/${campaign.id}/discover`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? `Request failed (${res.status})`);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start lead discovery right now."));
             }
             await fetchCampaign();
         } catch (err) {
             if (mounted.current) {
-                setActionError(err instanceof Error ? err.message : "Failed to start discovery.");
+                setActionError(toUserMessage(err, "Couldn't start lead discovery right now. Please try again."));
             }
         } finally {
             if (mounted.current) setIsDiscovering(false);
@@ -713,13 +709,12 @@ function CampaignDetailPageInner() {
         try {
             const res = await apiRequest(`/api/campaigns/${campaign.id}/top-up`, { method: "POST" });
             if (!res.ok) {
-                const body = await res.json().catch(() => null);
-                throw new Error(body?.error ?? `Request failed (${res.status})`);
+                throw new Error(await toUserErrorFromResponse(res, "Couldn't start finding additional leads right now."));
             }
             await fetchCampaign();
         } catch (err) {
             if (mounted.current) {
-                setActionError(err instanceof Error ? err.message : "Failed to start lead top-up.");
+                setActionError(toUserMessage(err, "Couldn't start finding additional leads right now. Please try again."));
             }
         } finally {
             if (mounted.current) setIsToppingUp(false);
@@ -764,13 +759,29 @@ function CampaignDetailPageInner() {
     }
 
     if (error || !campaign) {
+        const isNotFound = error === "Campaign not found." || error === "Invalid campaign ID.";
         return (
-            <div className="flex items-center justify-center h-full">
-                <div className="text-center space-y-3">
-                    <p className="text-sm font-medium text-[var(--text-secondary)]">{error ?? "Campaign not found."}</p>
-                    <Link href="/dashboard/campaigns" className="text-xs text-[var(--red-text)] hover:underline">
-                        ← Back to Campaigns
-                    </Link>
+            <div className="flex items-center justify-center h-full px-6">
+                <div className="text-center space-y-3 max-w-md">
+                    <p className="text-sm font-medium text-[var(--text-primary)]">{error ?? "Campaign not found."}</p>
+                    <div className="flex items-center justify-center gap-4 pt-1">
+                        {!isNotFound && id && (
+                            <button
+                                onClick={() => {
+                                    initialLoadCompleteRef.current = false;
+                                    setInitialLoading(true);
+                                    setError(null);
+                                    void fetchCampaign();
+                                }}
+                                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-[var(--red)] text-white hover:bg-[var(--red-dim)] transition-colors"
+                            >
+                                Try again
+                            </button>
+                        )}
+                        <Link href="/dashboard/campaigns" className="text-xs text-[var(--text-secondary)] hover:text-[var(--red-text)] hover:underline">
+                            ← Back to Campaigns
+                        </Link>
+                    </div>
                 </div>
             </div>
         );
@@ -830,7 +841,7 @@ function CampaignDetailPageInner() {
     }
 
     return (
-        <div className="flex flex-col h-full overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <TopBar
                 title={campaign.name}
                 breadcrumbs={[{ label: "Campaigns", href: "/dashboard/campaigns" }]}
@@ -965,7 +976,7 @@ function CampaignDetailPageInner() {
                 />
             )}
 
-            <header className="flex-shrink-0 border-b border-[var(--border)] bg-[var(--navy-mid)]">
+            <header className="relative flex-shrink-0 border-b border-[var(--border)] bg-[var(--navy-mid)]">
                 <div className="flex items-center justify-between gap-4 px-6 py-2">
                     <div className="flex items-center gap-3 flex-wrap text-[11px] text-[var(--text-muted)]">
                         <CampaignBadge status={campaign.status} />
@@ -1073,15 +1084,35 @@ function CampaignDetailPageInner() {
                 )}
 
                 {narrativeOpen && (
-                    <div className="px-6 pb-3 border-t border-[var(--border)] pt-2 bg-[var(--navy-deep)]/35">
-                        <Suspense fallback={
-                            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] py-1">
-                                <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
-                                Loading AI summary…
+                    <div
+                        className={
+                            activeTab === "pipeline"
+                                ? "px-6 pb-3 border-t border-[var(--border)] pt-2 bg-[var(--navy-deep)]/35"
+                                : "absolute left-0 right-0 top-full z-30 px-6 pb-3 border-t border-b border-[var(--border)] pt-2 bg-[var(--navy-mid)] shadow-2xl max-h-[40vh] overflow-y-auto"
+                        }
+                    >
+                        <div className={activeTab === "pipeline" ? "" : "flex items-start justify-between gap-4"}>
+                            <div className="flex-1 min-w-0">
+                                <Suspense fallback={
+                                    <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] py-1">
+                                        <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
+                                        Loading AI summary…
+                                    </div>
+                                }>
+                                    <CampaignNarrativeLazy campaignId={campaign.id} />
+                                </Suspense>
                             </div>
-                        }>
-                            <CampaignNarrativeLazy campaignId={campaign.id} />
-                        </Suspense>
+                            {activeTab !== "pipeline" && (
+                                <button
+                                    type="button"
+                                    onClick={toggleNarrative}
+                                    aria-label="Collapse AI summary"
+                                    className="text-[11px] font-medium px-2 py-1 rounded border border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] flex-shrink-0"
+                                >
+                                    Collapse
+                                </button>
+                            )}
+                        </div>
                     </div>
                 )}
             </header>
@@ -1114,38 +1145,38 @@ function CampaignDetailPageInner() {
                 ))}
             </nav>
 
-            <div className="flex-1 overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
                 <Suspense fallback={
                     <div className="flex items-center justify-center h-48 text-xs text-[var(--text-muted)] gap-2">
                         <svg className="animate-spin text-[var(--red-text)]" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>
                         Loading tab data…
                     </div>
                 }>
-                    <div role="tabpanel" id="panel-pipeline" aria-labelledby="tab-pipeline" hidden={activeTab !== "pipeline"} className="h-full overflow-y-auto">
+                    <div role="tabpanel" id="panel-pipeline" aria-labelledby="tab-pipeline" hidden={activeTab !== "pipeline"} className={activeTab === "pipeline" ? "flex-1 min-h-0 overflow-y-auto" : "hidden"}>
                         {activeTab === "pipeline" && (
                             <PipelineTabLazy key={statsRevision} campaignId={campaign.id} status={campaign.status} liveEvents={liveEvents} />
                         )}
                     </div>
-                    <div role="tabpanel" id="panel-leads" aria-labelledby="tab-leads" hidden={activeTab !== "leads"} className="h-full overflow-hidden">
+                    <div role="tabpanel" id="panel-leads" aria-labelledby="tab-leads" hidden={activeTab !== "leads"} className={activeTab === "leads" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
                         {activeTab === "leads" && <LeadsTabLazy campaignId={campaign.id} campaign={campaign} />}
                     </div>
-                    <div role="tabpanel" id="panel-messages" aria-labelledby="tab-messages" hidden={activeTab !== "messages"} className="h-full overflow-hidden">
+                    <div role="tabpanel" id="panel-messages" aria-labelledby="tab-messages" hidden={activeTab !== "messages"} className={activeTab === "messages" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
                         {activeTab === "messages" && <MessagesTabLazy campaignId={campaign.id} onSendComplete={() => setStatsRevision((r) => r + 1)} />}
                     </div>
-                    <div role="tabpanel" id="panel-deliverability" aria-labelledby="tab-deliverability" hidden={activeTab !== "deliverability"} className="h-full overflow-y-auto">
+                    <div role="tabpanel" id="panel-deliverability" aria-labelledby="tab-deliverability" hidden={activeTab !== "deliverability"} className={activeTab === "deliverability" ? "flex-1 min-h-0 overflow-y-auto" : "hidden"}>
                         {activeTab === "deliverability" && <DeliverabilityTabLazy key={statsRevision} campaignId={campaign.id} />}
                     </div>
-                    <div role="tabpanel" id="panel-discovery" aria-labelledby="tab-discovery" hidden={activeTab !== "discovery"} className="h-full overflow-y-auto">
+                    <div role="tabpanel" id="panel-discovery" aria-labelledby="tab-discovery" hidden={activeTab !== "discovery"} className={activeTab === "discovery" ? "flex-1 min-h-0 overflow-y-auto" : "hidden"}>
                         {activeTab === "discovery" && (
                             <div className="px-6 py-6">
                                 <DiscoveryRunsPanelLazy campaignId={campaign.id} />
                             </div>
                         )}
                     </div>
-                    <div role="tabpanel" id="panel-signals" aria-labelledby="tab-signals" hidden={activeTab !== "signals"} className="h-full overflow-hidden">
+                    <div role="tabpanel" id="panel-signals" aria-labelledby="tab-signals" hidden={activeTab !== "signals"} className={activeTab === "signals" ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "hidden"}>
                         {activeTab === "signals" && <SignalsTabLazy campaignId={campaign.id} />}
                     </div>
-                    <div role="tabpanel" id="panel-sequence" aria-labelledby="tab-sequence" hidden={activeTab !== "sequence"} className="h-full overflow-y-auto">
+                    <div role="tabpanel" id="panel-sequence" aria-labelledby="tab-sequence" hidden={activeTab !== "sequence"} className={activeTab === "sequence" ? "flex-1 min-h-0 overflow-y-auto" : "hidden"}>
                         {activeTab === "sequence" && <SequenceTabLazy campaignId={campaign.id} />}
                     </div>
                 </Suspense>

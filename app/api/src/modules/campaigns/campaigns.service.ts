@@ -2,6 +2,7 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { z } from "zod";
 import { NotFoundError, ForbiddenError, ValidationError, ConflictError } from "../../lib/errors";
+import { HttpError } from "../../lib/errors/http-error";
 import {
   createCampaignSchema,
   updateCampaignSchema,
@@ -11,17 +12,57 @@ import { validateSequenceSteps } from "../sequences/sequence.service";
 import { verifySenderDomainDnsInternal } from "../senderDomain/senderDomain.services";
 import { verifyMailboxDns } from "../senderMailbox/senderMailbox.services";
 import { hasConfiguredEmailMailbox } from "../../lib/send/campaign-mailbox-pool";
+import {
+  countCampaignEstimatedDelivered,
+  formatDeliveredLabel,
+} from "../../lib/message/estimated-delivery";
 import { logger } from "../../lib/logger";
+
+async function resolveMailboxIds(
+  db: Prisma.TransactionClient,
+  ids: string[],
+  orgId: string,
+  userId: string
+): Promise<string[]> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return unique;
+  const usable = await db.senderMailbox.findMany({
+    where: {
+      id: { in: unique },
+      health: { notIn: ["BLOCKED"] },
+      OR: [{ orgId }, { createdById: userId }],
+    },
+    select: { id: true },
+  });
+  if (usable.length !== unique.length) {
+    throw new HttpError(
+      422,
+      "Invalid sender mailbox selection",
+      "INVALID_SENDER_MAILBOX",
+      "One or more selected mailboxes are unavailable or blocked."
+    );
+  }
+  return unique;
+}
 
 export async function createCampaign(
   data: z.infer<typeof createCampaignSchema>,
   createdById: string,
   orgId: string
 ) {
-  const { provenStats, ...rest } = data;
+  const { provenStats, requireVerifiedEmailForGeneration, senderMailboxIds, ...rest } = data;
+  const mailboxIds = senderMailboxIds
+    ? await resolveMailboxIds(prisma, senderMailboxIds, orgId, createdById)
+    : null;
   return prisma.campaign.create({
     data: {
       ...rest,
+      ...(mailboxIds && {
+        senderMailboxId: mailboxIds[0] ?? null,
+        senderMailboxes: { connect: mailboxIds.map((id) => ({ id })) },
+      }),
+      requireVerifiedEmailForGeneration:
+        requireVerifiedEmailForGeneration ?? true,
       createdById,
       orgId,
       ...(provenStats !== undefined && {
@@ -109,6 +150,7 @@ export async function getCampaignById(
           label: true,
         },
       },
+      senderMailboxes: { select: { id: true, emailAddress: true, label: true } },
       senderDomain: {
         select: {
           domain: true,
@@ -130,6 +172,7 @@ export async function getCampaignById(
 export async function updateCampaign(
   id: string,
   orgId: string,
+  userId: string,
   data: z.infer<typeof updateCampaignSchema>
 ) {
   return prisma.$transaction(async (tx) => {
@@ -150,11 +193,18 @@ export async function updateCampaign(
       throw new NotFoundError("Campaign");
     }
 
-    const { provenStats, ...rest } = data;
+    const { provenStats, senderMailboxIds, ...rest } = data;
+    const mailboxIds = senderMailboxIds
+      ? await resolveMailboxIds(tx, senderMailboxIds, orgId, userId)
+      : null;
     return tx.campaign.update({
       where: { id },
       data: {
         ...rest,
+        ...(mailboxIds && {
+          senderMailboxId: mailboxIds[0] ?? null,
+          senderMailboxes: { set: mailboxIds.map((id) => ({ id })) },
+        }),
         ...(provenStats !== undefined && {
           provenStats: provenStats === null ? Prisma.DbNull : (provenStats as Prisma.InputJsonValue),
         }),
@@ -219,8 +269,9 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
   const runnableStatuses = ["DRAFT", "FAILED"];
   if (!runnableStatuses.includes(campaign.status)) {
     const err = new Error(
-      `Campaign cannot be started from status "${campaign.status}". ` +
-      `Only DRAFT or FAILED campaigns can be run. Use /pause or /resume for active campaigns.`
+      campaign.status === "PAUSED"
+        ? "This campaign is paused. Use Resume to continue where it left off."
+        : "This campaign is already running or completed."
     );
     (err as NodeJS.ErrnoException).code = "NOT_RUNNABLE";
     throw err;
@@ -231,7 +282,7 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
   });
   if (leadCount === 0) {
     throw new ValidationError(
-      `Campaign "${campaign.name}" has no leads. Add at least one lead before running.`
+      `Campaign "${campaign.name}" needs at least one lead before launching.`
     );
   }
 
@@ -241,8 +292,7 @@ export async function runCampaign(id: string, orgId: string, userId: string) {
     !campaign.linkedInAccountId
   ) {
     throw new ValidationError(
-      `Campaign "${campaign.name}" has no sender configured. ` +
-      `Set a senderMailboxId, senderDomainId, or linkedInAccountId before running.`
+      `Connect a sending mailbox, domain, or LinkedIn account before launching "${campaign.name}".`
     );
   }
 
@@ -336,7 +386,8 @@ export async function getCampaignPipelineStats(campaignId: string, orgId: string
   type DeliveryRow = { state: string; cnt: bigint };
   type ApprovalRow = { status: string; cnt: bigint };
 
-  const [leadsTotal, deliveryRows, approvalRows, activeJob] = await Promise.all([
+  const now = new Date();
+  const [leadsTotal, deliveryRows, approvalRows, activeJob, emailsEstimatedDelivered] = await Promise.all([
     prisma.lead.count({ where: { campaignId, deletedAt: null } }),
     prisma.$queryRaw<DeliveryRow[]>`
       SELECT om."deliveryState" AS state, COUNT(*) AS cnt
@@ -368,6 +419,7 @@ export async function getCampaignPipelineStats(campaignId: string, orgId: string
         updatedAt: true,
       },
     }),
+    countCampaignEstimatedDelivered(prisma, campaignId, now),
   ]);
 
   const d = new Map(deliveryRows.map((r) => [r.state, Number(r.cnt)]));
@@ -380,6 +432,11 @@ export async function getCampaignPipelineStats(campaignId: string, orgId: string
     (d.get("REPLIED") ?? 0);
 
   const emailsOpened = (d.get("OPENED") ?? 0) + (d.get("REPLIED") ?? 0);
+  const confirmedDelivered =
+    (d.get("DELIVERED") ?? 0) +
+    (d.get("OPENED") ?? 0) +
+    (d.get("REPLIED") ?? 0);
+  const emailsDelivered = confirmedDelivered + emailsEstimatedDelivered;
 
   return {
     leadsTotal,
@@ -392,7 +449,9 @@ export async function getCampaignPipelineStats(campaignId: string, orgId: string
     messagesRejected: a.get("REJECTED") ?? 0,
     emailsQueued: d.get("QUEUED") ?? 0,
     emailsSent,
-    emailsDelivered: d.get("DELIVERED") ?? 0,
+    emailsDelivered,
+    emailsEstimatedDelivered,
+    emailsDeliveredLabel: formatDeliveredLabel(emailsEstimatedDelivered),
     emailsOpened,
     emailsReplied: d.get("REPLIED") ?? 0,
     emailsBounced: d.get("BOUNCED") ?? 0,

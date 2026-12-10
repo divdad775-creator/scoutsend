@@ -8,6 +8,7 @@ import { AuditSkeletonRow } from "@/app/components/audit/AuditSkeleton";
 import { AuditEmptyState } from "@/app/components/audit/AuditEmptyState";
 import { AuditFilters } from "@/app/components/audit/AuditFilters";
 import { AuditLogCard } from "@/app/components/audit/AuditLogCard";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 
 interface AuditResponse {
@@ -58,12 +59,12 @@ export default function AuditLogsPage() {
             if (opts.endDate) p.set("endDate", opts.endDate);
             try {
                 const res = await fetch(`/api/audit-logs?${p}`);
-                if (!res.ok) throw new Error(`Server error ${res.status}`);
+                if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't load activity logs right now."));
                 const json: AuditResponse = await res.json();
                 setLogs(json.data);
                 setMeta(json.meta);
             } catch (e) {
-                setError((e as Error).message);
+                setError(toUserMessage(e, "Couldn't load activity logs right now. Please try again."));
             } finally {
                 setLoading(false);
             }

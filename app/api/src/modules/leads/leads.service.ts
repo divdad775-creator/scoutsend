@@ -75,27 +75,98 @@ export async function createLead(data: z.infer<typeof createLeadSchema>) {
   }
 }
 
-export async function getLeads(query: z.infer<typeof getLeadsQuerySchema> & { userId?: string }) {
-  const { campaignId, page, limit, search, competitorSignal, recommendedAction, minScore, pipelineStage, emailStatus, userId } = query;
-  const skip = (page - 1) * limit;
+/**
+ * Build the Prisma `where` clause for paginated lead queries.
+ * Combines independent OR-based filters via `AND` so search and quick-filters compose safely.
+ */
+export function buildLeadWhereClause(
+  query: z.infer<typeof getLeadsQuerySchema> & { userId?: string }
+): Prisma.LeadWhereInput {
+  const {
+    campaignId,
+    search,
+    competitorSignal,
+    recommendedAction,
+    minScore,
+    pipelineStage,
+    emailStatus,
+    hasEmail,
+    scoreGt,
+    inSequence,
+    replied,
+    userId,
+  } = query;
 
-  const where: Prisma.LeadWhereInput = {
-    deletedAt: null,
-    ...(campaignId ? { campaignId } : userId ? { campaign: { createdById: userId } } : {}),
-    ...(search && {
+  const andConditions: Prisma.LeadWhereInput[] = [];
+
+  if (search) {
+    andConditions.push({
       OR: [
         { firstName: { contains: search, mode: "insensitive" } },
         { lastName: { contains: search, mode: "insensitive" } },
         { email: { contains: search, mode: "insensitive" } },
         { companyName: { contains: search, mode: "insensitive" } },
+        { title: { contains: search, mode: "insensitive" } },
       ],
-    }),
+    });
+  }
+
+  if (hasEmail === true) {
+    andConditions.push({
+      email: { not: null },
+      NOT: { email: "" },
+    });
+  } else if (hasEmail === false) {
+    andConditions.push({
+      OR: [{ email: null }, { email: "" }],
+    });
+  }
+
+  if (inSequence === true) {
+    andConditions.push({
+      OR: [{ stepStatuses: { some: {} } }, { outreachMessages: { some: {} } }],
+    });
+  } else if (inSequence === false) {
+    andConditions.push({
+      stepStatuses: { none: {} },
+      outreachMessages: { none: {} },
+    });
+  }
+
+  if (replied === true) {
+    andConditions.push({
+      OR: [
+        { replies: { some: {} } },
+        { outreachMessages: { some: { deliveryState: "REPLIED" } } },
+      ],
+    });
+  } else if (replied === false) {
+    andConditions.push({
+      replies: { none: {} },
+      outreachMessages: { none: { deliveryState: "REPLIED" } },
+    });
+  }
+
+  return {
+    deletedAt: null,
+    ...(campaignId ? { campaignId } : userId ? { campaign: { createdById: userId } } : {}),
     ...(competitorSignal !== undefined && { competitorSignal }),
-    ...(recommendedAction ? { recommendedAction: recommendedAction as Prisma.LeadWhereInput['recommendedAction'] } : {}),
-    ...(pipelineStage ? { pipelineStage: pipelineStage as Prisma.LeadWhereInput['pipelineStage'] } : {}),
-    ...(emailStatus ? { emailStatus: emailStatus as Prisma.LeadWhereInput['emailStatus'] } : {}),
-    ...(minScore !== undefined ? { qualificationScore: { gte: minScore > 1 ? minScore / 100 : minScore } } : {}),
+    ...(recommendedAction ? { recommendedAction: recommendedAction as Prisma.LeadWhereInput["recommendedAction"] } : {}),
+    ...(pipelineStage ? { pipelineStage: pipelineStage as Prisma.LeadWhereInput["pipelineStage"] } : {}),
+    ...(emailStatus ? { emailStatus: emailStatus as Prisma.LeadWhereInput["emailStatus"] } : {}),
+    ...(scoreGt !== undefined
+      ? { qualificationScore: { gt: scoreGt > 1 ? scoreGt / 100 : scoreGt } }
+      : minScore !== undefined
+        ? { qualificationScore: { gte: minScore > 1 ? minScore / 100 : minScore } }
+        : {}),
+    ...(andConditions.length > 0 ? { AND: andConditions } : {}),
   };
+}
+
+export async function getLeads(query: z.infer<typeof getLeadsQuerySchema> & { userId?: string }) {
+  const { page, limit } = query;
+  const skip = (page - 1) * limit;
+  const where = buildLeadWhereClause(query);
 
   const [leads, total] = await prisma.$transaction([
     prisma.lead.findMany({
@@ -111,13 +182,16 @@ export async function getLeads(query: z.infer<typeof getLeadsQuerySchema> & { us
         title: true,
         companyName: true,
         website: true,
+        domain: true,
         linkedinUrl: true,
         qualificationScore: true,
         qualificationReason: true,
         recommendedAction: true,
         pipelineStage: true,
         emailStatus: true,
+        emailValidationStatus: true,
         emailVerified: true,
+        emailVerifiedAddress: true,
         breakdownScores: true,
         enrichmentData: true,
         lastEnrichedAt: true,

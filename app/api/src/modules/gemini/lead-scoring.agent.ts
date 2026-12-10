@@ -36,7 +36,7 @@ export interface ScoringResult {
     | "DISQUALIFY";
 }
 
-interface ScoringWeights {
+export interface ScoringWeights {
     icpMatch: number;
     intentStrength: number;
     fundingSignals: number;
@@ -51,13 +51,19 @@ interface ScoringWeights {
  */
 export const SCORING_COMPLETION_TOOL_NAME = "returnResult";
 
-function buildScoringSystemPrompt(weights: ScoringWeights): string {
+function buildScoringSystemPrompt(
+    weights: ScoringWeights,
+    options: { requireToolCall?: boolean } = {},
+): string {
     const pct = (v: number) => `${Math.round(v * 100)}%`;
+    const responseInstruction = options.requireToolCall === false
+        ? "Return ONLY one valid JSON object. Do not call tools, return markdown, or include conversational text."
+        : `You must always call the ${SCORING_COMPLETION_TOOL_NAME} tool to return the result. Do not return plain conversational text or explain your thought process in conversational text.`;
 
     return `You are an expert B2B lead scoring engine. Score a lead across six dimensions by returning breakdownScores (0–100 each), evidenceTriggers, and qualificationReason.
-You must always call the ${SCORING_COMPLETION_TOOL_NAME} tool to return the result. Do not return plain conversational text or explain your thought process in conversational text.
+${responseInstruction}
 
-These weights determine how your breakdownScores combine into the lead's overall weighted score. We compute that weighted score — and the resulting recommended action — from your breakdownScores ourselves:
+These weights determine how your breakdownScores combine into the lead's overall weighted score. The application computes that weighted score — and the resulting recommended action — from your breakdownScores:
   icpMatch        → ${pct(weights.icpMatch)}
   intentStrength  → ${pct(weights.intentStrength)}
   fundingSignals  → ${pct(weights.fundingSignals)}
@@ -79,6 +85,11 @@ const DEFAULT_SCORING_WEIGHTS: ScoringWeights = {
 
 export const LEAD_SCORING_SYSTEM_PROMPT = buildScoringSystemPrompt(
     DEFAULT_SCORING_WEIGHTS,
+);
+
+export const LEAD_SCORING_JSON_SYSTEM_PROMPT = buildScoringSystemPrompt(
+    DEFAULT_SCORING_WEIGHTS,
+    { requireToolCall: false },
 );
 
 export const QUALIFICATION_THRESHOLD = 0.4;
@@ -398,6 +409,34 @@ function computeRecommendedAction(
     return "DISQUALIFY";
 }
 
+export interface LeadQualificationDecision {
+    qualificationScore: number;
+    recommendedAction: ScoringResult["recommendedAction"];
+    confidenceScore: number;
+    personEnrichmentHit: boolean;
+}
+
+/**
+ * One authoritative scoring calculation shared by both lead-scoring paths.
+ * The score and action are derived from the six validated dimensions.
+ */
+export function calculateLeadQualification(
+    breakdownScores: BreakdownScores,
+    hasPersonEnrichment: boolean,
+    weights: ScoringWeights = DEFAULT_SCORING_WEIGHTS,
+): LeadQualificationDecision {
+    const confidenceScore = hasPersonEnrichment ? 0.95 : 0.65;
+    const weightedScore = computeQualificationScore(breakdownScores, weights);
+    const qualificationScore = Math.round(weightedScore * confidenceScore);
+
+    return {
+        qualificationScore,
+        recommendedAction: computeRecommendedAction(qualificationScore),
+        confidenceScore,
+        personEnrichmentHit: hasPersonEnrichment,
+    };
+}
+
 function validateScoringResult(
     raw: unknown,
     weights: ScoringWeights,
@@ -423,19 +462,16 @@ function validateScoringResult(
         )
     );
 
-    const confidenceScore = hasPersonEnrichment ? 0.95 : 0.65;
-    breakdownScores.personEnrichmentHit = hasPersonEnrichment;
-    breakdownScores.confidenceScore = confidenceScore;
-
-    const rawQualificationScore = computeQualificationScore(
+    const decision = calculateLeadQualification(
         breakdownScores,
+        hasPersonEnrichment,
         weights,
     );
+    breakdownScores.personEnrichmentHit = decision.personEnrichmentHit;
+    breakdownScores.confidenceScore = decision.confidenceScore;
 
-    const qualificationScore = Math.round(rawQualificationScore * confidenceScore);
-
-    const recommendedAction =
-        computeRecommendedAction(qualificationScore);
+    const qualificationScore = decision.qualificationScore;
+    const recommendedAction = decision.recommendedAction;
 
     const qualificationReason =
         typeof record.qualificationReason === "string"

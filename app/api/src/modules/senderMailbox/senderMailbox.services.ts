@@ -2,6 +2,7 @@ import { z } from "zod";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { NotFoundError, ForbiddenError, ConflictError } from "../../lib/errors";
+import { HttpError } from "../../lib/errors/http-error";
 import { logger } from "../../lib/logger";
 import { createMailProvider, MailboxCredentials } from "../../lib/mail";
 import { redis } from "../../lib/ioredis";
@@ -63,7 +64,10 @@ export async function createSenderMailbox(
   const provider = createMailProvider(data.credentials as MailboxCredentials);
   const ok = await provider.verify();
   if (!ok) {
-    throw new Error(
+    throw new HttpError(
+      422,
+      "Mailbox verification failed",
+      "MAILBOX_VERIFY_FAILED",
       "Could not connect to the mailbox with the provided credentials. Please check your settings and try again."
     );
   }

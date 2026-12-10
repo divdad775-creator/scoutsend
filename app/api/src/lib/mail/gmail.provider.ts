@@ -1,5 +1,6 @@
 import { google, gmail_v1 } from "googleapis";
 import { logger } from "../logger";
+import { buildRawMime } from "./mime";
 import {
     GmailCredentials,
     InboundReply,
@@ -11,50 +12,9 @@ import {
     SendResult,
 } from "./types";
 
-function formatRfcMessageId(raw: string): string {
-    const trimmed = raw.trim().replace(/^<+|>+$/g, "");
-    return `<${trimmed}>`;
-}
-
-function makeRfc2822(params: SendEmailParams): string {
-    const boundary = `----=_Part_${Date.now()}`;
-    const hasExplicitMessageId = Boolean(
-        params.headers && Object.keys(params.headers).some((k) => k.toLowerCase() === "message-id"),
-    );
-    const lines: string[] = [
-        `From: ${params.from}`,
-        `To: ${params.to}`,
-        `Subject: ${params.subject}`,
-        `Date: ${new Date().toUTCString()}`,
-        ...(params.messageId && !hasExplicitMessageId
-            ? [`Message-ID: ${formatRfcMessageId(params.messageId)}`]
-            : []),
-        `MIME-Version: 1.0`,
-        `Content-Type: multipart/alternative; boundary="${boundary}"`,
-    ];
-    if (params.inReplyTo) lines.push(`In-Reply-To: ${params.inReplyTo}`);
-    if (params.references) lines.push(`References: ${params.references}`);
-    // RFC 8058: inject List-Unsubscribe and any other caller-supplied headers
-    if (params.headers) {
-        for (const [name, value] of Object.entries(params.headers)) {
-            lines.push(`${name}: ${value}`);
-        }
-    }
-    lines.push("");
-    lines.push(`--${boundary}`);
-    lines.push(`Content-Type: text/plain; charset="UTF-8"`);
-    lines.push("");
-    lines.push(params.text);
-    lines.push(`--${boundary}`);
-    lines.push(`Content-Type: text/html; charset="UTF-8"`);
-    lines.push("");
-    lines.push(params.html);
-    lines.push(`--${boundary}--`);
-    return lines.join("\r\n");
-}
-
-function encodeBase64Url(str: string): string {
-    return Buffer.from(str)
+function encodeBase64Url(input: string | Buffer): string {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+    return buf
         .toString("base64")
         .replace(/\+/g, "-")
         .replace(/\//g, "_")
@@ -127,7 +87,7 @@ export class GmailProvider implements MailProvider {
 
     async sendEmail(params: SendEmailParams): Promise<SendResult> {
         try {
-            const raw = encodeBase64Url(makeRfc2822(params));
+            const raw = encodeBase64Url(await buildRawMime(params));
             const res = await this.gmail.users.messages.send({
                 userId: "me",
                 requestBody: { raw },

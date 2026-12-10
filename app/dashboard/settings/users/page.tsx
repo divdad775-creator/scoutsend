@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { TopBar } from "@/app/components/dashboard/TopBar";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 type UserRole = "ADMIN" | "OPERATOR" | "REVIEWER";
 
@@ -219,12 +220,12 @@ export default function UsersPage() {
         if (opts.search.trim()) p.set("search", opts.search.trim());
         try {
             const res = await fetch(`/api/users?${p}`);
-            if (!res.ok) throw new Error(`Server error ${res.status}`);
+            if (!res.ok) throw new Error(await toUserErrorFromResponse(res, "Couldn't load team members right now."));
             const json: UsersResponse = await res.json();
             setUsers(json.data);
             setMeta(json.meta);
         } catch (e) {
-            setError((e as Error).message);
+            setError(toUserMessage(e, "Couldn't load team members right now. Please try again."));
         } finally {
             setLoading(false);
         }

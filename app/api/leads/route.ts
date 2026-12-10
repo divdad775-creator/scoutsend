@@ -12,6 +12,10 @@ const ALLOWED_QUERY = [
     "minScore",
     "pipelineStage",
     "emailStatus",
+    "hasEmail",
+    "scoreGt",
+    "inSequence",
+    "replied",
 ];
 
 export async function GET(req: NextRequest) {

@@ -141,14 +141,17 @@ router.post("/checkout", authMiddleware, async (req: AuthenticatedRequest, res: 
         res.json({ url });
     } catch (err) {
         logger.error({ err }, "[billing] Failed to create checkout session");
-        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create checkout session" });
+        res.status(503).json({
+            error: "Billing is temporarily unavailable. Please try again shortly or contact support.",
+            code: "PAYMENT_NOT_CONFIGURED",
+        });
     }
 });
 
 router.post("/portal", authMiddleware, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
     const orgId = req.user?.orgId;
     if (!orgId) {
-        res.status(403).json({ error: "Unauthorized" });
+        res.status(403).json({ error: "You don't have permission to manage billing." });
         return;
     }
 
@@ -160,7 +163,14 @@ router.post("/portal", authMiddleware, async (req: AuthenticatedRequest, res: Re
         res.json({ url });
     } catch (err) {
         logger.error({ err }, "[billing] Failed to create portal session");
-        res.status(500).json({ error: err instanceof Error ? err.message : "Failed to create customer portal session" });
+        const isMissingCustomer =
+            err instanceof Error && /No active Stripe customer/i.test(err.message);
+        res.status(isMissingCustomer ? 400 : 503).json({
+            error: isMissingCustomer
+                ? "You don't have an active paid subscription to manage yet. Choose a plan below to get started."
+                : "Billing portal is temporarily unavailable. Please try again shortly or contact support.",
+            code: isMissingCustomer ? "NO_ACTIVE_SUBSCRIPTION" : "PAYMENT_NOT_CONFIGURED",
+        });
     }
 });
 

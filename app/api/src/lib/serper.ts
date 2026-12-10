@@ -184,6 +184,12 @@ async function performSerperRequest(
         }
 
         if (!response.ok) {
+            const bodyText = await response.text().catch(() => "");
+            if (response.status === 400 && /credit/i.test(bodyText)) {
+                lastError = new Error("[serper] Not enough credits - top up your Serper account");
+                logger.error({ status: 400 }, "[serper] Credits exhausted");
+                break;
+            }
             lastError = new Error(
                 `[serper] HTTP ${response.status}`,
             );

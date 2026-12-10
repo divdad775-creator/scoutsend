@@ -53,6 +53,10 @@ import { getFewShotExamples } from "../learning/learning.service";
 import { getWinPatterns, getLossPatterns } from "../memory/memory.service";
 import { emailGenerationQueue } from "../gemini/campaign.queue";
 import { checkUnsubscribeFooterPresent } from "../../lib/compliance/compliance.service";
+import {
+  evaluateEmailGenerationEligibility,
+  unknownSendWhereClauses,
+} from "../../lib/email-verification";
 
 const DEFAULT_UNSUBSCRIBE_FOOTER =
   "You received this email because you match our ideal customer profile. To unsubscribe, reply with 'unsubscribe'.";
@@ -310,16 +314,16 @@ export async function executeGeneratedMessageProposal(
         );
       }
       const isLinkedInCampaign = !!campaign.linkedInAccountId;
-      if (!isLinkedInCampaign) {
-        if (!lead.email || lead.emailStatus !== "FOUND") {
-          throw new PolicyValidationError("Lead does not have a valid found email", "EMAIL_INVALID");
-        }
-        if (campaign.requireVerifiedEmailForGeneration && !lead.emailVerified) {
-          throw new PolicyValidationError(
-            "Campaign requires verified email for message generation",
-            "EMAIL_UNVERIFIED"
-          );
-        }
+      const emailEligibility = evaluateEmailGenerationEligibility({
+        lead,
+        isLinkedInCampaign,
+        catchAllPolicy: campaign.catchAllPolicy,
+      });
+      if (!emailEligibility.allowed) {
+        throw new PolicyValidationError(
+          emailEligibility.message,
+          emailEligibility.reasonCode,
+        );
       }
     },
     executeMutation: async (tx) => {
@@ -823,6 +827,31 @@ export async function runGenerateAgent(
 
   const qualificationThreshold = campaign.qualificationThreshold ?? DEFAULT_QUALIFICATION_THRESHOLD;
   const isLinkedInCampaign = !!campaign.linkedInAccountId;
+  const emailVerificationWhere: Prisma.LeadWhereInput = !isLinkedInCampaign
+    ? campaign.catchAllPolicy === "SEND"
+      ? {
+          email: { not: null },
+          emailStatus: "FOUND",
+          OR: [
+            { emailVerified: true, emailValidationStatus: "VALID" },
+            { emailValidationStatus: "CATCH_ALL" },
+            { emailCatchAll: true },
+            ...unknownSendWhereClauses(),
+          ],
+        }
+      : {
+          email: { not: null },
+          emailStatus: "FOUND",
+          OR: [
+            {
+              emailVerified: true,
+              emailValidationStatus: "VALID",
+              emailCatchAll: false,
+            },
+            ...unknownSendWhereClauses(),
+          ],
+        }
+    : {};
 
   let leads: LeadWithSignals[];
 
@@ -839,11 +868,7 @@ export async function runGenerateAgent(
         id: { in: leadIds },
         campaignId,
         recommendedAction: { not: "DISQUALIFY" },
-        ...(!isLinkedInCampaign && {
-          email: { not: null },
-          emailStatus: "FOUND",
-          ...(campaign.requireVerifiedEmailForGeneration && { emailVerified: true }),
-        }),
+        ...emailVerificationWhere,
         deletedAt: null,
       },
       include: {
@@ -855,11 +880,8 @@ export async function runGenerateAgent(
     leads = (await prisma.lead.findMany({
       where: {
         campaignId,
-        ...(!isLinkedInCampaign && {
-          email: { not: null },
-          emailStatus: "FOUND",
-          ...(campaign.requireVerifiedEmailForGeneration && { emailVerified: true }),
-        }),
+        recommendedAction: { not: "DISQUALIFY" },
+        ...emailVerificationWhere,
         outreachMessages: { none: {} },
         qualificationScore: { gte: qualificationThreshold },
         deletedAt: null,
@@ -870,6 +892,21 @@ export async function runGenerateAgent(
       },
       orderBy: { qualificationScore: "desc" },
     })) as LeadWithSignals[];
+  }
+
+  // Enforce fresh address-bound verification proof in-memory as well so expired
+  // (>30d), mismatched, or legacy Boolean-only rows cannot enter LLM generation.
+  if (!isLinkedInCampaign) {
+    const generationNow = new Date();
+    leads = leads.filter(
+      (lead) =>
+        evaluateEmailGenerationEligibility({
+          lead,
+          isLinkedInCampaign: false,
+          catchAllPolicy: campaign.catchAllPolicy,
+          now: generationNow,
+        }).allowed,
+    );
   }
 
   if (leads.length === 0) {

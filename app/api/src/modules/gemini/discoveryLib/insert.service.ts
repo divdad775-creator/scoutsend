@@ -3,12 +3,30 @@ import { prisma } from "../../../lib/prisma";
 import { upsertCompany, upsertCompanySignal, extractDomain } from "../../../lib/company/company.upsert";
 import { isExpectedLeadDuplicate, emailToDomain } from "./discovery";
 import type { DiscoveredLead, LeadInsertOutcome } from "./discovery.types";
+import { logger } from "../../../lib/logger";
+
+const normEvidence = (s: string) => s.toLowerCase().replace(/[^a-z]/g, "");
+
+/** true/false when evidence exists and a last name is known; null when not comparable. Log-only signal. */
+function evidenceNameMatch(lead: DiscoveredLead): boolean | null {
+    const last = normEvidence(lead.lastName ?? "");
+    const haystack = normEvidence(`${lead.evidenceSnippet ?? ""} ${lead.sourceUrl ?? ""}`);
+    if (last.length < 2 || haystack.length === 0) return null;
+    return haystack.includes(last);
+}
 
 export async function insertLead(
     lead: DiscoveredLead,
     campaignId: string,
 ): Promise<LeadInsertOutcome> {
     const leadDomain = extractDomain(lead.website) ?? (lead.email ? emailToDomain(lead.email) : null);
+
+    if (evidenceNameMatch(lead) === false) {
+        logger.warn(
+            { companyName: lead.companyName, source: lead.source },
+            "[discovery] Lead last name not found in its source evidence (log-only)",
+        );
+    }
 
     try {
         const companyId = await upsertCompany({
@@ -51,6 +69,9 @@ export async function insertLead(
                             rawConfidence: lead.rawConfidence,
                             sourceWeight: lead.sourceWeight,
                             weightedScore: lead.weightedScore,
+                            ...(lead.sourceUrl ? { sourceUrl: lead.sourceUrl } : {}),
+                            ...(lead.evidenceSnippet ? { evidenceSnippet: lead.evidenceSnippet } : {}),
+                            evidenceNameMatch: evidenceNameMatch(lead),
                         } as unknown as Prisma.InputJsonValue,
                         emailStatus: "NOT_ATTEMPTED",
                         ...(lead.signalValue

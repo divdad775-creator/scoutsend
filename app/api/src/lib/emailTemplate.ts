@@ -534,7 +534,7 @@ function wrapLinks(
     (match, url: string) => {
       if (
         !isRedirectableUrl(url) ||
-        /\/webhook\/(?:unsubscribe|track\/open|track\/click)(?:\/|$)/i.test(
+        /\/webhooks?\/(?:unsubscribe|track\/open|track\/click)(?:\/|$)/i.test(
           url
         )
       ) {

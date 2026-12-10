@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { CreateMailboxPayload, MailProviderType } from "@/app/api/mailbox/Mailbox.Types";
 import { createMailbox } from "@/app/api/mailbox/mailboxapi";
 import { SenderMailbox } from "@/app/api/mailbox/Mailbox.Types";
+import { toUserMessage } from "@/lib/user-error";
 
 interface AddMailboxSheetProps {
     open: boolean;
@@ -327,7 +328,12 @@ export function AddMailboxSheet({ open, onClose, onCreated }: AddMailboxSheetPro
             const mailbox = await createMailbox(payload);
             onCreated(mailbox as unknown as SenderMailbox);
         } catch (err) {
-            setServerError(err instanceof Error ? err.message : "Something went wrong");
+            setServerError(
+                toUserMessage(
+                    err,
+                    "Couldn't connect this mailbox. Double-check your credentials and try again.",
+                ),
+            );
         } finally {
             setSubmitting(false);
         }

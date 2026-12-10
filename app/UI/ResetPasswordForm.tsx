@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { PasswordField } from "../components/passwordField";
 import { ServerErrorBanner } from "../components/Servererrorbanner";
+import { toUserErrorFromResponse, toUserMessage } from "@/lib/user-error";
 
 export function ResetPasswordForm() {
     const id = useId();
@@ -40,15 +41,14 @@ export function ResetPasswordForm() {
             });
 
             if (!res.ok) {
-                const data = await res.json().catch(() => ({}));
-                setError(data.error ?? "Something went wrong. Please try again.");
+                setError(await toUserErrorFromResponse(res, "This reset link is invalid or has expired. Please request a new one."));
                 return;
             }
 
             setDone(true);
             setTimeout(() => router.push("/auth/login"), 2000);
-        } catch {
-            setError("Network error. Please check your connection.");
+        } catch (err) {
+            setError(toUserMessage(err, "Couldn't connect right now. Check your internet connection and try again."));
         } finally {
             setLoading(false);
         }

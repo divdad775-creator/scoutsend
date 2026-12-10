@@ -49,6 +49,10 @@ export interface DiscoveredLead {
     weightedScore: number;
     explanation: string;
     source: string;
+    /** Page the extractor took this lead from (provenance). */
+    sourceUrl?: string;
+    /** Search snippet the extractor saw for this lead (max 300 chars). */
+    evidenceSnippet?: string;
 }
 
 export interface AtsQueryIngredients {
