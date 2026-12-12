@@ -228,6 +228,7 @@ const lookalikeApiLimiter = rateLimit({ windowMs: 60_000, max: 10, store: makeRe
 const userWebhookLimiter = rateLimit({
   windowMs: 60_000,
   max: 60,
+  skip: (req) => req.path.startsWith("/unsubscribe/"),
   message: { error: "Too many webhook requests" },
   standardHeaders: true,
   legacyHeaders: false,
@@ -283,6 +284,15 @@ const SUNSET_DATE = "Sat, 01 Jan 2028 00:00:00 GMT";
 // third-party provider webhooks or RFC 8058 one-click unsubscribe POSTs.
 // These are called by third-party providers and mail clients — URLs are
 // registered externally and cannot be changed without provider reconfiguration.
+const unsubscribeWebhookLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  message: { error: "Too many requests" },
+  standardHeaders: true,
+  legacyHeaders: false,
+  store: makeRedisStore("rl:unsubscribe-webhook:"),
+});
+app.use("/webhooks/unsubscribe", unsubscribeWebhookLimiter);
 app.use("/webhooks", providerWebhookRouter);
 app.use("/webhooks", userWebhookLimiter, userWebhookRouter);
 app.use("/unsubscribe", unsubscribeRouter);
