@@ -6,6 +6,12 @@ RUN corepack enable && pnpm install --frozen-lockfile
 
 COPY . .
 RUN npx prisma generate
+
+# Railway passes service variables into Docker builds only when declared as ARG.
+# Next.js imports API route modules at build time and app/api/src/lib/prisma.ts
+# requires DATABASE_URL to be set. The placeholder default is used only if Railway
+# does not supply a value; the build does not connect to the database.
+ARG DATABASE_URL=postgresql://build:build@localhost:5432/build
 RUN pnpm build:all
 
 FROM node:20-alpine AS runner
