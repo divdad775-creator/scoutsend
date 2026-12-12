@@ -2,6 +2,7 @@ import "./orchestrator.worker";
 import "./research.worker";
 import "./scoring.worker";
 import "./emailEnrichment.worker";
+import "./emailVerification.worker";
 import "./companyScrape.worker";
 import "./emailGeneration.worker";
 import "./send.worker";

@@ -1,4 +1,10 @@
-import { prisma } from "../../../lib/prisma";
+import {
+  claimFoundLead,
+  findActiveCampaignsForVerification,
+  findLeadsNeedingVerification,
+  findVerificationState,
+  restorePendingToFound,
+} from "../../leads/verify-existing-leads.service";
 import { redis } from "../../../lib/ioredis";
 import { logger } from "../../../lib/logger";
 import { retryEmailVerification } from "../email-enrichment.agent";
@@ -7,7 +13,6 @@ const PAUSE_KEY = "email-verification:paused";
 const LOCK_KEY = "email-verification:existing-leads:lock";
 const LOCK_SECONDS = 540;
 const CREDIT_FAILURE = /http_40[12]|:account(?:,|$)/;
-const ACTIVE_STATUSES = ["RESEARCHING", "GENERATING", "REVIEW", "QUEUED", "SENDING"] as const;
 
 export interface VerifyExistingLeadsResult {
   processed: number;
@@ -29,10 +34,7 @@ function lastFailureReason(enrichmentData: unknown): string {
 }
 
 async function restoreFound(leadId: string): Promise<void> {
-  await prisma.lead.updateMany({
-    where: { id: leadId, emailStatus: "PENDING_VERIFICATION" },
-    data: { emailStatus: "FOUND" },
-  });
+  await restorePendingToFound(leadId);
 }
 
 async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
@@ -42,31 +44,16 @@ async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
     Date.now() - positiveInt("VERIFY_RETRY_COOLDOWN_HOURS", 6) * 3_600_000,
   );
 
-  const campaigns = await prisma.campaign.findMany({
-    where: { deletedAt: null, linkedInAccountId: null, status: { in: [...ACTIVE_STATUSES] } },
-    select: { id: true, qualificationThreshold: true },
-    orderBy: { updatedAt: "asc" },
-  });
+  const campaigns = await findActiveCampaignsForVerification();
 
   let processed = 0;
   for (const campaign of campaigns) {
     if (processed >= batchSize) break;
 
-    const leads = await prisma.lead.findMany({
-      where: {
-        campaignId: campaign.id,
-        deletedAt: null,
-        email: { not: null },
-        recommendedAction: { not: "DISQUALIFY" },
-        qualificationScore: { gte: campaign.qualificationThreshold ?? 0.5 },
-        outreachMessages: { none: {} },
-        OR: [
-          { emailStatus: "FOUND", emailVerificationProvider: null },
-          { emailStatus: "PENDING_VERIFICATION", updatedAt: { lt: staleBefore } },
-        ],
-      },
-      select: { id: true, emailStatus: true },
-      orderBy: [{ qualificationScore: "desc" }, { id: "asc" }],
+    const leads = await findLeadsNeedingVerification({
+      campaignId: campaign.id,
+      qualificationThreshold: campaign.qualificationThreshold ?? 0.5,
+      staleBefore,
       take: batchSize - processed,
     });
 
@@ -74,10 +61,7 @@ async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
       const fromFound = lead.emailStatus === "FOUND";
 
       if (fromFound) {
-        const claimed = await prisma.lead.updateMany({
-          where: { id: lead.id, emailStatus: "FOUND", emailVerificationProvider: null },
-          data: { emailStatus: "PENDING_VERIFICATION" },
-        });
+        const claimed = await claimFoundLead(lead.id);
         if (claimed.count === 0) continue;
       }
 
@@ -91,10 +75,7 @@ async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
         continue;
       }
 
-      const after = await prisma.lead.findUnique({
-        where: { id: lead.id },
-        select: { emailStatus: true, enrichmentData: true },
-      });
+      const after = await findVerificationState(lead.id);
       if (after?.emailStatus !== "PENDING_VERIFICATION") continue;
 
       const reason = lastFailureReason(after.enrichmentData);

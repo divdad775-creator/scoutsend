@@ -32,6 +32,7 @@ export const learningQueue = makeQueue("learning");
 export const deliveryWebhookQueue = makeQueue("deliveryWebhook");
 export const seedWarmupQueue = makeQueue("seedWarmup");
 export const transactionalQueue = makeQueue("transactional");
+export const emailVerificationQueue = makeQueue("emailVerification");
 
 export const campaignQueue = orchestratorQueue;
 

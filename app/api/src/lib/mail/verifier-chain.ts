@@ -189,6 +189,12 @@ export async function verifyEmailChain(
     const r = await adapter.verify(email, ctx);
     if (r.cooldownMs) cooldownUntil.set(adapter.provider, Date.now() + r.cooldownMs);
 
+    // Fleet mode: the probe was queued and its answer arrives through verify-retry.
+    // Do not fall through to a paid verifier for an address the fleet is already checking.
+    if (r.status === "UNKNOWN" && r.transient && r.reason === "awaiting_probe_fleet") {
+      return { kind: "transient", reason: `${adapter.provider.toLowerCase()}:${r.reason}` };
+    }
+
     if (r.status !== "UNKNOWN") {
       return { kind: "result", status: r.status, provider: adapter.provider };
     }

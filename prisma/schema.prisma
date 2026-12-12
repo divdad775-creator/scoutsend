@@ -734,6 +734,8 @@ model Lead {
   emailVerifiedAddress       String?
   emailVerifiedAt             DateTime?
   emailVerificationProvider  String?
+  emailVerificationAttemptedAddress String?
+  emailVerificationAttemptedAt DateTime?
   emailCatchAll Boolean     @default(false)
   title         String?
   seniority     String?

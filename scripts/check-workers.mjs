@@ -12,6 +12,7 @@ const DEFAULT_QUEUES = [
   "delivery-webhook",
   "email-enrichment",
   "email-generate",
+  "email-verification",
   "lead-research",
   "lead-score",
   "lead-signal-accelerate",

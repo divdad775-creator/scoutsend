@@ -14,7 +14,8 @@ export type QueueKey =
   | "learning"
   | "deliveryWebhook"
   | "seedWarmup"
-  | "transactional";
+  | "transactional"
+  | "emailVerification";
 
 export const JOB_PRIORITY = {
   CRITICAL: 1,
@@ -97,6 +98,19 @@ export const QUEUE_POLICY: Record<QueueKey, QueuePolicy> = {
       removeOnComplete: { age: 60 * 60 * 24 },
       removeOnFail: { age: 60 * 60 * 24 * 7 },
       priority: JOB_PRIORITY.NORMAL,
+    },
+  },
+  emailVerification: {
+    queueName: "email-verification",
+    concurrency: 3,
+    lockDuration: 120_000,
+    limiter: { max: 5, duration: 1_000 },
+    defaultJobOptions: {
+      attempts: 2,
+      backoff: { type: "exponential", delay: 30_000 },
+      removeOnComplete: { age: 60 * 60 * 24 * 7 },
+      removeOnFail: { age: 60 * 60 * 24 * 7 },
+      priority: JOB_PRIORITY.LOW,
     },
   },
   companyScrape: {

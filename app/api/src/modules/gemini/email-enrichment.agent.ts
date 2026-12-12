@@ -26,6 +26,7 @@ import { inferAndApplyPatternFromSibling } from "../../lib/prospect-discovery/sh
 import { searchSerpEmail } from "../../lib/prospect-discovery/email-reveal";
 import {
     hasFreshEmailVerificationProof,
+    hasRecentEmailVerificationAttempt,
     isKnownEmailVerificationProvider,
     isUnknownSendAllowed,
     normalizeEmailCandidate,
@@ -1187,6 +1188,12 @@ async function saveFoundEmail(params: {
             ? verificationProvider
             : null;
 
+    const hasReusableAttempt =
+        (persistedValidationStatus === "UNKNOWN" ||
+            persistedValidationStatus === "RISKY") &&
+        isKnownEmailVerificationProvider(persistedVerificationProvider);
+    const verificationAttemptedAt = hasReusableAttempt ? new Date() : null;
+
     let updated: { count: number };
     try {
         updated = await prisma.lead.updateMany({
@@ -1200,6 +1207,8 @@ async function saveFoundEmail(params: {
                 emailVerifiedAddress: hasTrustedProof ? normalizedEmail : null,
                 emailVerifiedAt: hasTrustedProof ? parsedVerifiedAt : null,
                 emailVerificationProvider: persistedVerificationProvider,
+                emailVerificationAttemptedAddress: hasReusableAttempt ? normalizedEmail : null,
+                emailVerificationAttemptedAt: verificationAttemptedAt,
                 emailCatchAll: catchAll,
                 lastEnrichedAt: new Date(),
             },
@@ -1271,6 +1280,8 @@ async function markEmailNotFound(
             emailVerifiedAddress: null,
             emailVerifiedAt: null,
             emailVerificationProvider: null,
+            emailVerificationAttemptedAddress: null,
+            emailVerificationAttemptedAt: null,
             emailCatchAll: false,
             lastEnrichedAt: new Date(),
         },
@@ -1573,6 +1584,10 @@ async function retryEmailVerificationInner(leadId: string): Promise<void> {
             emailSource: true,
             campaignId: true,
             enrichmentData: true,
+            emailVerificationAttemptedAddress: true,
+            emailVerificationAttemptedAt: true,
+            emailVerificationProvider: true,
+            emailValidationStatus: true,
         },
     });
 
@@ -1586,6 +1601,58 @@ async function retryEmailVerificationInner(leadId: string): Promise<void> {
             { leadId, emailStatus: lead.emailStatus },
             "[email-enrichment] retryEmailVerification: no longer PENDING_VERIFICATION — skipping (resolved elsewhere or duplicate retry job)",
         );
+        return;
+    }
+
+    if (
+        hasRecentEmailVerificationAttempt({
+            email: lead.email,
+            emailVerificationAttemptedAddress: lead.emailVerificationAttemptedAddress,
+            emailVerificationAttemptedAt: lead.emailVerificationAttemptedAt,
+            emailVerificationProvider: lead.emailVerificationProvider,
+            emailValidationStatus: lead.emailValidationStatus,
+        })
+    ) {
+        const reused = await prisma.lead.updateMany({
+            where: {
+                id: leadId,
+                email: lead.email,
+                emailStatus: EMAIL_STATUS.PENDING_VERIFICATION,
+            },
+            data: {
+                emailStatus: EMAIL_STATUS.FOUND,
+                emailVerified: false,
+                emailValidationStatus: lead.emailValidationStatus,
+                emailVerifiedAddress: null,
+                emailVerifiedAt: null,
+                emailVerificationProvider: lead.emailVerificationProvider,
+                emailCatchAll: false,
+            },
+        });
+
+        if (reused.count === 1) {
+            logger.info(
+                { leadId, validationStatus: lead.emailValidationStatus },
+                "[email-enrichment] Reused recent address-bound verification attempt; provider chain skipped",
+            );
+
+            // saveFoundEmail would have scheduled generation here; keep that behaviour.
+            if (
+                await shouldTriggerGenerateForSavedEmail({
+                    campaignId: lead.campaignId,
+                    hasTrustedProof: false,
+                    catchAll: false,
+                    unknownSendable: isUnknownSendAllowed({
+                        email: lead.email,
+                        emailValidationStatus: lead.emailValidationStatus,
+                        emailVerificationProvider: lead.emailVerificationProvider,
+                    }),
+                })
+            ) {
+                await maybeScheduleGenerate(lead.campaignId);
+            }
+        }
+
         return;
     }
 

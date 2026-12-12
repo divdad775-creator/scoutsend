@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   EMAIL_VERIFICATION_MAX_AGE_MS,
+  EMAIL_VERIFICATION_ATTEMPT_MAX_AGE_MS,
+  hasRecentEmailVerificationAttempt,
   evaluateEmailGenerationEligibility,
   evaluateSendTimeEmailEligibility,
   getUnknownEmailBreakerMaxRate,
@@ -105,6 +107,101 @@ function validProof(overrides: Record<string, unknown> = {}) {
 
 test("accepts fresh, address-matched provider verification proof", () => {
   assert.equal(hasFreshEmailVerificationProof(validProof(), now), true);
+});
+
+function recentAttempt(overrides: Record<string, unknown> = {}) {
+  return {
+    email: "person@example.com",
+    emailVerificationAttemptedAddress: "person@example.com",
+    emailVerificationAttemptedAt: new Date(now.getTime() - 60_000),
+    emailVerificationProvider: "MAILS_SO",
+    emailValidationStatus: "UNKNOWN",
+    ...overrides,
+  };
+}
+
+test("reuses a recent provider-backed UNKNOWN attempt for the same address", () => {
+  assert.equal(hasRecentEmailVerificationAttempt(recentAttempt(), now), true);
+});
+
+test("normalizes email addresses when comparing attempt evidence", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({
+        email: " PERSON@EXAMPLE.COM ",
+        emailVerificationAttemptedAddress: "person@example.com",
+      }),
+      now,
+    ),
+    true,
+  );
+});
+
+test("rejects an attempt for a different email address", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({ email: "changed@example.com" }),
+      now,
+    ),
+    false,
+  );
+});
+
+test("rejects attempts older than six hours", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({
+        emailVerificationAttemptedAt: new Date(
+          now.getTime() - EMAIL_VERIFICATION_ATTEMPT_MAX_AGE_MS - 1,
+        ),
+      }),
+      now,
+    ),
+    false,
+  );
+});
+
+test("rejects future-dated attempts", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({
+        emailVerificationAttemptedAt: new Date(now.getTime() + 60_000),
+      }),
+      now,
+    ),
+    false,
+  );
+});
+
+test("rejects attempt evidence without a known provider", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({ emailVerificationProvider: null }),
+      now,
+    ),
+    false,
+  );
+});
+
+test("only UNKNOWN and RISKY statuses can use attempt reuse", () => {
+  assert.equal(
+    hasRecentEmailVerificationAttempt(
+      recentAttempt({ emailValidationStatus: "RISKY" }),
+      now,
+    ),
+    true,
+  );
+
+  for (const status of ["VALID", "INVALID", "CATCH_ALL"]) {
+    assert.equal(
+      hasRecentEmailVerificationAttempt(
+        recentAttempt({ emailValidationStatus: status }),
+        now,
+      ),
+      false,
+      `Expected ${status} to be rejected`,
+    );
+  }
 });
 
 test("rejects proof belonging to a different email address", () => {

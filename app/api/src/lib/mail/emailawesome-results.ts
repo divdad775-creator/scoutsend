@@ -22,9 +22,14 @@ export function parseEmailAwesomeCallback(raw: unknown): EmailAwesomeCallback | 
   return { id: record.id, email: record.email_address, status: record.email_address_status };
 }
 
-function parseStored(value: string): EmailAwesomeCallback | null {
+// Reads the shape that publish() stores ({ id, email, status}), not the raw webhook body.
+export function parseStored(value: string): EmailAwesomeCallback | null {
   try {
-    return parseEmailAwesomeCallback(JSON.parse(value));
+    const record = JSON.parse(value) as Record<string, unknown> | null;
+    if (typeof record !== "object" || record === null) return null;
+    if (typeof record.id !== "string" || record.id.length === 0) return null;
+    if (typeof record.email !== "string" || typeof record.status !== "string") return null;
+    return { id: record.id, email: record.email, status: record.status };
   } catch {
     return null;
   }

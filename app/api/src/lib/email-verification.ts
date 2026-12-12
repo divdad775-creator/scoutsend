@@ -240,6 +240,59 @@ export function parseNeverBounceResult(value: unknown): EmailVerificationStatus 
   }
 }
 
+export const EMAIL_VERIFICATION_ATTEMPT_MAX_AGE_MS =
+  6 * 60 * 60 * 1000;
+
+export interface EmailVerificationAttemptEvidence {
+  email: string | null;
+  emailVerificationAttemptedAddress: string | null;
+  emailVerificationAttemptedAt: Date | string | null;
+  emailVerificationProvider: string | null;
+  emailValidationStatus: string | null;
+}
+
+/**
+ * Reuses only a recent, provider-backed UNKNOWN/RISKY result for the exact
+ * current email address. This is attempt history, never positive proof.
+ */
+export function hasRecentEmailVerificationAttempt(
+  attempt: EmailVerificationAttemptEvidence,
+  now: Date = new Date(),
+): boolean {
+  if (
+    attempt.emailValidationStatus !== "UNKNOWN" &&
+    attempt.emailValidationStatus !== "RISKY"
+  ) {
+    return false;
+  }
+
+  if (!isKnownEmailVerificationProvider(attempt.emailVerificationProvider)) {
+    return false;
+  }
+
+  const currentEmail = normalizeEmailCandidate(attempt.email);
+  const attemptedEmail = normalizeEmailCandidate(
+    attempt.emailVerificationAttemptedAddress,
+  );
+
+  if (!currentEmail || !attemptedEmail || currentEmail !== attemptedEmail) {
+    return false;
+  }
+
+  if (!attempt.emailVerificationAttemptedAt) return false;
+
+  const attemptedAt =
+    attempt.emailVerificationAttemptedAt instanceof Date
+      ? attempt.emailVerificationAttemptedAt.getTime()
+      : Date.parse(attempt.emailVerificationAttemptedAt);
+
+  if (!Number.isFinite(attemptedAt)) return false;
+
+  const ageMs = now.getTime() - attemptedAt;
+
+  return ageMs >= 0 && ageMs <= EMAIL_VERIFICATION_ATTEMPT_MAX_AGE_MS;
+}
+
 export interface EmailVerificationProof {
   email: string | null;
   emailVerified: boolean;
