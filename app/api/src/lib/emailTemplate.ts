@@ -84,8 +84,18 @@ function safeCssValue(value: string, fallback: string): string {
   return value;
 }
 
+function resolveTrackingBaseUrl(): string | null {
+  const configured = process.env.TRACKING_DOMAIN?.trim();
+  const candidate = configured
+    ? configured.startsWith("http://") || configured.startsWith("https://")
+      ? configured
+      : `https://${configured}`
+    : process.env.APP_URL;
+  return safePublicBaseUrl(candidate);
+}
+
 function buildUnsubscribeUrl(messageId?: string): string | null {
-  const appUrl = safePublicBaseUrl(process.env.APP_URL);
+  const appUrl = resolveTrackingBaseUrl();
 
   if (!appUrl || !messageId) return null;
 
@@ -102,7 +112,7 @@ export function buildListUnsubscribeHeaders(
 ): Record<string, string> | null {
   const unsubscribeUrl = buildUnsubscribeUrl(messageId);
 
-  if (!unsubscribeUrl) return null;
+  if (!unsubscribeUrl || !unsubscribeUrl.startsWith("https://")) return null; // RFC 8058 requires HTTPS
 
   return {
     "List-Unsubscribe": `<${unsubscribeUrl}>`,
@@ -523,7 +533,7 @@ function wrapLinks(
       customDomain.startsWith("https://")
       ? customDomain
       : `https://${customDomain}`
-    : process.env.TRACKING_DOMAIN ?? process.env.APP_URL;
+    : resolveTrackingBaseUrl();
 
   const safeTrackingDomain = safePublicBaseUrl(trackingDomain);
 
@@ -590,7 +600,7 @@ export function renderEmailTemplate(
 
   const pixelUrl =
     enableOpenTracking && content.messageId
-      ? buildOpenTrackingPixelUrl(content.messageId)
+      ? buildOpenTrackingPixelUrl(content.messageId, resolveTrackingBaseUrl())
       : null;
 
   const pixelTag = pixelUrl

@@ -48,6 +48,22 @@ function extractPlainText(payload: gmail_v1.Schema$MessagePart | undefined): str
     return "";
 }
 
+function extractHtmlAsText(payload: gmail_v1.Schema$MessagePart | undefined): string {
+    if (!payload) return "";
+    if (payload.mimeType === "text/html" && payload.body?.data) {
+        return decodeBase64Url(payload.body.data)
+            .replace(/<(style|script)[\s\S]*?<\/\1>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+    for (const part of payload.parts ?? []) {
+        const text = extractHtmlAsText(part);
+        if (text) return text;
+    }
+    return "";
+}
+
 export class GmailProvider implements MailProvider {
     readonly type = "GMAIL" as const;
 
@@ -152,13 +168,19 @@ export class GmailProvider implements MailProvider {
     async fetchReplies(since: Date): Promise<InboundReply[]> {
         try {
             const sinceEpoch = Math.floor(since.getTime() / 1000);
-            const listRes = await this.gmail.users.messages.list({
-                userId: "me",
-                q: `in:inbox after:${sinceEpoch}`,
-                maxResults: 100,
-            });
-
-            const messages = listRes.data.messages ?? [];
+            const messages: gmail_v1.Schema$Message[] = [];
+            let pageToken: string | undefined;
+            for (let page = 0; page < 5; page++) {
+                const listRes = await this.gmail.users.messages.list({
+                    userId: "me",
+                    q: `in:inbox after:${sinceEpoch}`,
+                    maxResults: 100,
+                    pageToken,
+                });
+                messages.push(...(listRes.data.messages ?? []));
+                pageToken = listRes.data.nextPageToken ?? undefined;
+                if (!pageToken) break;
+            }
             const replies: InboundReply[] = [];
 
             for (const msg of messages) {
@@ -177,7 +199,7 @@ export class GmailProvider implements MailProvider {
                     const subject = extractHeader(headers, "Subject") ?? "";
                     const dateStr = extractHeader(headers, "Date");
                     const receivedAt = dateStr ? new Date(dateStr) : new Date();
-                    const bodyText = extractPlainText(payload ?? undefined);
+                    const bodyText = extractPlainText(payload ?? undefined) || extractHtmlAsText(payload ?? undefined);
 
                     // Extract email address from "Name <addr>" format
                     const fromMatch = from.match(/<([^>]+)>/) ?? [null, from.trim()];

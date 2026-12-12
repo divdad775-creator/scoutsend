@@ -12,6 +12,14 @@ const nextConfig: NextConfig = {
     turbopack: {
         root: path.resolve(__dirname),
     },
+    // Unsubscribe links, one-click POSTs and tracking URLs are emitted as <APP_URL>/webhooks/...
+    // If APP_URL is the Next.js origin and no reverse proxy routes /webhooks to the API, they 404.
+    // (/unsubscribe is a real Next page, so it is NOT proxied.) Harmless if a proxy already handles it.
+    async rewrites() {
+        const api = (process.env.INTERNAL_API_URL ?? process.env.API_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+        return [{ source: "/webhooks/:path*", destination: `${api}/webhooks/:path*` }];
+    },
+
     async headers() {
         return [
             {

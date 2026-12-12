@@ -124,4 +124,3 @@ export async function processUnsubscribe(
   logger.info({ email, orgId, messageId, source }, "[unsubscribe] processed");
   return { ok: true, email };
 }
-

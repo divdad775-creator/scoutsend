@@ -181,6 +181,50 @@ function parsePlainEmailBody(raw: string): {
   };
 }
 
+function escapeReplyHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * 1:1 conversational reply: keeps a greeting/sign-off already present in the draft,
+ * never duplicates the sender name, and carries NO cold-outreach unsubscribe footer.
+ */
+function renderReplyEmail(params: {
+  subject: string;
+  draftBody: string;
+  firstName?: string | null;
+  senderName: string;
+}): { html: string; text: string } {
+  const sender = params.senderName.trim();
+  const lines = params.draftBody.trim().split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
+  if (sender && lines.length > 0 && lines[lines.length - 1]!.trim().toLowerCase() === sender.toLowerCase()) {
+    lines.pop();
+  }
+
+  const parsed = parsePlainEmailBody(lines.join("\n"));
+  const greeting = parsed.greeting || `Hi ${params.firstName?.trim() || "there"},`;
+  const signoff = [parsed.closing, sender].filter(Boolean).join("\n");
+  const blocks = [
+    greeting,
+    ...parsed.body.split(/\n\n+/).map((s) => s.trim()).filter(Boolean),
+    signoff,
+  ].filter(Boolean);
+
+  const html = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>${escapeReplyHtml(params.subject)}</title></head>
+<body><div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#333333;max-width:600px">${blocks
+    .map((b) => `<p>${escapeReplyHtml(b).replace(/\n/g, "<br>")}</p>`)
+    .join("")}</div></body></html>`;
+
+  return { html, text: blocks.join("\n\n") };
+}
+
 function isTransientMailboxError(errorMsg?: string | null): boolean {
   if (!errorMsg) return false;
   const n = errorMsg.toLowerCase();
@@ -557,7 +601,7 @@ export async function dispatchSendIntent(
         messageId: message.id,
       },
       {
-        style: (campaign.templateStyle as TemplateStyle | undefined) ?? "BRANDED",
+        style: (campaign.templateStyle as TemplateStyle | undefined) ?? "PLAIN",
       },
     );
 
@@ -673,13 +717,11 @@ export async function dispatchSendIntent(
     const brand = await getBrandSettingsOrDefault(campaign.createdById);
     const from = `${brand.senderName} <${mailbox.emailAddress}>`;
     const subject = reply.draftSubject.trim();
-    const { html, text } = renderEmailTemplate(brand, {
+    const { html, text } = renderReplyEmail({
       subject,
-      greeting: `Hi ${reply.lead.firstName ?? "there"},`,
-      opening: "",
-      body: reply.draftBody,
-      ctaText: "",
-      closing: `Best,\n${brand.senderName}`,
+      draftBody: reply.draftBody,
+      firstName: reply.lead.firstName,
+      senderName: brand.senderName,
     });
 
     const threadRef =

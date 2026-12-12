@@ -5,6 +5,10 @@ import { decryptMailboxCredentials, encryptJson } from "../../lib/mail/crypto";
 import { redis } from "../../lib/ioredis";
 import { createReply } from "./replies.services";
 import pLimit from "p-limit";
+import { randomUUID } from "crypto";
+
+const POLL_OVERLAP_MS = 3 * 60 * 1000;
+const MAX_RETRY_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 interface ReplyPollLimiters {
     mailbox: ReturnType<typeof pLimit>;
@@ -85,6 +89,7 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
     // Skip if this mailbox is in an exponential backoff window after consecutive failures.
     if (await shouldSkipDueToBackoff(mailboxId)) return;
 
+    const pollStartedAt = new Date(Date.now() - POLL_OVERLAP_MS);
     const since = mailbox.lastReplyCheckedAt ?? new Date(Date.now() - 24 * 60 * 60 * 1000);
 
     let replies: InboundReply[] = [];
@@ -126,7 +131,7 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
     if (replies.length === 0) {
         await prisma.senderMailbox.update({
             where: { id: mailboxId },
-            data: { lastReplyCheckedAt: new Date() },
+            data: { lastReplyCheckedAt: pollStartedAt },
         });
         return;
     }
@@ -155,7 +160,7 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
     if (newReplies.length === 0) {
         await prisma.senderMailbox.update({
             where: { id: mailboxId },
-            data: { lastReplyCheckedAt: new Date() },
+            data: { lastReplyCheckedAt: pollStartedAt },
         });
         return;
     }
@@ -173,6 +178,7 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
                     campaign: {
                         OR: [
                             { senderMailboxId: mailboxId },
+                            { senderMailboxes: { some: { id: mailboxId } } },
                             { createdById: mailbox.createdById },
                             ...(mailbox.orgId ? [{ orgId: mailbox.orgId }] : []),
                         ],
@@ -194,14 +200,15 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
     const outreachByEmail = new Map<string, { id: string; leadId: string }>();
 
     if (unresolvedReplies.length > 0) {
-        const fromEmails = [...new Set(unresolvedReplies.map((r) => r.fromEmail))];
+        const fromEmails = [...new Set(unresolvedReplies.map((r) => r.fromEmail.trim().toLowerCase()).filter(Boolean))];
         const leads = await prisma.lead.findMany({
             where: {
-                email: { in: fromEmails },
+                OR: fromEmails.map((e) => ({ email: { equals: e, mode: "insensitive" as const } })),
                 deletedAt: null,
                 campaign: {
                     OR: [
                         { senderMailboxId: mailboxId },
+                        { senderMailboxes: { some: { id: mailboxId } } },
                         { createdById: mailbox.createdById },
                         ...(mailbox.orgId ? [{ orgId: mailbox.orgId }] : []),
                     ],
@@ -220,17 +227,19 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
             orderBy: { createdAt: "desc" },
         });
         for (const lead of leads) {
-            if (!lead.email || !lead.outreachMessages[0] || outreachByEmail.has(lead.email)) continue;
-            outreachByEmail.set(lead.email, { id: lead.outreachMessages[0].id, leadId: lead.id });
+            const emailKey = lead.email?.trim().toLowerCase();
+            if (!emailKey || !lead.outreachMessages[0] || outreachByEmail.has(emailKey)) continue;
+            outreachByEmail.set(emailKey, { id: lead.outreachMessages[0].id, leadId: lead.id });
         }
     }
 
     let recorded = 0;
+    let failed = 0;
 
     for (const reply of newReplies) {
         const outreach =
             (reply.inReplyToId ? outreachByExternalId.get(reply.inReplyToId) : undefined) ??
-            outreachByEmail.get(reply.fromEmail);
+            outreachByEmail.get(reply.fromEmail.trim().toLowerCase());
 
         if (!outreach) {
             logger.debug(
@@ -253,13 +262,28 @@ export async function pollMailboxReplies(mailboxId: string, limiters: ReplyPollL
                 { err, providerMessageId: reply.providerMessageId },
                 "[replyPoller] failed to record reply",
             );
+            failed++;
         }
     }
 
-    await prisma.senderMailbox.update({
-        where: { id: mailboxId },
-        data: { lastReplyCheckedAt: new Date() },
-    });
+    const stuckTooLong = Date.now() - since.getTime() > MAX_RETRY_WINDOW_MS;
+    if (failed === 0 || stuckTooLong) {
+        if (failed > 0) {
+            logger.error(
+                { mailboxId, failed },
+                "[replyPoller] giving up on failed replies after 48h window - advancing",
+            );
+        }
+        await prisma.senderMailbox.update({
+            where: { id: mailboxId },
+            data: { lastReplyCheckedAt: pollStartedAt },
+        });
+    } else {
+        logger.warn(
+            { mailboxId, failed },
+            "[replyPoller] not advancing lastReplyCheckedAt - failed replies will be retried",
+        );
+    }
 
     if (recorded > 0) {
         logger.info({ mailboxId, recorded }, "[replyPoller] recorded new replies");
@@ -277,7 +301,8 @@ export interface PollSummary {
 }
 
 export async function pollAllMailboxes(): Promise<PollSummary> {
-    const lockAcquired = await redis.set(POLL_ALL_LOCK_KEY, "1", "PX", POLL_ALL_LOCK_TTL_MS, "NX");
+    const lockToken = randomUUID();
+    const lockAcquired = await redis.set(POLL_ALL_LOCK_KEY, lockToken, "PX", POLL_ALL_LOCK_TTL_MS, "NX");
     if (!lockAcquired) {
         logger.info("[replyPoller] pollAllMailboxes skipped — previous run still in progress");
         return { totalPolled: 0, succeeded: 0, failed: 0 };
@@ -329,7 +354,14 @@ export async function pollAllMailboxes(): Promise<PollSummary> {
             cursor = mailboxes[mailboxes.length - 1].id;
         }
     } finally {
-        await redis.del(POLL_ALL_LOCK_KEY);
+        await redis
+            .eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                1,
+                POLL_ALL_LOCK_KEY,
+                lockToken,
+            )
+            .catch(() => null);
     }
 
     logger.info({ totalPolled, succeeded, failed }, "[replyPoller] polling complete");

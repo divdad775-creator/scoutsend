@@ -1,4 +1,5 @@
 import type { Redis } from "ioredis";
+import { buildRawMime } from "./mime";
 import { logger } from "../logger";
 import {
     InboundReply,
@@ -139,9 +140,11 @@ export class OutlookProvider implements MailProvider {
         if (data.refresh_token && data.refresh_token !== this.creds.refreshToken) {
             this.creds = { ...this.creds, refreshToken: data.refresh_token };
             if (this.opts.onTokenRotation) {
-                this.opts.onTokenRotation(data.refresh_token).catch((err) =>
-                    logger.error({ err }, "[OutlookProvider] Failed to persist rotated refresh token")
-                );
+                try {
+                    await this.opts.onTokenRotation(data.refresh_token);
+                } catch (err) {
+                    logger.error({ err }, "[OutlookProvider] Failed to persist rotated refresh token");
+                }
             }
         }
 
@@ -172,6 +175,8 @@ export class OutlookProvider implements MailProvider {
             headers: {
                 Authorization: `Bearer ${token}`,
                 "Content-Type": "application/json",
+                // Draft -> Sent Items move would otherwise change the message id.
+                Prefer: 'IdType="ImmutableId"',
                 ...(options.headers ?? {}),
             },
         });
@@ -199,8 +204,16 @@ export class OutlookProvider implements MailProvider {
         }
     }
 
-    async sendEmail(params: SendEmailParams): Promise<SendResult> {
-        try {
+    // Custom MAPI named property used to tag every message we create, so reconciliation can
+    // find it in Sent Items even when the draft id is unknown or legacy.
+    private static readonly IDEM_PROP =
+        "String {7b1f0c2e-5d4a-4c8e-9f3a-2a6d8e1b4c10} Name ScoutSendIdemKey";
+
+    private async createJsonDraft(
+        params: SendEmailParams,
+        listUnsubscribe: string | null,
+    ): Promise<{ id: string }> {
+        const build = (withListUnsubscribe: boolean): Record<string, unknown> => {
             const message: Record<string, unknown> = {
                 subject: params.subject,
                 body: { contentType: "HTML", content: params.html },
@@ -214,38 +227,107 @@ export class OutlookProvider implements MailProvider {
                 };
             }
 
-            const internetMessageHeaders: Array<{ name: string; value: string }> = [];
-            if (params.inReplyTo) {
-                internetMessageHeaders.push({ name: "In-Reply-To", value: params.inReplyTo });
-            }
-            if (params.references) {
-                internetMessageHeaders.push({ name: "References", value: params.references });
-            }
-            if (params.headers) {
-                for (const [name, value] of Object.entries(params.headers)) {
-                    // Microsoft Graph JSON internetMessageHeaders only permits X-* custom headers
-                    if (name.toLowerCase().startsWith("x-")) {
-                        internetMessageHeaders.push({ name, value });
-                    }
-                }
+            // Graph JSON only accepts x-* here. In-Reply-To / References / List-Unsubscribe
+            // cannot go through this path (they need MIME, or the 0x1045 property below).
+            const headers: Array<{ name: string; value: string }> = [];
+            for (const [name, value] of Object.entries(params.headers ?? {})) {
+                if (name.toLowerCase().startsWith("x-")) headers.push({ name, value });
             }
             if (params.idempotencyKey) {
-                internetMessageHeaders.push({
-                    name: "X-ScoutSend-Idempotency-Key",
-                    value: params.idempotencyKey,
+                headers.push({ name: "X-ScoutSend-Idempotency-Key", value: params.idempotencyKey });
+            }
+            if (headers.length) message.internetMessageHeaders = headers;
+
+            const props: Array<{ id: string; value: string }> = [];
+            if (params.idempotencyKey) {
+                props.push({ id: OutlookProvider.IDEM_PROP, value: params.idempotencyKey });
+            }
+            if (withListUnsubscribe && listUnsubscribe) {
+                props.push({ id: "String 0x1045", value: listUnsubscribe }); // PidTagListUnsubscribe
+            }
+            if (props.length) message.singleValueExtendedProperties = props;
+            return message;
+        };
+
+        try {
+            return await this.graphFetch<{ id: string }>("/me/messages", {
+                method: "POST",
+                body: JSON.stringify(build(true)),
+            });
+        } catch (err) {
+            // Never lose a send because the optional List-Unsubscribe property was rejected.
+            if (listUnsubscribe && err instanceof Error && err.message.includes("→ 400")) {
+                logger.warn({ err: err.message }, "[OutlookProvider] 0x1045 rejected — retrying without List-Unsubscribe");
+                return await this.graphFetch<{ id: string }>("/me/messages", {
+                    method: "POST",
+                    body: JSON.stringify(build(false)),
                 });
             }
-            if (internetMessageHeaders.length) {
-                message.internetMessageHeaders = internetMessageHeaders;
+            throw err;
+        }
+    }
+
+    private async createMimeDraft(params: SendEmailParams): Promise<{ id: string }> {
+        const headers = { ...(params.headers ?? {}) };
+        if (params.idempotencyKey) headers["X-ScoutSend-Idempotency-Key"] = params.idempotencyKey;
+        const mime = await buildRawMime({ ...params, headers });
+        return await this.graphFetch<{ id: string }>("/me/messages", {
+            method: "POST",
+            headers: { "Content-Type": "text/plain" },
+            body: mime.toString("base64"),
+        });
+    }
+
+    private async tagDraft(draftId: string, idempotencyKey?: string): Promise<void> {
+        if (!idempotencyKey) return;
+        try {
+            await this.graphFetch(`/me/messages/${encodeURIComponent(draftId)}`, {
+                method: "PATCH",
+                body: JSON.stringify({
+                    singleValueExtendedProperties: [{ id: OutlookProvider.IDEM_PROP, value: idempotencyKey }],
+                }),
+            });
+        } catch (err) {
+            logger.warn({ err }, "[OutlookProvider] could not tag MIME draft with idempotency key");
+        }
+    }
+
+    private async findSentByIdempotencyKey(key: string): Promise<string | null> {
+        const filter =
+            `singleValueExtendedProperties/any(ep: ep/id eq '${OutlookProvider.IDEM_PROP}' ` +
+            `and ep/value eq '${key.replace(/'/g, "''")}')`;
+        const res = await this.graphFetch<{ value?: Array<{ id: string }> }>(
+            `/me/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$select=id&$top=1`,
+        );
+        return res.value?.[0]?.id ?? null;
+    }
+
+    /**
+     * OUTLOOK_SEND_MODE:
+     *   auto (default) — JSON draft; MIME only for threaded sends (In-Reply-To / References)
+     *   mime           — always MIME (full header control, multipart/alternative)
+     *   json           — never MIME; threading headers are dropped instead of causing a 400
+     */
+    async sendEmail(params: SendEmailParams): Promise<SendResult> {
+        try {
+            const threaded = Boolean(params.inReplyTo || params.references);
+            const mode = (process.env.OUTLOOK_SEND_MODE ?? "auto").toLowerCase();
+            const useMime = mode === "mime" || (mode !== "json" && threaded);
+
+            let draft: { id: string };
+            if (useMime) {
+                draft = await this.createMimeDraft(params);
+                await this.tagDraft(draft.id, params.idempotencyKey);
+            } else {
+                if (threaded) {
+                    logger.warn("[OutlookProvider] OUTLOOK_SEND_MODE=json: dropping In-Reply-To/References (unthreaded send)");
+                }
+                const listUnsubscribe =
+                    Object.entries(params.headers ?? {}).find(([n]) => n.toLowerCase() === "list-unsubscribe")?.[1] ?? null;
+                draft = await this.createJsonDraft(params, listUnsubscribe);
             }
 
-            const draft = await this.graphFetch<{ id: string }>(
-                `/me/messages`,
-                { method: "POST", body: JSON.stringify(message) },
-            );
-
-            await this.graphFetch(`/me/messages/${draft.id}/send`, { method: "POST" });
-
+            await this.graphFetch(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: "POST" });
             return { success: true, externalId: draft.id };
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -259,25 +341,30 @@ export class OutlookProvider implements MailProvider {
         idempotencyKey: string;
         messageId?: string;
     }): Promise<LookupResult> {
-        if (!params.externalId) {
-            return { status: "UNKNOWN", error: "Outlook lookup requires externalId" };
-        }
         try {
-            const msg = await this.graphFetch<{ id: string; isDraft?: boolean }>(
-                `/me/messages/${encodeURIComponent(params.externalId)}?$select=id,isDraft`,
-            );
-            if (msg.id && msg.isDraft === false) {
-                return { status: "FOUND", externalId: msg.id };
+            if (params.externalId) {
+                try {
+                    const msg = await this.graphFetch<{ id: string; isDraft?: boolean }>(
+                        `/me/messages/${encodeURIComponent(params.externalId)}?$select=id,isDraft`,
+                    );
+                    if (msg.isDraft === true) return { status: "NOT_FOUND" }; // still a draft => never sent
+                    return { status: "FOUND", externalId: msg.id };
+                } catch (err: unknown) {
+                    const m = err instanceof Error ? err.message : String(err);
+                    if (!m.includes("→ 404")) throw err;
+                    // 404 on a legacy (mutable) draft id: it may have moved to Sent Items. Fall through.
+                }
+                const sentId = await this.findSentByIdempotencyKey(params.idempotencyKey);
+                if (sentId) return { status: "FOUND", externalId: sentId };
+                // Cannot prove "not sent" for a legacy id — stay conservative to avoid a double send.
+                return { status: "UNKNOWN", error: "Draft id 404 and no tagged message in Sent Items" };
             }
-            if (msg.isDraft === true) {
-                return { status: "NOT_FOUND" };
-            }
-            return { status: "FOUND", externalId: msg.id };
+
+            // No draft id was ever returned, so /send was never issued: Sent Items is authoritative.
+            const sentId = await this.findSentByIdempotencyKey(params.idempotencyKey);
+            return sentId ? { status: "FOUND", externalId: sentId } : { status: "NOT_FOUND" };
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
-            if (msg.includes("→ 404")) {
-                return { status: "NOT_FOUND" };
-            }
             return { status: "UNKNOWN", error: msg };
         }
     }

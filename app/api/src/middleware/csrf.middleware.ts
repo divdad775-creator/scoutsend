@@ -8,6 +8,7 @@ const EXEMPT_PATHS = new Set([
   "/auth/forgot-password",
   "/auth/reset-password",
   "/auth/verify-email",
+  "/billing/webhook", // Stripe signs its own payload; no browser headers
 ]);
 
 

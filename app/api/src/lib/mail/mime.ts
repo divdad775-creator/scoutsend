@@ -49,4 +49,3 @@ export function buildRawMime(params: SendEmailParams): Promise<Buffer> {
     mail.compile().build((err, message) => (err ? reject(err) : resolve(message)));
   });
 }
-

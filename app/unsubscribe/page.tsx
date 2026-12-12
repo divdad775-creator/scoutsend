@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, Suspense } from "react";
+import { useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { toUserErrorFromResponse } from "@/lib/user-error";
@@ -11,36 +11,35 @@ function UnsubscribeContent() {
   const token = searchParams.get("token");
   const emailParam = searchParams.get("email");
 
-  const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">(
-    mid && token ? "loading" : emailParam ? "success" : "idle"
+  const [status, setStatus] = useState<"idle" | "ready" | "loading" | "success" | "error">(
+    mid && token ? "ready" : emailParam ? "success" : "idle"
   );
   const [email] = useState<string>(emailParam || "");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  useEffect(() => {
-    if (mid && token) {
-      setStatus("loading");
-      fetch(`/webhooks/unsubscribe/${encodeURIComponent(token)}/confirm?mid=${encodeURIComponent(mid)}`, {
-        method: "POST",
-      })
-        .then(async (res) => {
-          if (res.ok) {
-            setStatus("success");
-          } else {
-            const friendly = await toUserErrorFromResponse(
-              res,
-              "We couldn't verify this unsubscribe link. It may have expired — reply \"unsubscribe\" to the email and you'll be removed immediately."
-            );
-            setErrorMsg(friendly);
-            setStatus("error");
-          }
-        })
-        .catch(() => {
-          setErrorMsg("Couldn't connect right now. Please check your internet connection and try again.");
+  const confirmUnsubscribe = () => {
+    if (!mid || !token) return;
+    setStatus("loading");
+    fetch(`/webhooks/unsubscribe/${encodeURIComponent(token)}/confirm?mid=${encodeURIComponent(mid)}`, {
+      method: "POST",
+    })
+      .then(async (res) => {
+        if (res.ok) {
+          setStatus("success");
+        } else {
+          const friendly = await toUserErrorFromResponse(
+            res,
+            "We couldn't verify this unsubscribe link. It may have expired — reply \"unsubscribe\" to the email and you'll be removed immediately."
+          );
+          setErrorMsg(friendly);
           setStatus("error");
-        });
-    }
-  }, [mid, token]);
+        }
+      })
+      .catch(() => {
+        setErrorMsg("Couldn't connect right now. Please check your internet connection and try again.");
+        setStatus("error");
+      });
+  };
 
   return (
     <div className="min-h-screen bg-[var(--background)] flex flex-col items-center justify-center p-6 text-[var(--text-primary)]">
@@ -57,6 +56,22 @@ function UnsubscribeContent() {
             Scout<span className="text-[var(--red)]">Send</span>
           </span>
         </div>
+
+        {status === "ready" && (
+          <div className="py-4 space-y-4">
+            <h1 className="text-xl font-bold font-display">Confirm Unsubscribe</h1>
+            <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+              Are you sure you want to stop receiving emails from this sender?
+            </p>
+            <button
+              type="button"
+              onClick={confirmUnsubscribe}
+              className="inline-block mt-2 text-sm font-semibold px-5 py-2.5 rounded-lg bg-[var(--red)] text-white hover:bg-[var(--red-dim)] transition-colors"
+            >
+              Yes, unsubscribe me
+            </button>
+          </div>
+        )}
 
         {status === "loading" && (
           <div className="py-8 space-y-4">

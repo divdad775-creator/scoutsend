@@ -496,11 +496,13 @@ export async function createReply(
   const normalizedBody = normalizeBody(data.body);
 
   const existingReply = await prisma.reply.findFirst({
-    where: {
-      leadId: data.leadId,
-      outreachMessageId: data.outreachMessageId,
-      normalizedBody,
-    },
+    where: data.providerMessageId
+      ? { providerMessageId: data.providerMessageId }
+      : {
+          leadId: data.leadId,
+          outreachMessageId: data.outreachMessageId,
+          normalizedBody,
+        },
     include: {
       lead: {
         select: {

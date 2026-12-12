@@ -75,7 +75,7 @@ export function buildOpenTrackingPixelUrl(
     const token = generateOpenToken(messageId);
     const normalizedBase = normalizeBaseUrl(base);
 
-    return `${normalizedBase}/webhook/track/open/${token}?mid=${encodeURIComponent(
+    return `${normalizedBase}/webhooks/track/open/${token}?mid=${encodeURIComponent(
         messageId
     )}`;
 }
@@ -119,7 +119,7 @@ export function buildClickTrackingUrl(
 
     const normalizedBase = normalizeBaseUrl(base);
 
-    return `${normalizedBase}/webhook/track/click/${token}`;
+    return `${normalizedBase}/webhooks/track/click/${token}`;
 }
 
 export function generateUnsubscribeToken(messageId: string): string {

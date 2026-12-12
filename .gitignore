@@ -38,3 +38,7 @@ Thumbs.db
 .tmp-*
 .env.backup*
 .env.*.bak
+.tmp-*
+*.orig-*
+*.bak-*
+.*-backup/
