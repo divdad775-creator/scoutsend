@@ -111,6 +111,7 @@ if (process.env.SENTRY_DSN) {
 
 const APP_VERSION =
   process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 7) ??
+  process.env.RAILWAY_DEPLOYMENT_ID?.slice(0, 8) ??
   process.env.npm_package_version ??
   "unknown";
 
