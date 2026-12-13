@@ -1472,8 +1472,18 @@ async function resolveAndSaveEmail(params: {
         requireVerifiedEmail = true,
     } = params;
 
+    const mailboxCheckWanted = requireVerifiedEmail && hasMailboxVerifier();
+    const mailboxCheckAllowed =
+        mailboxCheckWanted &&
+        shouldAttemptPaidVerification({
+            qualificationScore: params.qualificationScore,
+            recommendedAction: params.recommendedAction,
+            qualificationThreshold: params.qualificationThreshold,
+            requireVerifiedEmail,
+        });
+
     // Mailbox verification runs the self-hosted SMTP probe with Mails.so fallback.
-    if (requireVerifiedEmail && hasMailboxVerifier()) {
+    if (mailboxCheckAllowed) {
         const outcome = await verifyEmailWithMailboxProvider(email, { leadId, campaignId });
 
         if (outcome.kind === "verified") {
@@ -1535,7 +1545,7 @@ async function resolveAndSaveEmail(params: {
         await markEmailNotFound(leadId, expectedCurrentStatus, "INVALID");
         return { verified: false, catchAll: false };
     }
-    if (mxStatus === "TRANSIENT_ERROR") {
+    if (mxStatus === "TRANSIENT_ERROR" && (!mailboxCheckWanted || mailboxCheckAllowed)) {
         await markPendingVerification({
             leadId,
             email,
