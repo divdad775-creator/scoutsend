@@ -121,9 +121,24 @@ app.use(helmet({
   contentSecurityPolicy: false,
 }));
 
+const APP_VERSION =
+  process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 7) ??
+  process.env.npm_package_version ??
+  "unknown";
+
+const allowedOrigins = (process.env.ALLOWED_ORIGIN ?? "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.ALLOWED_ORIGIN,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
@@ -153,7 +168,7 @@ app.get("/", (_req, res) => {
   res.json({
     ok: true,
     service: "scoutsend-api",
-    version: process.env.npm_package_version ?? "unknown",
+    version: APP_VERSION,
   });
 });
 
@@ -170,7 +185,7 @@ app.get("/health", async (req, res) => {
     const ok = dbOk && redisOk;
     return res.status(ok ? 200 : 503).json({
       ok,
-      version: process.env.npm_package_version ?? "unknown",
+      version: APP_VERSION,
     });
   }
   const checks: Record<string, boolean | number | string> = { db: false, redis: false };
@@ -202,7 +217,7 @@ app.get("/health", async (req, res) => {
     ok: healthy,
     degraded,
     checks,
-    version: process.env.npm_package_version ?? "unknown",
+    version: APP_VERSION,
   });
 });
 
