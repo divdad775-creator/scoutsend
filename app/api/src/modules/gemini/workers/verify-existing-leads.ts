@@ -1,3 +1,4 @@
+import pLimit from "p-limit";
 import {
   claimFoundLead,
   findActiveCampaignsForVerification,
@@ -12,6 +13,7 @@ import { retryEmailVerification } from "../email-enrichment.agent";
 const PAUSE_KEY = "email-verification:paused";
 const LOCK_KEY = "email-verification:existing-leads:lock";
 const LOCK_SECONDS = 540;
+const START_WINDOW_MS = 390_000;
 const CREDIT_FAILURE = /http_40[12]|:account(?:,|$)/;
 
 export interface VerifyExistingLeadsResult {
@@ -37,6 +39,8 @@ async function restoreFound(leadId: string): Promise<void> {
   await restorePendingToFound(leadId);
 }
 
+type EligibleLead = Awaited<ReturnType<typeof findLeadsNeedingVerification>>[number];
+
 async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
   const batchSize = positiveInt("VERIFY_EXISTING_BATCH_SIZE", 40);
   const pauseSeconds = positiveInt("VERIFY_PAUSE_SECONDS", 900);
@@ -44,11 +48,52 @@ async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
     Date.now() - positiveInt("VERIFY_RETRY_COOLDOWN_HOURS", 6) * 3_600_000,
   );
 
+  const limit = pLimit(positiveInt("VERIFY_EXISTING_CONCURRENCY", 5));
+  const startDeadline = Date.now() + START_WINDOW_MS;
+  let processed = 0;
+  let paused = false;
+
+  const canStart = (): boolean => !paused && Date.now() < startDeadline;
+
+  async function verifyLead(lead: EligibleLead): Promise<void> {
+    if (!canStart()) return;
+
+    const fromFound = lead.emailStatus === "FOUND";
+
+    if (fromFound) {
+      const claimed = await claimFoundLead(lead.id);
+      if (claimed.count === 0) return;
+    }
+
+    processed++;
+
+    try {
+      await retryEmailVerification(lead.id);
+    } catch (error) {
+      logger.error({ leadId: lead.id, error }, "[verify-existing-leads] verification threw");
+      if (fromFound) await restoreFound(lead.id);
+      return;
+    }
+
+    const after = await findVerificationState(lead.id);
+    if (after?.emailStatus !== "PENDING_VERIFICATION") return;
+
+    const reason = lastFailureReason(after.enrichmentData);
+    if (!CREDIT_FAILURE.test(reason)) return;
+
+    if (fromFound) await restoreFound(lead.id);
+    paused = true;
+    await redis.set(PAUSE_KEY, reason, "EX", pauseSeconds);
+    logger.warn(
+      { leadId: lead.id, reason, pauseSeconds, processed },
+      "[verify-existing-leads] provider credits exhausted — verification paused",
+    );
+  }
+
   const campaigns = await findActiveCampaignsForVerification();
 
-  let processed = 0;
   for (const campaign of campaigns) {
-    if (processed >= batchSize) break;
+    if (processed >= batchSize || !canStart()) break;
 
     const leads = await findLeadsNeedingVerification({
       campaignId: campaign.id,
@@ -57,41 +102,14 @@ async function verifyBatch(): Promise<VerifyExistingLeadsResult> {
       take: batchSize - processed,
     });
 
-    for (const lead of leads) {
-      const fromFound = lead.emailStatus === "FOUND";
-
-      if (fromFound) {
-        const claimed = await claimFoundLead(lead.id);
-        if (claimed.count === 0) continue;
-      }
-
-      processed++;
-
-      try {
-        await retryEmailVerification(lead.id);
-      } catch (error) {
-        logger.error({ leadId: lead.id, error }, "[verify-existing-leads] verification threw");
-        if (fromFound) await restoreFound(lead.id);
-        continue;
-      }
-
-      const after = await findVerificationState(lead.id);
-      if (after?.emailStatus !== "PENDING_VERIFICATION") continue;
-
-      const reason = lastFailureReason(after.enrichmentData);
-      if (!CREDIT_FAILURE.test(reason)) continue;
-
-      if (fromFound) await restoreFound(lead.id);
-      await redis.set(PAUSE_KEY, reason, "EX", pauseSeconds);
-      logger.warn(
-        { leadId: lead.id, reason, pauseSeconds, processed },
-        "[verify-existing-leads] provider credits exhausted — verification paused",
-      );
-      return { processed, paused: true };
-    }
+    const results = await Promise.allSettled(leads.map((lead) => limit(() => verifyLead(lead))));
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failed) throw failed.reason;
   }
 
-  return { processed, paused: false };
+  return { processed, paused };
 }
 
 export async function runVerifyExistingLeads(): Promise<VerifyExistingLeadsResult> {
