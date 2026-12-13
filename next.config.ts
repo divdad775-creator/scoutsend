@@ -17,7 +17,11 @@ const nextConfig: NextConfig = {
     // (/unsubscribe is a real Next page, so it is NOT proxied.) Harmless if a proxy already handles it.
     async rewrites() {
         const api = (process.env.INTERNAL_API_URL ?? process.env.API_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
-        return [{ source: "/webhooks/:path*", destination: `${api}/webhooks/:path*` }];
+        return [
+            { source: "/webhooks/:path*", destination: `${api}/webhooks/:path*` },
+            { source: "/billing/webhook", destination: `${api}/billing/webhook` },
+            { source: "/health", destination: `${api}/health` },
+        ];
     },
 
     async headers() {

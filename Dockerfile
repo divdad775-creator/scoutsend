@@ -12,11 +12,14 @@ RUN npx prisma generate
 # requires DATABASE_URL to be set. The placeholder default is used only if Railway
 # does not supply a value; the build does not connect to the database.
 ARG DATABASE_URL=postgresql://build:build@localhost:5432/build
+ENV INTERNAL_API_PORT=18080
+ENV INTERNAL_API_URL=http://127.0.0.1:18080
 RUN pnpm build:all
 
 FROM node:20-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+ENV INTERNAL_API_PORT=18080
 
 RUN apk add --no-cache tini
 
@@ -27,8 +30,10 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/scripts/docker-start.sh ./scripts/docker-start.sh
+RUN chmod +x ./scripts/docker-start.sh
 
-EXPOSE 3000 8080
+EXPOSE 3000
 
 ENTRYPOINT ["/sbin/tini", "--"]
-CMD ["node", "dist/index.js"]
+CMD ["./scripts/docker-start.sh"]

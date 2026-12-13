@@ -149,6 +149,14 @@ app.use((req, res, next) => {
   next();
 });
 
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "scoutsend-api",
+    version: process.env.npm_package_version ?? "unknown",
+  });
+});
+
 app.get("/health", async (req, res) => {
   const healthSecret = process.env.HEALTH_CHECK_SECRET;
   const incomingSecret = req.headers["x-health-secret"];
