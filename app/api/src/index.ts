@@ -109,6 +109,16 @@ if (process.env.SENTRY_DSN) {
 }
 
 
+const APP_VERSION =
+  process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 7) ??
+  process.env.npm_package_version ??
+  "unknown";
+
+const allowedOrigins = (process.env.ALLOWED_ORIGIN ?? "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 const app = express();
 app.set("trust proxy", 1);
 app.use(tracingMiddleware);
@@ -121,23 +131,10 @@ app.use(helmet({
   contentSecurityPolicy: false,
 }));
 
-const APP_VERSION =
-  process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 7) ??
-  process.env.npm_package_version ??
-  "unknown";
-
-const allowedOrigins = (process.env.ALLOWED_ORIGIN ?? "")
-  .split(",")
-  .map((origin) => origin.trim())
-  .filter(Boolean);
-
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(null, false);
+      callback(null, !origin || allowedOrigins.includes(origin));
     },
     credentials: true,
   })
