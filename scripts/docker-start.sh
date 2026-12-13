@@ -3,6 +3,10 @@ set -eu
 
 ROLE="${SERVICE_ROLE:-all}"
 
+if [ "$ROLE" != "worker" ] && [ "$ROLE" != "web" ]; then
+  ./node_modules/.bin/prisma migrate deploy
+fi
+
 if [ "$ROLE" = "api" ]; then
   exec node dist/index.js
 fi
